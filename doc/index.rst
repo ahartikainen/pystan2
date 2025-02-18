@@ -7,11 +7,14 @@
 PyStan: The Python Interface to Stan
 ====================================
 
+.. tip:: PyStan 3 is available for Linux and macOS users. Visit the `PyStan 3 documentation <https://pystan.readthedocs.io/en/latest/>`_ for details. PyStan 2 is not maintained.
+
 PyStan provides an interface to `Stan <http://mc-stan.org>`_, a package for
 Bayesian inference using the No-U-Turn sampler, a variant of Hamiltonian Monte
 Carlo.
 
 License: Open source, GPL3
+
 
 Documentation
 -------------
@@ -51,7 +54,7 @@ Important links
 ---------------
 
 - Source code repo: https://github.com/stan-dev/pystan
-- HTML documentation: http://pystan.readthedocs.org
+- HTML documentation: http://pystan2.readthedocs.org
 - Issue tracker: https://github.com/stan-dev/pystan/issues
 
 Related projects
@@ -62,14 +65,15 @@ Related projects
 - hBayesDM: `hierarchical Bayesian modeling of Decision-Making tasks <https://hbayesdm.readthedocs.io>`_ by @CCS-Lab
 - Jupyter tool: `StanMagic <https://github.com/Arvinds-ds/stanmagic>`_ by @Arvinds-ds
 - Jupyter tool: `JupyterStan <https://github.com/janfreyberg/jupyterstan>`_ by @janfreyberg
+- Orbit: `Object-oRiented BayesIan Timeseries models <https://github.com/uber/orbit>`_ by @uber
 - Prophet: `Timeseries forecasting <https://facebook.github.io/prophet/>`_ by @facebook
 - Scikit-learn integration: `pystan-sklearn <https://github.com/rgerkin/pystan-sklearn>`_ by @rgerkin.
 
 Similar projects
 ----------------
 
-- PyMC: http://pymc-devs.github.io/pymc/
-- emcee: http://dan.iel.fm/emcee/current/
+- PyMC3: https://docs.pymc.io/
+- emcee: https://emcee.readthedocs.io/en/stable/
 
 PyStan3 / Stan3
 ---------------
