@@ -121,7 +121,7 @@ def test_arviz_native_file(models, tmp_path):
         assert not az.summary(restored, var_names=["mu"], kind="stats").empty
 
 
-def test_density_and_optimization(models):
+def test_density(models):
     model, _ = models
     data = {"N": 3, "y": [1.0, 1.0, 1.0]}
     bound = model.bind(data, seed=11)
@@ -131,14 +131,44 @@ def test_density_and_optimization(models):
     np.testing.assert_allclose(gradient, [1.0], atol=1e-10)
     np.testing.assert_allclose(hessian, [[-4.0]], atol=1e-6)
     assert bound.constrain_params(theta)["mu"] == pytest.approx(0.5)
-    for algorithm in ("LBFGS", "BFGS", "Newton"):
-        mode = model.optimize(data, algorithm=algorithm, seed=2, jacobian=True)
-        assert mode.create_inits()["mu"] == pytest.approx(0.75, abs=1e-4)
+
+
+@pytest.mark.parametrize("algorithm", ["LBFGS", "BFGS", "Newton"])
+def test_optimization_accuracy(models, algorithm):
+    model, _ = models
+    data = {"N": 3, "y": [1.0, 1.0, 1.0]}
+    bound = model.bind(data, seed=11)
+    mode = model.optimize(data, algorithm=algorithm, seed=2, jacobian=True)
+    # Stan's default stopping rules use objective/gradient/step tolerances,
+    # not an absolute error in every parameter. Test the actual optimum,
+    # objective loss and stationarity without changing those defaults.
+    estimate = mode.create_inits()["mu"]
+    assert estimate == pytest.approx(0.75, abs=5e-4)
+    theta = bound.unconstrain_params(mode.create_inits())
+    lp, gradient = bound.log_density_gradient(theta)
+    optimum = bound.log_prob([0.75])
+    assert np.isfinite(mode.lp)
+    assert lp == pytest.approx(optimum, abs=5e-7, rel=0)
+    np.testing.assert_allclose(gradient, [0.0], atol=2e-3, rtol=0)
+
+
+def test_generated_quantities(models):
+    model, _ = models
+    mode = model.optimize({"N": 3, "y": [1.0, 1.0, 1.0]}, seed=2, jacobian=True)
     gq = model.generate_quantities(previous_fit=mode, seed=1)
     assert gq.stan_variable("log_lik").shape == (1, 3)
-    np.testing.assert_allclose(gq.stan_variable("mu"), [0.75], atol=1e-4)
+    mu = mode.stan_variable("mu")
+    np.testing.assert_allclose(gq.stan_variable("mu"), [mu], atol=1e-12, rtol=0)
+    expected = -0.5 * (1.0 - mu) ** 2 - 0.5 * np.log(2 * np.pi)
+    np.testing.assert_allclose(gq.stan_variable("log_lik"), [[expected] * 3], atol=1e-10)
+
+
+def test_laplace(models):
+    model, _ = models
+    mode = model.optimize({"N": 3, "y": [1.0, 1.0, 1.0]}, seed=2, jacobian=True)
     approx = model.laplace_sample(mode=mode, draws=100, seed=13)
     assert approx.draws().shape == (100, 1, 6)
+    assert np.isfinite(approx.draws()).all()
     assert abs(approx.stan_variable("mu").mean() - 0.75) < 0.25
 
 

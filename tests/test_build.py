@@ -118,3 +118,71 @@ extern "C" __attribute__((visibility("default"))) int answer() {
     # Explicit preparation is also incremental.
     _build.prepare_stan(root, jobs=3)
     assert cached == {p: p.stat().st_mtime_ns for p in cached}
+
+
+@pytest.mark.parametrize("compiler_name", ["g++", "clang++"])
+@pytest.mark.skipif(
+    os.name == "nt", reason="POSIX compiler fixture; native Windows tests run in CI"
+)
+def test_pathfinder_diagnostic_overloads(tmp_path, compiler_name):
+    """Compile the actual adapter with a Darwin-like integer overload set."""
+    compiler = shutil.which(compiler_name)
+    if compiler is None:
+        pytest.skip(f"{compiler_name} is unavailable")
+    # The fixture deliberately models uint64_t as unsigned long long rather
+    # than unsigned long, so it reproduces the macOS ambiguity on Linux too.
+    headers = {
+        "stan/model/model_header.hpp": "#pragma once\nnamespace stan::model {struct model_base {};}",
+        "stan/io/var_context.hpp": "#pragma once\nnamespace stan::io {struct var_context {};}",
+        **{
+            f"stan/callbacks/{name}.hpp": f"#pragma once\nnamespace stan::callbacks {{struct {name} {{}};}}"
+            for name in ("interrupt", "logger", "writer")
+        },
+        "stan/callbacks/structured_writer.hpp": """
+#pragma once
+#include <string>
+namespace stan::callbacks {
+struct structured_writer {
+  virtual ~structured_writer() = default;
+  virtual void write(const std::string&, bool) {}
+  virtual void write(const std::string&, int) {}
+  virtual void write(const std::string&, unsigned int) {}
+  virtual void write(const std::string&, unsigned long long) {}
+  virtual void write(const std::string&, double) {}
+  virtual void write(const std::string&, const std::string&) {}
+};
+}
+""",
+        "stan/services/pathfinder/single.hpp": """
+#pragma once
+#include <stan/callbacks/structured_writer.hpp>
+namespace stan::services::pathfinder {
+template <class M, class C, class I, class L, class W, class D>
+int pathfinder_lbfgs_single(M&, C&, unsigned, unsigned, double, int,
+    double, double, double, double, double, double, int, int, int,
+    bool, int, I&, L&, W&, W&, D& diagnostics, bool) {
+  diagnostics.write("iter", 1L);
+  diagnostics.write("history_size", 5UL);
+  diagnostics.write("iter", 2U);
+  diagnostics.write("lp", 0.5);
+  diagnostics.write("message", std::string("test"));
+  return 0;
+}
+}
+""",
+    }
+    for name, content in headers.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    subprocess.run(
+        [
+            compiler,
+            "-std=c++17",
+            "-fsyntax-only",
+            "-I",
+            str(tmp_path),
+            str(_build._CPP / "pathfinder.cpp"),
+        ],
+        check=True,
+    )

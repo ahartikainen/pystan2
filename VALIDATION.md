@@ -2,60 +2,80 @@
 
 Package version: `2.2026.12.5` (unofficial PyStan 2 proof of concept).
 
-## Prior repository: supplied GitHub Actions logs
+## Supplied GitHub Actions logs
 
-The supplied `logs_128382293253.zip` contains successful real Stan 2.40.0
-compilation and four native integration tests (sampling, fixed parameter,
-optimization and latest ArviZ NetCDF round trip) on each of Linux GCC/Python
-3.12, Linux Clang/Python 3.14 and macOS Clang/Python 3.13. All six installed
-compiler jobs passed Ruff. The three Windows installed-profile builds failed
-at the Stan Math 5.4.0 precompiled header: MSVC's string_view iterator is not
-a raw pointer acceptable to std::from_chars. The portable Windows jobs were
-not demonstrated by the supplied logs.
+`logs_128382293253.zip` established four successful native integration tests
+on the three Unix targets in the older Windows/ArviZ revision, but failed on
+Windows at the Stan Math `std::from_chars` call.
 
-This revision adds a private include overlay using string_view.data() and
-size(), preserving the end-pointer validation and leaving the downloaded
-Stan tree untouched. This is a targeted fix for the reported error, not proof
-that all Windows compilation or linking errors have been resolved.
+`logs_128407666156.zip` is the run of the inference-and-bundles revision,
+including the private Windows header compatibility overlay. All six installed
+compiler jobs passed Ruff and their non-native tests. The native outcomes are:
+
+| Configuration | Native result |
+| --- | --- |
+| Linux GCC, Python 3.12 | 8 passed, 1 failed |
+| Linux Clang, Python 3.14 | 8 passed, 1 failed |
+| Windows clang-cl, Python 3.12 | 8 passed, 1 failed |
+| Windows clang-cl, Python 3.14 | 8 passed, 1 failed |
+| Windows MSVC, Python 3.13 | 8 passed, 1 failed |
+| macOS Apple Clang, Python 3.13 | Common Pathfinder service failed to compile |
+
+All five completed native test runs passed sampling, fixed parameters,
+LBFGS optimization, the real ArviZ 1.3.0 / arviz-base 1.3.1 NetCDF round trip,
+meanfield/fullrank ADVI, single-path Pathfinder, and external C++ headers with
+portable ZIP reload. The gradient/Hessian and parameter-transform assertions
+preceding the optimization loop also succeeded. The loop's failing assertion
+reported an estimate of 0.750139214057439 against the exact mode 0.75 with
+an absolute tolerance of 0.0001. The log does not identify which loop algorithm
+failed. Later statements in that combined test (generated quantities and
+Laplace) were not reached. Wheel publication was not reached on the failed jobs.
+Portable Windows profiles are not present in the supplied logs.
+
+## Changes in this revision
+
+- The macOS compiler reports four ambiguous calls to `structured_writer::write`
+  in Stan 2.40.0's templated Pathfinder single-path service. Its diagnostic
+  callback is already a no-op. Use a derived no-op callback preserving the
+  inherited overloads and accepting additional integral types with an exact
+  template match. The upstream Stan source, output draws, algorithms and ABI
+  are unchanged. The common source hash changes, so the existing content-based
+  cache automatically rebuilds the affected native artifacts.
+- Split the combined native density/optimization test into independent tests,
+  with parameterized optimizer cases, generated quantities and Laplace. Keep
+  the previous strict LBFGS regression, preserve production optimizer defaults,
+  and check parameter error (5e-4), analytical log-density loss (5e-7), and
+  gradient magnitude (2e-3) under the default optimizer stopping rules.
+- Generated quantities checks use the actual supplied optimized parameter,
+  rather than silently assuming the point is exactly at the mode. Verify the
+  normal log likelihood analytically. Laplace is independently exercised.
+- Add a compile-only regression for the actual Pathfinder service wrapper using
+  lightweight headers that recreate the macOS numeric overload ambiguity.
 
 ## Executed locally for this revision
 
-- Compiled the revised ABI v2 pybind11 bridge with GCC and locally available
-  pybind11 headers, independent of Stan. Compiled and loaded the C++ fixture
-  library. Tested native calls, data-bound density/gradient/Hessian buffers,
-  parameter transformations, legacy fit density methods, point estimates,
-  approximate output shapes, GQ reconstruction and external adapter dispatch.
-  The fixture has synthetic, deterministic results: it is not Stan inference.
-- `python -m pytest -q -m "not native"`: **23 passed, 2 skipped, 9 deselected**.
-  Skipped: legacy ArviZ 0.x converter and NetCDF (missing h5netcdf). Real Stan
-  tests are deselected. One expected warning about small chain/draw dimensions.
-- Actual GCC/Clang/Make PCH and object-cache fixture tests still pass. The
-  Windows-target clang-cl and lld-link fixture tests exercise COFF/PCH/DLL
-  generation and reuse without Windows SDK or real Stan headers.
-- Tested that the from_chars overlay changes the expected source patterns,
-  retains the range check and does not change the original header.
-- Portable ZIP tests check static nested Stan/C++ includes, source checksums,
-  version mismatch, cache hits, and mock translation on a separate Stan root
-  after removing original input files.
-- Ruff **0.17.6**: `ruff check . --fix`, `ruff format .`, `ruff check .` and
-  `ruff format --check .` passed (19 Python files).
-- Locally installed ArviZ 1.1.0 supports fixture DataTree conversion, including
-  method attributes and removal of the ADVI placeholder lp from sample_stats.
+- `ruff 0.17.6`: `ruff check . --fix`, `ruff format .`, `ruff check .`,
+  and `ruff format --check .` passed (19 Python files).
+- Compiled the ABI v2 pybind11 bridge using GCC and local torch-provided
+  pybind11 headers, independent of Stan. Built and loaded the fixture plugin.
+- `python -m pytest -q -m "not native"`: **25 passed, 2 skipped,
+  14 deselected**. Skipped: legacy ArviZ converter and NetCDF backend.
+  The only warning concerns a small fixture with more chains than draws.
+- GCC and Clang both compiled the actual updated Pathfinder adapter against
+  the simulated Darwin-like overload set. Compiling the previous adapter
+  against the same headers failed with the reproduced ambiguous overload.
+- Existing native bridge, PCH/Make, Windows-target COFF/PCH/DLL, draw layout,
+  bundle/checksum, derivative fixture and ArviZ DataTree tests passed. These
+  are not actual Stan inference tests.
 
-## Not executed for this revision
+## Remaining validation
 
-The actual pinned Stan source tree is unavailable locally. New native C++
-services were reviewed against Stan 2.40.0 API source, but have not been
-compiled or run here. In particular, BFGS/Newton, ADVI, Laplace, Pathfinder,
-real gradients/Hessians, external header autodiff and full model ZIP reload
-must pass the nine native integration tests before relying on them. Previous
-CI successes apply only to the earlier repository, not the new ABI or code.
-Windows SDK builds and portable compiler profiles require native CI.
-
-The local environment lacks the exact pinned pybind11 3.1.0 and ArviZ 1.3.x /
-h5netcdf installation; CI targets these versions. The optional nutpie helper
-was not run against real nutpie/BridgeStan. No claim is made about direct
-nuts-rs ABI integration, Hessian accuracy on arbitrary targets, optimizer
-convergence, or native performance. Single-path Pathfinder is implemented;
-multi-path/PSIS resampling, dense/unit metrics and static HMC remain out of
-scope. Model ZIPs contain trusted source, not a sandbox or portable binary.
+The pinned Stan source tree and native macOS/Windows runtimes are unavailable
+in this development sandbox. All 14 revised real native tests must run in CI.
+In particular, confirm the macOS adapter against real Stan headers, report
+all three optimizers separately, and exercise generated quantities and Laplace
+now that their tests no longer depend on the earlier optimizer assertion.
+The local pybind11/ArviZ versions and NetCDF availability differ from CI;
+use the real CI results for version-specific integration. Portable Windows
+profiles, wheel creation and optional nutpie integration remain unverified.
+The source ZIP format is unchanged and remains for trusted model code only.

@@ -9,10 +9,12 @@ statistical analysis with a native in-process bridge, pinned modern Stan sources
 ArviZ. The original PyStan project and Stan contributors deserve credit for the
 interface and underlying inference algorithms. See [LICENSE](LICENSE).
 
-**Status:** the Python layer and independent C ABI fixture have been tested locally;
-the real Stan 2.40.0 integration has not been compiled or run in the development
-sandbox. Treat this branch as an experimental implementation, not a validated
-inference engine. The GitHub Actions workflow is intended to establish that status.
+**Status:** real Stan 2.40.0 compilation and eight of nine native tests passed on
+Linux (GCC/Clang) and Windows (installed clang-cl/MSVC) in the preceding CI run.
+The remaining optimization accuracy assertion and macOS Pathfinder build error
+are addressed in this revision. The new revision has passed local fixture tests
+but still needs a native CI run. Treat this branch as an experimental implementation,
+not a validated inference engine. See [VALIDATION.md](VALIDATION.md).
 
 ## Dependencies and architecture
 
@@ -148,7 +150,9 @@ Stan service `.obj` files. One bounded executor schedules independent compiler
 processes; the model-specific translation unit remains single. The linked model
 DLL loads TBB from its own directory. PCH is enabled by default and
 `PYSTAN_PCH=0` creates a separate cache entry. These Windows paths are CI targets,
-not yet tested against real Stan locally.
+not yet tested against real Stan locally. Both installed Windows compiler profiles
+successfully built Stan and ran inference in the preceding CI run; portable
+profiles remain unverified.
 
 On Unix `PYSTAN_CXX` selects the Stan C++ compiler and `PYSTAN_MAKE` selects Make.
 `PYSTAN_OPT_LEVEL` selects compiler optimization (`0`, `1`, `2`, `3`, `s`;
@@ -364,7 +368,9 @@ gq = model.generate_quantities(data, previous_fit=vi, seed=42)
 
 Optimization supports LBFGS, BFGS and Newton, including Jacobian adjustment and
 termination codes. Only the final point is stored; optimizer convergence must
-be checked by the caller. Native ADVI supports meanfield and fullrank and
+be checked by the caller. Stan's convergence tolerances apply to objective,
+gradient and step changes, not a guaranteed absolute error in every parameter.
+LBFGS and BFGS expose their tolerance settings; Newton uses Stan's own stopping rule. Native ADVI supports meanfield and fullrank and
 separates the initial variational-mean row from approximate posterior draws.
 `vb` exposes the core old mapping, without CSV/diagnostic paths. The ADVI
 `lp__` column is a historical placeholder; `log_p__` and `log_g__` are retained,
