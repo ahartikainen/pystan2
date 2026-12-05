@@ -1,66 +1,61 @@
-# Validation status — 2026-12-05
+# Validation status - 2026-12-05
 
 Package version: `2.2026.12.5` (unofficial PyStan 2 proof of concept).
 
-## Executed locally
+## Prior repository: supplied GitHub Actions logs
 
-- Compiled `cpp/bindings.cpp` as a Linux CPython 3.13 extension with GCC 14.2
-  and the available pybind11 3.0.1 headers, rather than the pinned 3.1.0.
-- Compiled and loaded a small independent C++ fixture implementing the private
-  C ABI. Ran the actual pybind bridge and Python chain executor against that
-  fixture. This validates bridge/buffer mechanics, not Stan inference.
-- Python unit/fixture suite: **18 passed, 2 skipped, 4 deselected**. The skips
-  are the old ArviZ 0.x converter and NetCDF round trip (missing h5netcdf);
-  four real Stan integration tests were deselected. A warning about fewer
-  warmup draws than chains is expected for the small ArviZ fixture.
-- Four build-graph tests use the real GNU Make recipes and small C++ stand-ins
-  for Stan headers and services, with GCC and Clang, PCH on and off. They verify
-  the cold build graph, actual GCC PCH use, Clang PCH loading, the linked output
-  and unchanged shared-object/header timestamps across subsequent builds.
-- Windows tests verify toolchain selection, the prior httpstan portable layout,
-  digest checking, simulated installer reuse and failure cleanup. The available
-  Linux clang-cl driver and lld-link compiled a small **Windows-target** COFF
-  object, native `.pch`, and PE x64 DLL using the actual PCH build commands,
-  including paths containing spaces. Cache reuse was checked. This fixture has
-  no SDK or Stan dependencies and was not executed on Windows.
-- Ruff **0.17.6** from the previously supplied Linux wheel: `ruff format .`,
-  `ruff check . --fix`, `ruff format --check .` and `ruff check .` completed.
-  Final checks use E/F/I/UP/B with E501 ignored; 16 Python files are formatted.
-- Local runtime: NumPy 2.3.5, ArviZ/arviz-base 1.1.0, xarray 2026.4.0, pandas
-  2.2.3, pytest 9.0.2. Tested DataTree construction, group/coordinate shapes,
-  legacy-shaped extraction, memory sharing, and `arviz.summary` on the DataTree.
+The supplied `logs_128382293253.zip` contains successful real Stan 2.40.0
+compilation and four native integration tests (sampling, fixed parameter,
+optimization and latest ArviZ NetCDF round trip) on each of Linux GCC/Python
+3.12, Linux Clang/Python 3.14 and macOS Clang/Python 3.13. All six installed
+compiler jobs passed Ruff. The three Windows installed-profile builds failed
+at the Stan Math 5.4.0 precompiled header: MSVC's string_view iterator is not
+a raw pointer acceptable to std::from_chars. The portable Windows jobs were
+not demonstrated by the supplied logs.
 
-## Reviewed against current upstream APIs
+This revision adds a private include overlay using string_view.data() and
+size(), preserving the end-pointer validation and leaving the downloaded
+Stan tree untouched. This is a targeted fix for the reported error, not proof
+that all Windows compilation or linking errors have been resolved.
 
-- PyPI lists ArviZ 1.3.0 and arviz-base 1.3.1 as the current stable releases.
-  The current documentation and converter source support nested `from_dict`,
-  `DataTree` and NetCDF read/write. Direct `from_pystan` dispatch is not
-  implemented in ArviZ 1.x; this package deliberately uses `fit.to_datatree()`
-  instead of monkey-patching the upstream converter.
-- The Windows profiles reuse the earlier httpstan portable LLVM/MSVC setup and
-  adapt its SUNDIALS header changes, TBB import library handling and native C
-  compilation. The pinned portable LLVM version is 20.1.8; installed LLVM can
-  be newer. No MinGW or MSYS2 in the Windows backend. This is a new integration
-  with Stan 2.40 and Eigen 5, not a claim that the earlier httpstan work proves it.
+## Executed locally for this revision
 
-## Not executed locally
+- Compiled the revised ABI v2 pybind11 bridge with GCC and locally available
+  pybind11 headers, independent of Stan. Compiled and loaded the C++ fixture
+  library. Tested native calls, data-bound density/gradient/Hessian buffers,
+  parameter transformations, legacy fit density methods, point estimates,
+  approximate output shapes, GQ reconstruction and external adapter dispatch.
+  The fixture has synthetic, deterministic results: it is not Stan inference.
+- `python -m pytest -q -m "not native"`: **23 passed, 2 skipped, 9 deselected**.
+  Skipped: legacy ArviZ 0.x converter and NetCDF (missing h5netcdf). Real Stan
+  tests are deselected. One expected warning about small chain/draw dimensions.
+- Actual GCC/Clang/Make PCH and object-cache fixture tests still pass. The
+  Windows-target clang-cl and lld-link fixture tests exercise COFF/PCH/DLL
+  generation and reuse without Windows SDK or real Stan headers.
+- Tested that the from_chars overlay changes the expected source patterns,
+  retains the range check and does not change the original header.
+- Portable ZIP tests check static nested Stan/C++ includes, source checksums,
+  version mismatch, cache hits, and mock translation on a separate Stan root
+  after removing original input files.
+- Ruff **0.17.6**: `ruff check . --fix`, `ruff format .`, `ruff check .` and
+  `ruff format --check .` passed (19 Python files).
+- Locally installed ArviZ 1.1.0 supports fixture DataTree conversion, including
+  method attributes and removal of the ADVI placeholder lp from sample_stats.
 
-- Real Stan 2.40.0 / Math 5.4.0 model compilation and service execution.
-  The supplied repository contained no populated Stan submodule, and the
-  sandbox cannot download the release archive.
-- Actual ArviZ 1.3.0 / arviz-base 1.3.1 execution, NetCDF export/read, and wheel
-  packaging with the exact pybind11 3.1.0 + scikit-build-core: installation of
-  the necessary packages was unavailable. Current API source was reviewed;
-  CI requires ArviZ >=1.3, arviz-base >=1.3.1, and h5netcdf/h5py. It contains
-  fixture and real Stan NetCDF round-trip tests; the tests also run ArviZ summary
-  on restored data and compare every group, rather than only testing file existence.
-- macOS and Windows SDK compilation, Windows DLL loading, portable installer
-  download/activation and legacy ArviZ 0.x `from_pystan` integration. These are
-  unverified. Portable Windows CI requires explicit Microsoft license opt-in.
-- Native performance, numerical correctness, memory usage and comparison to
-  CmdStanPy/httpstan are unmeasured. Use the real native tests and benchmark
-  before relying on results. There is no claim of production readiness.
+## Not executed for this revision
 
-The GitHub Actions workflow is included but has not run. The first successful
-native matrix is an important prerequisite for using this implementation for
-real analysis.
+The actual pinned Stan source tree is unavailable locally. New native C++
+services were reviewed against Stan 2.40.0 API source, but have not been
+compiled or run here. In particular, BFGS/Newton, ADVI, Laplace, Pathfinder,
+real gradients/Hessians, external header autodiff and full model ZIP reload
+must pass the nine native integration tests before relying on them. Previous
+CI successes apply only to the earlier repository, not the new ABI or code.
+Windows SDK builds and portable compiler profiles require native CI.
+
+The local environment lacks the exact pinned pybind11 3.1.0 and ArviZ 1.3.x /
+h5netcdf installation; CI targets these versions. The optional nutpie helper
+was not run against real nutpie/BridgeStan. No claim is made about direct
+nuts-rs ABI integration, Hessian accuracy on arbitrary targets, optimizer
+convergence, or native performance. Single-path Pathfinder is implemented;
+multi-path/PSIS resampling, dense/unit metrics and static HMC remain out of
+scope. Model ZIPs contain trusted source, not a sandbox or portable binary.

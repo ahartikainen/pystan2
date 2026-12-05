@@ -34,7 +34,7 @@ $(PS_HEADER): $(PS_COMMON)/model_pch.hpp $(PS_COMMON)/bridge.mk
 	$(COMPILE.cpp) $(PS_FLAGS) $(PS_PCH_FLAGS) -x c++-header -o $@ $<
 endif
 
-PS_OBJECTS = $(addprefix $(PS_COMMON)/,services.o sample_nuts.o sample_fixed.o optimize.o)
+PS_OBJECTS = $(addprefix $(PS_COMMON)/,services.o sample_nuts.o sample_fixed.o optimize.o variational.o laplace.o pathfinder.o)
 .PHONY: ps_prepare ps_model
 ps_prepare: bin/stanc$(EXE) $(SUNDIALS_TARGETS) $(TBB_TARGETS) $(PS_HEADER) $(PS_OBJECTS)
 

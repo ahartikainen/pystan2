@@ -1,10 +1,28 @@
-// GPL-3.0-only. Reusable LBFGS instantiation.
+// GPL-3.0-only. Reusable optimization service instantiations.
 #include "service_common.hpp"
 #include <stan/services/optimize/lbfgs.hpp>
+#include <stan/services/optimize/bfgs.hpp>
+#include <stan/services/optimize/newton.hpp>
 
+namespace {
+template<bool Jacobian>
+int run(ps::Model& model, ps::Context& init, const ps_options& o, ps::Interrupt& interrupt,
+        ps::Logger& logger, ps::Writer& init_writer, ps::Writer& writer) {
+  if (o.algorithm == 4)
+    return stan::services::optimize::newton<ps::Model, Jacobian>(model, init, o.seed,
+        o.chain, o.init_radius, o.samples, false, interrupt, logger, init_writer, writer);
+  if (o.algorithm == 3)
+    return stan::services::optimize::bfgs<ps::Model, Jacobian>(model, init, o.seed,
+        o.chain, o.init_radius, o.init_alpha, o.tol_obj, o.tol_rel_obj, o.tol_grad,
+        o.tol_rel_grad, o.tol_param, o.samples, false, 0, interrupt, logger, init_writer, writer);
+  return stan::services::optimize::lbfgs<ps::Model, Jacobian>(model, init, o.seed,
+      o.chain, o.init_radius, o.history_size, o.init_alpha, o.tol_obj, o.tol_rel_obj,
+      o.tol_grad, o.tol_rel_grad, o.tol_param, o.samples, false, 0, interrupt, logger,
+      init_writer, writer);
+}
+}
 int ps::optimize(Model& model, Context& init, const ps_options& o, Interrupt& interrupt,
                  Logger& logger, Writer& init_writer, Writer& writer) {
-  return stan::services::optimize::lbfgs<Model, false>(model, init, o.seed,
-      o.chain, o.init_radius, 5, 0.001, 1e-12, 1e4, 1e-8, 1e7, 1e-8,
-      o.samples, false, 0, interrupt, logger, init_writer, writer);
+  return o.jacobian ? run<true>(model, init, o, interrupt, logger, init_writer, writer)
+                    : run<false>(model, init, o, interrupt, logger, init_writer, writer);
 }

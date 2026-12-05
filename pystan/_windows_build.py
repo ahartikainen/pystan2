@@ -12,7 +12,15 @@ from pathlib import Path
 from . import _toolchain as tc
 from ._build import STAN_VERSION, BuildError, _hash, _run, _write
 
-SERVICES = ("services", "sample_nuts", "sample_fixed", "optimize")
+SERVICES = (
+    "services",
+    "sample_nuts",
+    "sample_fixed",
+    "optimize",
+    "variational",
+    "laplace",
+    "pathfinder",
+)
 SUNDIALS_LIBS = ("cvodes", "idas", "kinsol", "nvecserial")
 MACROS = (
     "PS_BUILD_PLUGIN",
@@ -158,6 +166,28 @@ def _prepare_tbb(tbb_include, common):
     archive.unlink(missing_ok=True)
 
 
+def _patch_stan_math(math, common):
+    """Private include overlay for the Stan Math 5.4.0 MSVC STL issue."""
+    relative = Path("stan/math/prim/core/init_threadpool_tbb.hpp")
+    source = math / relative
+    text = source.read_text(encoding="utf-8")
+    old = "std::from_chars(value.begin(), value.end(), num_threads)"
+    new = "std::from_chars(value.data(), value.data() + value.size(), num_threads)"
+    if old in text:
+        if "end != value.end()" not in text:
+            raise BuildError("Unexpected Stan Math from_chars header; cannot safely patch")
+        text = text.replace(old, new).replace(
+            "end != value.end()", "end != value.data() + value.size()"
+        )
+    elif new not in text:
+        raise BuildError("Unexpected Stan Math threadpool implementation")
+    overlay = common / "stan-math-overlay"
+    target = overlay / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _write(target, text.encode("utf-8"))
+    return overlay
+
+
 def _patch_sundials(source, common):
     include = common / "sundials-include"
     if not (include / "ready").is_file():
@@ -272,9 +302,10 @@ def build(root, common, config, jobs, model=None):
     *includes, sundials = dependency_paths(root)
     _prepare_tbb(includes[4], common)
     include = _patch_sundials(sundials, common)
+    overlay = _patch_stan_math(includes[1], common)
     args = [
         *flags(opt, family),
-        *["/I" + str(p) for p in (*includes, include, sundials / "src/sundials", common)],
+        *["/I" + str(p) for p in (overlay, *includes, include, sundials / "src/sundials", common)],
     ]
     # SUNDIALS C sources and the large C++ PCH are independent.
     groups = _sundials_sources(sundials)

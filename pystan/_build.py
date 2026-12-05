@@ -286,7 +286,16 @@ def _common_ready(root, common, config):
         from . import _windows_build
 
         return _windows_build.ready(folder, config)
-    required = ["ready", "services.o", "sample_nuts.o", "sample_fixed.o", "optimize.o"]
+    required = [
+        "ready",
+        "services.o",
+        "sample_nuts.o",
+        "sample_fixed.o",
+        "optimize.o",
+        "variational.o",
+        "laplace.o",
+        "pathfinder.o",
+    ]
     if config[3]:
         suffix = ".pch" if "clang" in config[0].name else ".gch"
         required.append("model_pch.hpp" + suffix)
@@ -404,12 +413,16 @@ def _program(file, model_code, charset):
     return model_code, None
 
 
-def _flags(options, paths):
+def _flags(options, paths, *, user_header=False):
     options = tuple(options or ())
     if not any(flag.startswith("--O") for flag in options):
         options = ("--O1", *options)
     # The compiler output location and model factory must remain under our control.
     allowed = {"--O0", "--O1", "--Oexperimental", "--warn-pedantic", "--warn-uninitialized"}
+    if user_header:
+        allowed.add("--allow-undefined")
+        if "--allow-undefined" not in options:
+            options += ("--allow-undefined",)
     if any(flag not in allowed for flag in options):
         raise ValueError(f"Unsupported stanc option; supported: {sorted(allowed)}")
     if paths:
@@ -419,28 +432,58 @@ def _flags(options, paths):
     return options
 
 
-def _translate(code, root, paths=(), options=(), *, jobs=None):
+def _translate(files, root, options=(), *, jobs=None, user_header=None):
+    """Cache stanc output by frozen source and flags, independent of input paths."""
     root = _source_check(root)
     stanc = _ensure_stanc(root, _jobs(jobs))
-    with tempfile.TemporaryDirectory(
-        prefix="stanc-", dir=root / _CACHE if (root / _CACHE).exists() else root
-    ) as temp:
-        temp = Path(temp)
-        stan_path = temp / "model.stan"
-        cpp_path = temp / "model.hpp"
-        stan_path.write_text(code, encoding="utf-8")
-        # Relative file names keep generated source stable across temporary directories.
-        warnings = _run(
-            [
-                str(stanc),
-                "--name=pystan_model",
-                *_flags(options, paths),
-                "--o=model.hpp",
-                "model.stan",
-            ],
-            temp,
+    flags = _flags(options, (".",), user_header=user_header is not None)
+    key = _hash(
+        STAN_VERSION,
+        stanc.read_bytes(),
+        *flags,
+        *(x for item in sorted(files.items()) for x in item),
+    )[:40]
+    folder = root / _CACHE / f"stanc-{key}"
+    with FileLock(str(folder) + ".lock"):
+        if (folder / "ready").is_file() and (folder / "model.hpp").is_file():
+            return (
+                (folder / "model.hpp").read_text(encoding="utf-8"),
+                (folder / "messages.txt").read_text(encoding="utf-8"),
+            )
+        folder.mkdir(exist_ok=True)
+        (folder / "ready").unlink(missing_ok=True)
+        for name, data in files.items():
+            if name == "model.stan" or name.startswith("stan_"):
+                _write(folder / name, data)
+        messages = _run(
+            [str(stanc), "--name=pystan_model", *flags, "--o=model.hpp", "model.stan"], folder
         )
-        return cpp_path.read_text(encoding="utf-8"), warnings
+        (folder / "messages.txt").write_text(messages, encoding="utf-8")
+        (folder / "ready").touch()
+        return (folder / "model.hpp").read_text(encoding="utf-8"), messages
+
+
+def _translated(files, header, options, name, root, jobs, paths=()):
+    from ._bundle import _validate
+
+    _validate(files, header)
+    cpp, messages = _translate(files, root, options, jobs=jobs, user_header=header)
+    if header:
+        cpp = f'#include <stan/model/model_header.hpp>\n#include "{header}"\n' + cpp
+    return {
+        "status": 0,
+        "model_code": files["original.stan"].decode("utf-8"),
+        "model_name": name,
+        "model_cppname": "pystan_model",
+        "cppcode": cpp,
+        "include_paths": [str(p) for p in paths],
+        "messages": messages,
+        "stan_version": STAN_VERSION,
+        "stan_home": str(root),
+        "source_files": files,
+        "user_header": header,
+        "stanc_options": tuple(options),
+    }
 
 
 def stanc(
@@ -451,6 +494,8 @@ def stanc(
     *,
     include_paths=None,
     stanc_options=None,
+    user_header=None,
+    cpp_include_paths=None,
     stan_home=None,
     verbose=False,
     obfuscate_model_name=True,
@@ -461,29 +506,27 @@ def stanc(
     paths = [Path(p).expanduser().resolve() for p in (include_paths or [])]
     if directory is not None:
         paths.insert(0, directory)
+    if directory is None and not paths:
+        paths.append(Path.cwd())
     root = _root_path(stan_home)
-    cpp, messages = _translate(code, root, paths, stanc_options or (), jobs=build_jobs)
-    if verbose and messages:
+    from ._bundle import _snapshot
+
+    files, header = _snapshot(
+        code, paths, user_header=user_header, cpp_include_paths=cpp_include_paths or ()
+    )
+    result = _translated(files, header, stanc_options or (), model_name, root, build_jobs, paths)
+    if verbose and result["messages"]:
         import logging
 
-        logging.getLogger(__name__).info("%s", messages.rstrip())
-    return {
-        "status": 0,
-        "model_code": code,
-        "model_name": model_name,
-        "model_cppname": "pystan_model",
-        "cppcode": cpp,
-        "include_paths": [str(p) for p in paths],
-        "messages": messages,
-        "stan_version": STAN_VERSION,
-        "stan_home": str(root),
-    }
+        logging.getLogger(__name__).info("%s", result["messages"].rstrip())
+    return result
 
 
-def build_model(cppcode, root=None, *, jobs=None):
+def build_model(cppcode, root=None, *, jobs=None, headers=None):
     """Build one model with a bounded job pool and reuse shared compiled parts."""
     root = _source_check(_root_path(root))
     jobs = _jobs(jobs)
+    headers = headers or {}
     config = _config(root)
     cache = root / _CACHE
     cache.mkdir(exist_ok=True)
@@ -491,7 +534,7 @@ def build_model(cppcode, root=None, *, jobs=None):
     # handles both model-specific and common compilation on the cold path.
     with FileLock(str(cache / "prepare.lock")):
         common = _common_sources(root, config)
-        key = _hash(common, cppcode)[:40]
+        key = _hash(common, cppcode, *(x for item in sorted(headers.items()) for x in item))[:40]
         relative = f"{_CACHE}/model-{key}"
         folder = root / relative
         library = folder / _LIB
@@ -504,6 +547,8 @@ def build_model(cppcode, root=None, *, jobs=None):
             return library
         folder.mkdir(exist_ok=True)
         _write(folder / "model.cpp", cppcode.encode("utf-8"))
+        for name, data in headers.items():
+            _write(folder / name, data)
         (folder / "ready").unlink(missing_ok=True)
         (root / common / "ready").unlink(missing_ok=True)
         library.unlink(missing_ok=True)

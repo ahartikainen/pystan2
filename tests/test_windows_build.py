@@ -148,3 +148,18 @@ def test_native_windows_pch_commands(tmp_path):
         assert ctypes.CDLL(str(dll)).answer() == 42
     wb._target(command, pch, env, outputs=(obj,))
     assert previous == pch.stat().st_mtime_ns
+
+
+def test_stan_math_from_chars_overlay(tmp_path):
+    from pystan import _windows_build
+
+    math = tmp_path / "math"
+    source = math / "stan/math/prim/core/init_threadpool_tbb.hpp"
+    source.parent.mkdir(parents=True)
+    old = "auto [end, ec] = std::from_chars(value.begin(), value.end(), num_threads);\nif (end != value.end()) {}\n"
+    source.write_text(old, encoding="utf-8")
+    overlay = _windows_build._patch_stan_math(math, tmp_path / "cache")
+    changed = (overlay / source.relative_to(math)).read_text(encoding="utf-8")
+    assert "std::from_chars(value.data(), value.data() + value.size(), num_threads)" in changed
+    assert "end != value.data() + value.size()" in changed
+    assert source.read_text(encoding="utf-8") == old

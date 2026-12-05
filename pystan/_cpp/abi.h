@@ -12,14 +12,18 @@
 #endif
 
 // No C++ ownership, STL objects, exceptions, or Python objects cross this ABI.
-#define PS_ABI_VERSION 1
+#define PS_ABI_VERSION 2
 struct ps_options {
   uint32_t seed, chain;
   int32_t warmup, samples, thin, save_warmup, algorithm, adapt, max_depth;
   double init_radius, stepsize, jitter, delta, gamma, kappa, t0;
   uint32_t init_buffer, term_buffer, window;
+  int32_t jacobian, history_size, grad_samples, elbo_samples, iterations;
+  int32_t adapt_iterations, eval_elbo, calculate_lp;
+  double init_alpha, tol_obj, tol_rel_obj, tol_grad, tol_rel_grad, tol_param, eta;
 };
-// algorithm: 0 = diagonal NUTS; 1 = fixed parameter; 2 = LBFGS.
+// 0 = NUTS, 1 = fixed parameter, 2 = LBFGS, 3 = BFGS, 4 = Newton,
+// 5 = meanfield, 6 = fullrank, 7 = Laplace, 8 = single-path Pathfinder.
 using ps_cancel_fn = int (*)(void*);
 extern "C" {
 PS_EXPORT int ps_abi_version() noexcept;
@@ -27,6 +31,17 @@ PS_EXPORT void* ps_create(const char*, uint32_t, char*, size_t) noexcept;
 PS_EXPORT void ps_destroy(void*) noexcept;
 PS_EXPORT const char* ps_metadata(void*) noexcept;
 PS_EXPORT const char* ps_adaptation(void*) noexcept;
+// Persistent-model C ABI. Unconstrained vectors and gradients are float64.
+// Hessian, when requested, is dense row-major. Caller owns every output buffer.
+PS_EXPORT size_t ps_num_params(void*) noexcept;
+PS_EXPORT size_t ps_num_constrained(void*, int, int) noexcept;
+PS_EXPORT int ps_evaluate(void*, const double*, size_t, int, int, double*, double*,
+                          double*, char*, size_t) noexcept;
+PS_EXPORT int ps_unconstrain(void*, const char*, double*, size_t, char*, size_t) noexcept;
+PS_EXPORT int ps_unconstrain_array(void*, const double*, size_t, double*, size_t,
+                                   char*, size_t) noexcept;
+PS_EXPORT int ps_constrain(void*, const double*, size_t, uint32_t, uint32_t, int, int,
+                           double*, size_t, char*, size_t) noexcept;
 PS_EXPORT int ps_run(void*, const char*, const ps_options*, double*, size_t,
                      size_t, size_t, ps_cancel_fn, void*, char*, size_t) noexcept;
 }

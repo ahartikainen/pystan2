@@ -17,4 +17,7 @@ using Writer = stan::callbacks::writer;
 int nuts(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&);
 int fixed(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&);
 int optimize(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&);
+int variational(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&);
+int laplace(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&);
+int pathfinder(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&);
 }

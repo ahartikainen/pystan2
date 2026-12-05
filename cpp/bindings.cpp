@@ -5,6 +5,7 @@
 #include <atomic>
 #include <array>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #ifdef _WIN32
@@ -24,6 +25,77 @@ struct Cancel {
   }
 };
 
+using Model = std::unique_ptr<void, decltype(&ps_destroy)>;
+using Vector = py::array_t<double, py::array::c_style | py::array::forcecast>;
+
+class BoundModel {
+  Model model_;
+  decltype(&ps_evaluate) evaluate_;
+  decltype(&ps_unconstrain) unconstrain_;
+  decltype(&ps_unconstrain_array) unconstrain_array_;
+  decltype(&ps_constrain) constrain_;
+  decltype(&ps_num_constrained) num_constrained_;
+  std::mutex mutex_;
+  void check(const Vector& x, size_t n) const {
+    if (x.ndim() != 1 || static_cast<size_t>(x.size()) != n)
+      throw py::value_error("Wrong parameter vector shape");
+  }
+  template<class F> void call(F f) {
+    std::array<char, 65536> error{};
+    int code;
+    {
+      py::gil_scoped_release release;
+      std::lock_guard<std::mutex> lock(mutex_);
+      code = f(error.data(), error.size());
+    }
+    if (code != 0) throw std::runtime_error(error.data());
+  }
+ public:
+  const std::string metadata;
+  const size_t num_params;
+  BoundModel(Model m, decltype(&ps_metadata) meta, decltype(&ps_num_params) count,
+             decltype(&ps_num_constrained) nc, decltype(&ps_evaluate) ev,
+             decltype(&ps_unconstrain) unc, decltype(&ps_unconstrain_array) unca,
+             decltype(&ps_constrain) con)
+      : model_(std::move(m)), evaluate_(ev), unconstrain_(unc), unconstrain_array_(unca),
+        constrain_(con), num_constrained_(nc), metadata(meta(model_.get())),
+        num_params(count(model_.get())) {}
+  size_t num_constrained(bool tp, bool gq) const {
+    return num_constrained_(model_.get(), tp, gq);
+  }
+  py::tuple evaluate(const Vector& x, bool propto, bool jacobian, bool hessian) {
+    check(x, num_params);
+    py::array_t<double> grad(num_params);
+    auto n = static_cast<py::ssize_t>(num_params);
+    py::array_t<double> hess(py::array::ShapeContainer{hessian ? n : 0, hessian ? n : 0});
+    double lp;
+    const auto* xp = x.data(); auto* gp = grad.mutable_data();
+    auto* hp = hessian ? hess.mutable_data() : nullptr;
+    call([&](char* error, size_t cap) {
+      return evaluate_(model_.get(), xp, num_params, propto, jacobian, &lp, gp, hp, error, cap);
+    });
+    if (hessian) return py::make_tuple(lp, grad, hess);
+    return py::make_tuple(lp, grad);
+  }
+  Vector unconstrain(const std::string& json) {
+    Vector out(num_params); auto* p = out.mutable_data();
+    call([&](char* e, size_t c) { return unconstrain_(model_.get(), json.c_str(), p, num_params, e, c); });
+    return out;
+  }
+  Vector unconstrain_array(const Vector& x) {
+    size_t n = num_constrained(false, false); check(x, n);
+    Vector out(num_params); auto* p = out.mutable_data(); const auto* xp = x.data();
+    call([&](char* e, size_t c) { return unconstrain_array_(model_.get(), xp, n, p, num_params, e, c); });
+    return out;
+  }
+  Vector constrain(const Vector& x, uint32_t seed, uint32_t chain, bool tp, bool gq) {
+    check(x, num_params); size_t n = num_constrained(tp, gq);
+    Vector out(n); auto* p = out.mutable_data(); const auto* xp = x.data();
+    call([&](char* e, size_t c) { return constrain_(model_.get(), xp, num_params, seed, chain, tp, gq, p, n, e, c); });
+    return out;
+  }
+};
+
 class Library {
 #ifdef _WIN32
   HMODULE handle_;
@@ -35,6 +107,12 @@ class Library {
   decltype(&ps_metadata) metadata_;
   decltype(&ps_run) run_;
   decltype(&ps_adaptation) adaptation_;
+  decltype(&ps_num_params) num_params_;
+  decltype(&ps_num_constrained) num_constrained_;
+  decltype(&ps_evaluate) evaluate_;
+  decltype(&ps_unconstrain) unconstrain_;
+  decltype(&ps_unconstrain_array) unconstrain_array_;
+  decltype(&ps_constrain) constrain_;
 
   template<class T> T symbol(const char* name) {
 #ifdef _WIN32
@@ -46,7 +124,6 @@ class Library {
     return reinterpret_cast<T>(ptr);
   }
 
-  using Model = std::unique_ptr<void, decltype(&ps_destroy)>;
   Model model(const std::string& data, uint32_t seed) const {
     std::array<char, 65536> error{};
     Model result(create_(data.c_str(), seed, error.data(), error.size()), destroy_);
@@ -74,6 +151,12 @@ class Library {
       metadata_ = symbol<decltype(metadata_)>("ps_metadata");
       run_ = symbol<decltype(run_)>("ps_run");
       adaptation_ = symbol<decltype(adaptation_)>("ps_adaptation");
+      num_params_ = symbol<decltype(num_params_)>("ps_num_params");
+      num_constrained_ = symbol<decltype(num_constrained_)>("ps_num_constrained");
+      evaluate_ = symbol<decltype(evaluate_)>("ps_evaluate");
+      unconstrain_ = symbol<decltype(unconstrain_)>("ps_unconstrain");
+      unconstrain_array_ = symbol<decltype(unconstrain_array_)>("ps_unconstrain_array");
+      constrain_ = symbol<decltype(constrain_)>("ps_constrain");
     } catch (...) {
 #ifdef _WIN32
       FreeLibrary(handle_);
@@ -94,6 +177,12 @@ class Library {
     return metadata_(m.get());
   }
 
+  std::unique_ptr<BoundModel> bind(const std::string& data, uint32_t seed) const {
+    py::gil_scoped_release release;
+    return std::make_unique<BoundModel>(model(data, seed), metadata_, num_params_,
+      num_constrained_, evaluate_, unconstrain_, unconstrain_array_, constrain_);
+  }
+
   py::tuple run(const std::string& data, const std::string& init,
                   const py::dict& settings, py::array output, py::ssize_t chain_index,
                   Cancel& cancel) const {
@@ -105,6 +194,13 @@ class Library {
     PS_FIELD(delta); PS_FIELD(gamma); PS_FIELD(kappa); PS_FIELD(t0);
     PS_FIELD(init_buffer); PS_FIELD(term_buffer); PS_FIELD(window);
 #undef PS_FIELD
+#define PS_OPTION(x) if (settings.contains(#x)) o.x = settings[#x].cast<decltype(o.x)>()
+    PS_OPTION(jacobian); PS_OPTION(history_size); PS_OPTION(grad_samples);
+    PS_OPTION(elbo_samples); PS_OPTION(iterations); PS_OPTION(adapt_iterations);
+    PS_OPTION(eval_elbo); PS_OPTION(calculate_lp); PS_OPTION(init_alpha);
+    PS_OPTION(tol_obj); PS_OPTION(tol_rel_obj); PS_OPTION(tol_grad);
+    PS_OPTION(tol_rel_grad); PS_OPTION(tol_param); PS_OPTION(eta);
+#undef PS_OPTION
     if (output.ndim() != 3 || !output.dtype().is(py::dtype::of<double>()) ||
         !(output.flags() & py::array::f_style) || !output.writeable() ||
         chain_index < 0 || chain_index >= output.shape(1) ||
@@ -132,6 +228,14 @@ class Library {
 PYBIND11_MODULE(_native, m) {
   m.doc() = "Private native Stan model loader and NumPy buffer bridge";
   py::class_<Cancel>(m, "Cancel").def(py::init<>()).def("request", &Cancel::request);
+  py::class_<BoundModel>(m, "BoundModel")
+      .def_readonly("metadata", &BoundModel::metadata)
+      .def_readonly("num_params", &BoundModel::num_params)
+      .def("num_constrained", &BoundModel::num_constrained)
+      .def("evaluate", &BoundModel::evaluate)
+      .def("unconstrain", &BoundModel::unconstrain)
+      .def("unconstrain_array", &BoundModel::unconstrain_array)
+      .def("constrain", &BoundModel::constrain);
   py::class_<Library>(m, "Library")
-      .def(py::init<const py::str&>()).def("describe", &Library::describe).def("run", &Library::run);
+      .def(py::init<const py::str&>()).def("describe", &Library::describe).def("run", &Library::run).def("bind", &Library::bind);
 }

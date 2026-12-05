@@ -18,7 +18,17 @@ from pathlib import Path
 import numpy as np
 
 from . import _build
-from .fit import FIXED_COLUMNS, NUTS_COLUMNS, OPT_COLUMNS, StanFit, _Layout
+from .fit import (
+    FIXED_COLUMNS,
+    LAPLACE_COLUMNS,
+    NUTS_COLUMNS,
+    OPT_COLUMNS,
+    PATHFINDER_COLUMNS,
+    VI_COLUMNS,
+    StanFit,
+    StanOptimization,
+    _Layout,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +52,25 @@ def _real(value, name, *, lower=0, upper=math.inf, strict=False):
     if not math.isfinite(value) or not lower <= value <= upper or (strict and value == lower):
         raise ValueError(f"Invalid {name}: {value}")
     return value
+
+
+def _optimizer_options(
+    history_size, init_alpha, tol_obj, tol_rel_obj, tol_grad, tol_rel_grad, tol_param
+):
+    return {
+        "history_size": _int(history_size, "history_size", 1),
+        **{
+            name: _real(value, name)
+            for name, value in {
+                "init_alpha": init_alpha,
+                "tol_obj": tol_obj,
+                "tol_rel_obj": tol_rel_obj,
+                "tol_grad": tol_grad,
+                "tol_rel_grad": tol_rel_grad,
+                "tol_param": tol_param,
+            }.items()
+        },
+    }
 
 
 def _seed(value):
@@ -184,6 +213,8 @@ class StanModel:
         stan_home=None,
         build_jobs=None,
         stanc_options=None,
+        user_header=None,
+        cpp_include_paths=None,
         verbose=False,
         obfuscate_model_name=True,
     ):
@@ -195,6 +226,8 @@ class StanModel:
                 model_name=model_name,
                 include_paths=include_paths,
                 stanc_options=stanc_options,
+                user_header=user_header,
+                cpp_include_paths=cpp_include_paths,
                 stan_home=stan_home,
                 verbose=verbose,
                 obfuscate_model_name=obfuscate_model_name,
@@ -211,8 +244,38 @@ class StanModel:
         self._cppcode = translated["cppcode"]
         self._stan_home = _build._root_path(stan_home or translated.get("stan_home"))
         self.model_include_paths = translated["include_paths"]
-        self.library_path = _build.build_model(self._cppcode, self._stan_home, jobs=build_jobs)
+        self._source_files = translated.get("source_files")
+        self._user_header = translated.get("user_header")
+        self._stanc_options = translated.get("stanc_options", ())
+        self._headers = {
+            n: b for n, b in (self._source_files or {}).items() if n.startswith("cpp_")
+        }
+        self.library_path = _build.build_model(
+            self._cppcode, self._stan_home, jobs=build_jobs, headers=self._headers
+        )
         self._library = _build.load_library(self.library_path, self._stan_home)
+
+    def save(self, path):
+        """Save a portable source ZIP, including frozen Stan and C++ includes."""
+        from ._bundle import write_bundle
+
+        if self._source_files is None:
+            raise ValueError("This model has no frozen source snapshot")
+        return write_bundle(
+            path, self._source_files, self._user_header, self._stanc_options, self.model_name
+        )
+
+    @classmethod
+    def load(cls, path, *, stan_home=None, build_jobs=None):
+        """Compile a trusted portable source bundle or reuse the local cache."""
+        from ._bundle import read_bundle
+
+        info, files = read_bundle(path)
+        root = _build._root_path(stan_home)
+        result = _build._translated(
+            files, info["user_header"], info["stanc_options"], info["model_name"], root, build_jobs
+        )
+        return cls(stanc_ret=result, stan_home=root, build_jobs=build_jobs)
 
     def get_cppcode(self):
         return self._cppcode
@@ -316,7 +379,7 @@ class StanModel:
             pars=pars,
             messages=messages,
             adaptation=adaptation,
-        )
+        )._attach_library(self._library)
 
     def sampling(
         self,
@@ -372,6 +435,118 @@ class StanModel:
             pars=pars if pars is not None and len(pars) else None,
         )
 
+    def bind(self, data=None, *, seed=None):
+        """Bind data once for density, derivative and parameter transformations."""
+        from ._density import BoundModel
+
+        return BoundModel(self._library.bind(_encode(_json_mapping(data)), _seed(seed)))
+
+    def log_prob(self, params, data=None, *, jacobian=True, propto=True):
+        """Convenience density and gradient at a constrained parameter mapping."""
+        bound = self.bind(data)
+        return bound.log_density_gradient(
+            bound.unconstrain_params(params), jacobian=jacobian, propto=propto
+        )
+
+    def sample_external(self, sampler, data=None, *, seed=None, **kwargs):
+        """Call a third-party sampler adapter with a persistent BoundModel."""
+        return sampler(self.bind(data, seed=seed), **kwargs)
+
+    def sample_nutpie(self, data=None, **kwargs):
+        """Optional nuts-rs via nutpie's own BridgeStan compiler (separate build)."""
+        if (
+            getattr(self, "_user_header", None)
+            or any(n.startswith("stan_") for n in (getattr(self, "_source_files", None) or {}))
+            or getattr(self, "_stanc_options", ())
+        ):
+            raise NotImplementedError(
+                "nutpie adapter currently supports self-contained default Stan source only"
+            )
+        import nutpie
+
+        # nutpie uses a separate compiler and its own model caching; do not
+        # imply that our private ABI is a BridgeStan library.
+        compiled = nutpie.compile_stan_model(code=self.model_code)
+        return nutpie.sample(compiled.with_data(**_json_mapping(data)), **kwargs)
+
+    def _single_service(self, data, seed, inits, algorithm, diagnostics, rows, options):
+        seed = _seed(seed)
+        input_data = _json_mapping(data)
+        encoded = _encode(input_data)
+        init_json, radius = _inits(inits, [1], 2.0)[0]
+        metadata = self._library.describe(encoded, seed)
+        layout, nparams = _Layout.from_metadata(metadata, diagnostics)
+        if not nparams:
+            raise ValueError("Inference requires at least one unconstrained parameter")
+        output = np.empty((rows, 1, len(layout.columns)), dtype=np.float64, order="F")
+        settings = {
+            **_control(None, 0),
+            "seed": seed,
+            "chain": 1,
+            "warmup": 0,
+            "samples": rows,
+            "thin": 1,
+            "save_warmup": 0,
+            "algorithm": algorithm,
+            "init_radius": radius,
+            **options,
+        }
+        cancel = _native_module().Cancel()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(self._library.run, encoded, init_json, settings, output, 0, cancel)
+            try:
+                messages, _ = future.result()
+            except BaseException:
+                cancel.request()
+                raise
+        return output, layout, metadata, input_data, seed, messages
+
+    def optimize(
+        self,
+        data=None,
+        *,
+        seed=None,
+        inits="random",
+        iter=2000,
+        algorithm="LBFGS",
+        jacobian=False,
+        history_size=5,
+        init_alpha=0.001,
+        tol_obj=1e-12,
+        tol_rel_obj=1e4,
+        tol_grad=1e-8,
+        tol_rel_grad=1e7,
+        tol_param=1e-8,
+    ):
+        """CmdStanPy-style point optimization with LBFGS, BFGS or Newton."""
+        algorithms = {"LBFGS": 2, "BFGS": 3, "NEWTON": 4}
+        algorithm = algorithm.upper()
+        if algorithm not in algorithms:
+            raise ValueError(f"Unsupported optimizer: {algorithm}")
+        options = _optimizer_options(
+            history_size, init_alpha, tol_obj, tol_rel_obj, tol_grad, tol_rel_grad, tol_param
+        )
+        raw, layout, meta, data, seed, messages = self._single_service(
+            data,
+            seed,
+            inits,
+            algorithms[algorithm],
+            OPT_COLUMNS,
+            1,
+            {**options, "samples": _int(iter, "iter", 1), "jacobian": int(bool(jacobian))},
+        )
+        params, _ = _Layout.from_metadata(meta, (), parameters_only=True)
+        return StanOptimization(
+            raw,
+            layout,
+            params,
+            jacobian=bool(jacobian),
+            algorithm=algorithm,
+            seed=seed,
+            data=data,
+            messages=messages,
+        )
+
     def optimizing(
         self,
         data=None,
@@ -383,44 +558,207 @@ class StanModel:
         as_vector=True,
         **kwargs,
     ):
-        """Legacy LBFGS point estimate (unadjusted log density)."""
-        if (algorithm or "LBFGS").upper() != "LBFGS" or sample_file is not None:
-            raise NotImplementedError("Only in-memory LBFGS optimization is supported")
-        iterations = _int(kwargs.pop("iter", 2000), "iter", 1)
+        """Legacy PyStan 2 optimizer and return format."""
+        if sample_file is not None:
+            raise NotImplementedError("CSV writing is not implemented")
         kwargs.pop("refresh", None)
-        if kwargs:
-            raise NotImplementedError(f"Unsupported optimizer options: {', '.join(kwargs)}")
-        seed = _seed(seed)
-        encoded = _encode(_json_mapping(data))
-        init_json, radius = _inits(init, [1], 2.0)[0]
-        layout, _ = _Layout.from_metadata(self._library.describe(encoded, seed), OPT_COLUMNS)
-        output = np.empty((1, 1, len(layout.columns)), dtype=np.float64, order="F")
-        settings = {
-            **_control(None, 0),
-            "seed": seed,
-            "chain": 1,
-            "warmup": 0,
-            "samples": iterations,
-            "thin": 1,
-            "save_warmup": 0,
-            "algorithm": 2,
-            "init_radius": radius,
-        }
-        cancel = _native_module().Cancel()
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(self._library.run, encoded, init_json, settings, output, 0, cancel)
-            try:
-                future.result()
-            except BaseException:
-                cancel.request()
-                raise
-        params = OrderedDict((n, layout.variable(n, output)[0, 0]) for n in layout.variables)
-        if as_vector:
-            return params
-        return OrderedDict(par=params, value=float(output[0, 0, 0]))
+        result = self.optimize(
+            data, seed=seed, inits=init, algorithm=algorithm or "LBFGS", **kwargs
+        )
+        return (
+            result.stan_variables()
+            if as_vector
+            else OrderedDict(par=result.stan_variables(), value=result.lp)
+        )
 
-    def optimize(self, data=None, *, seed=None, inits="random", iter=2000):
-        return self.optimizing(data, seed=seed, init=inits, iter=iter, as_vector=False)
+    def _service_fit(self, result, method, *, drop_first=False):
+        raw, layout, _, data, seed, messages = result
+        fit = StanFit(
+            np.asfortranarray(raw[1:]) if drop_first else raw,
+            layout,
+            seed=seed,
+            data=data,
+            model_code=self.model_code,
+            model_name=self.model_name,
+            messages=[messages],
+            method=method,
+        )
+        if drop_first:
+            fit.variational_mean = {n: layout.variable(n, raw)[0, 0] for n in layout.variables}
+        return fit._attach_library(self._library)
+
+    def variational(
+        self,
+        data=None,
+        *,
+        seed=None,
+        inits="random",
+        algorithm="meanfield",
+        iter=10000,
+        grad_samples=1,
+        elbo_samples=100,
+        eta=1.0,
+        adapt_engaged=True,
+        adapt_iter=50,
+        tol_rel_obj=0.01,
+        eval_elbo=100,
+        output_samples=1000,
+    ):
+        """Native meanfield/fullrank ADVI. Return approximate draws and variational_mean."""
+        algorithm = algorithm.lower()
+        if algorithm not in {"meanfield", "fullrank"}:
+            raise ValueError("algorithm must be meanfield or fullrank")
+        draws = _int(output_samples, "output_samples", 1, 2**31 - 2)
+        result = self._single_service(
+            data,
+            seed,
+            inits,
+            5 if algorithm == "meanfield" else 6,
+            VI_COLUMNS,
+            draws + 1,
+            {
+                "samples": draws,
+                "iterations": _int(iter, "iter", 1),
+                "grad_samples": _int(grad_samples, "grad_samples", 1),
+                "elbo_samples": _int(elbo_samples, "elbo_samples", 1),
+                "eta": _real(eta, "eta", strict=True),
+                "adapt": int(bool(adapt_engaged)),
+                "adapt_iterations": _int(adapt_iter, "adapt_iter", 1),
+                "tol_rel_obj": _real(tol_rel_obj, "tol_rel_obj", strict=True),
+                "eval_elbo": _int(eval_elbo, "eval_elbo", 1),
+            },
+        )
+        return self._service_fit(result, "advi_" + algorithm, drop_first=True)
+
+    def vb(self, data=None, *, seed=None, init="random", algorithm="meanfield", **kwargs):
+        """Core legacy ADVI mapping; no CSV or diagnostic files are generated."""
+        kwargs.pop("verbose", None)
+        for name in ("sample_file", "diagnostic_file"):
+            if kwargs.pop(name, None) is not None:
+                raise NotImplementedError("ADVI file output is not implemented")
+        fit = self.variational(data, seed=seed, inits=init, algorithm=algorithm, **kwargs)
+        from .fit import _legacy_name
+
+        names = fit._layout.flat
+        mean = [
+            np.asarray(fit.variational_mean[n.split(".")[0]])[
+                tuple(int(i) - 1 for i in n.split(".")[1:])
+            ]
+            for n in names
+        ]
+        return {
+            "args": {"seed": fit.seed, "algorithm": algorithm},
+            "sampler_param_names": [_legacy_name(n) for n in names],
+            "sampler_params": [fit.stan_variable(n) for n in names],
+            "mean_par_names": [_legacy_name(n) for n in names],
+            "mean_pars": mean,
+        }
+
+    def laplace_sample(
+        self,
+        data=None,
+        *,
+        mode=None,
+        draws=1000,
+        jacobian=True,
+        seed=None,
+        calculate_lp=True,
+        optimize_kwargs=None,
+    ):
+        """Native Gaussian Laplace approximation around a compatible mode."""
+        if isinstance(mode, StanOptimization) and data is None:
+            data = mode.data
+        if mode is None:
+            mode = self.optimize(data, seed=seed, jacobian=jacobian, **(optimize_kwargs or {}))
+        if isinstance(mode, StanOptimization):
+            if mode.jacobian != bool(jacobian):
+                raise ValueError("Mode and Laplace Jacobian settings must match")
+            if _json_mapping(data) != mode.data:
+                raise ValueError("Mode was optimized with different data")
+            mode = mode.create_inits()
+        if not isinstance(mode, Mapping):
+            raise TypeError("mode must be a StanOptimization or constrained parameter mapping")
+        result = self._single_service(
+            data,
+            seed,
+            mode,
+            7,
+            LAPLACE_COLUMNS,
+            _int(draws, "draws", 1),
+            {"jacobian": int(bool(jacobian)), "calculate_lp": int(bool(calculate_lp))},
+        )
+        return self._service_fit(result, "laplace")
+
+    def pathfinder(
+        self,
+        data=None,
+        *,
+        seed=None,
+        inits="random",
+        num_paths=1,
+        num_draws=1000,
+        num_elbo_draws=25,
+        max_lbfgs_iters=1000,
+        calculate_lp=True,
+        history_size=5,
+        init_alpha=0.001,
+        tol_obj=1e-12,
+        tol_rel_obj=1e4,
+        tol_grad=1e-8,
+        tol_rel_grad=1e7,
+        tol_param=1e-8,
+    ):
+        """Native single-path Pathfinder (multi-path/PSIS resampling not implemented)."""
+        if num_paths != 1:
+            raise NotImplementedError("Only single-path Pathfinder is implemented")
+        options = _optimizer_options(
+            history_size, init_alpha, tol_obj, tol_rel_obj, tol_grad, tol_rel_grad, tol_param
+        )
+        draws = _int(num_draws, "num_draws", 1)
+        result = self._single_service(
+            data,
+            seed,
+            inits,
+            8,
+            PATHFINDER_COLUMNS,
+            draws,
+            {
+                **options,
+                "iterations": _int(max_lbfgs_iters, "max_lbfgs_iters", 1),
+                "elbo_samples": _int(num_elbo_draws, "num_elbo_draws", 1, draws),
+                "calculate_lp": int(bool(calculate_lp)),
+            },
+        )
+        return self._service_fit(result, "pathfinder")
+
+    def generate_quantities(self, data=None, *, previous_fit, seed=None):
+        """Evaluate transformed parameters and generated quantities on existing draws."""
+        if not isinstance(previous_fit, (StanFit, StanOptimization)):
+            raise TypeError("previous_fit must be a StanFit or StanOptimization")
+        input_data = _json_mapping(previous_fit.data if data is None else data)
+        seed = _seed(seed)
+        bound = self.bind(input_data, seed=seed)
+        source = previous_fit.draws() if isinstance(previous_fit, StanFit) else previous_fit._output
+        indices = [previous_fit._layout.lookup[n] for n in bound.constrained_param_names]
+        rows, chains = source.shape[:2]
+        output = np.empty((rows, chains, len(bound._layout.columns)), dtype=np.float64, order="F")
+        rng = np.random.default_rng(seed)
+        for c in range(chains):
+            for i in range(rows):
+                theta = bound.unconstrain_array(source[i, c, indices])
+                output[i, c] = bound._native.constrain(
+                    theta, int(rng.integers(1, 2**32)), c + 1, True, True
+                )
+        return StanFit(
+            output,
+            bound._layout,
+            chain_ids=previous_fit.chain_ids if isinstance(previous_fit, StanFit) else [1],
+            data=input_data,
+            seed=seed,
+            model_name=self.model_name,
+            model_code=self.model_code,
+            method="generate_quantities",
+        )._attach_library(self._library)
 
     def __getstate__(self):
         state = self.__dict__.copy()
@@ -429,7 +767,9 @@ class StanModel:
 
     def __setstate__(self, state):
         self.__dict__.update(state)
-        self.library_path = _build.build_model(self._cppcode, self._stan_home)
+        self.library_path = _build.build_model(
+            self._cppcode, self._stan_home, headers=getattr(self, "_headers", {})
+        )
         self._library = _build.load_library(self.library_path, self._stan_home)
 
     def __repr__(self):
@@ -447,6 +787,8 @@ def stan(
     build_jobs=None,
     include_paths=None,
     stanc_options=None,
+    user_header=None,
+    cpp_include_paths=None,
     **kwargs,
 ):
     """Legacy one-call compile-and-sample helper."""
@@ -462,5 +804,7 @@ def stan(
         build_jobs=build_jobs,
         include_paths=include_paths,
         stanc_options=stanc_options,
+        user_header=user_header,
+        cpp_include_paths=cpp_include_paths,
     )
     return model.sampling(data=data, **kwargs)

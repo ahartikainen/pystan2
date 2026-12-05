@@ -119,3 +119,53 @@ def test_legacy_bridge(fake_model):
         fake_model.sampling(control={"metric": "dense_e"})
     with pytest.raises(ValueError):
         fake_model.sample(chains=0)
+
+
+@pytest.mark.bridge
+def test_bound_model(fake_model):
+    bound = fake_model.bind(seed=3)
+    assert bound.num_params == 1
+    assert bound.unconstrained_param_names == ("x",)
+    assert bound.log_prob([2.0]) == -2
+    lp, grad, hess = bound.log_density_hessian(np.array([2.0]))
+    assert lp == -2
+    np.testing.assert_array_equal(grad, [-2])
+    np.testing.assert_array_equal(hess, [[-1]])
+    np.testing.assert_array_equal(bound.unconstrain_params({"x": 2.0}), [2])
+    assert bound.constrain_params([3.0]) == {"x": 3.0}
+    with pytest.raises(ValueError, match="shape"):
+        bound.log_density_gradient([1, 2])
+    assert fake_model.sample_external(lambda m: m.log_prob([2.0])) == -2
+    fit = fake_model.sample(chains=1, iter_warmup=0, iter_sampling=2)
+    assert fit.log_prob([2.0]) == -2
+    np.testing.assert_array_equal(fit.grad_log_prob([2.0]), [-2])
+    np.testing.assert_array_equal(fit.constrain_pars([2.0]), [2])
+    np.testing.assert_array_equal(fit.unconstrain_pars({"x": 2.0}), [2])
+
+
+@pytest.mark.bridge
+def test_approximation_interfaces(fake_model):
+    result = fake_model.optimize(algorithm="Newton", jacobian=True)
+    assert result.create_inits() == {"x": 10200}
+    assert result.jacobian is True
+    assert result["par"] == result.stan_variables()
+    vi = fake_model.variational(output_samples=10)
+    assert vi.draws().shape == (10, 1, 4)
+    assert vi.method == "advi_meanfield"
+    assert vi.variational_mean == {"x": 10300}
+    assert vi.stan_variable("x")[0] == 10301
+    assert "lp" not in vi._groups()["sample_stats"]
+    assert len(fake_model.vb(output_samples=10)["sampler_params"][0]) == 10
+    laplace = fake_model.laplace_sample(mode=result, draws=8)
+    assert laplace.draws().shape == (8, 1, 3)
+    assert set(laplace.extract()) == {"x"}
+    assert laplace.to_datatree().posterior.attrs["inference_method"] == "laplace"
+    pathfinder = fake_model.pathfinder(num_draws=10, num_elbo_draws=5)
+    assert pathfinder.draws().shape == (10, 1, 4)
+    gq = fake_model.generate_quantities(previous_fit=pathfinder, seed=3)
+    assert gq.column_names == ("x",)
+    np.testing.assert_array_equal(gq.stan_variable("x"), pathfinder.stan_variable("x"))
+    with pytest.raises(NotImplementedError):
+        fake_model.pathfinder(num_paths=2)
+    with pytest.raises(ValueError, match="Jacobian"):
+        fake_model.laplace_sample(mode=result, jacobian=False)

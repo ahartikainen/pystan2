@@ -36,7 +36,17 @@ def test_single_model_make_graph(tmp_path, monkeypatch, compiler_name, use_pch):
     (sources / "service_common.hpp").write_text(
         "#pragma once\n#include <stan/model/model_header.hpp>\n", encoding="utf-8"
     )
-    for i, name in enumerate(("services", "sample_nuts", "sample_fixed", "optimize")):
+    for i, name in enumerate(
+        (
+            "services",
+            "sample_nuts",
+            "sample_fixed",
+            "optimize",
+            "variational",
+            "laplace",
+            "pathfinder",
+        )
+    ):
         (sources / f"{name}.cpp").write_text(
             f'#include "service_common.hpp"\nint {name}() {{return {i};}}\n', encoding="utf-8"
         )
@@ -86,7 +96,7 @@ extern "C" __attribute__((visibility("default"))) int answer() {
     assert not any("ps_prepare" in call for call in calls)
     common = next((root / _build._CACHE).glob("common-*"))
     objects = list(common.glob("*.o"))
-    assert len(objects) == 4
+    assert len(objects) == 7
     headers = list(common.glob("*.gch")) + list(common.glob("*.pch"))
     assert len(headers) == int(use_pch)
     if use_pch and compiler_name == "g++":

@@ -33,7 +33,16 @@ def models():
     }
     suffix = ".obj" if os.name == "nt" else ".o"
     assert {
-        name + suffix for name in ("services", "sample_nuts", "sample_fixed", "optimize")
+        name + suffix
+        for name in (
+            "services",
+            "sample_nuts",
+            "sample_fixed",
+            "optimize",
+            "variational",
+            "laplace",
+            "pathfinder",
+        )
     } <= cached.keys()
     if config[3]:
         assert any(p.endswith((".gch", ".pch")) for p in cached)
@@ -110,3 +119,74 @@ def test_arviz_native_file(models, tmp_path):
         for group in tree.children:
             xr.testing.assert_equal(restored[group].to_dataset(), tree[group].to_dataset())
         assert not az.summary(restored, var_names=["mu"], kind="stats").empty
+
+
+def test_density_and_optimization(models):
+    model, _ = models
+    data = {"N": 3, "y": [1.0, 1.0, 1.0]}
+    bound = model.bind(data, seed=11)
+    theta = bound.unconstrain_params({"mu": 0.5})
+    lp, gradient, hessian = bound.log_density_hessian(theta)
+    assert np.isfinite(lp)
+    np.testing.assert_allclose(gradient, [1.0], atol=1e-10)
+    np.testing.assert_allclose(hessian, [[-4.0]], atol=1e-6)
+    assert bound.constrain_params(theta)["mu"] == pytest.approx(0.5)
+    for algorithm in ("LBFGS", "BFGS", "Newton"):
+        mode = model.optimize(data, algorithm=algorithm, seed=2, jacobian=True)
+        assert mode.create_inits()["mu"] == pytest.approx(0.75, abs=1e-4)
+    gq = model.generate_quantities(previous_fit=mode, seed=1)
+    assert gq.stan_variable("log_lik").shape == (1, 3)
+    np.testing.assert_allclose(gq.stan_variable("mu"), [0.75], atol=1e-4)
+    approx = model.laplace_sample(mode=mode, draws=100, seed=13)
+    assert approx.draws().shape == (100, 1, 6)
+    assert abs(approx.stan_variable("mu").mean() - 0.75) < 0.25
+
+
+@pytest.mark.parametrize("algorithm", ["meanfield", "fullrank"])
+def test_native_advi(models, algorithm):
+    model, _ = models
+    fit = model.variational(
+        {"N": 3, "y": [1.0, 1.0, 1.0]}, algorithm=algorithm, iter=1000, output_samples=50, seed=11
+    )
+    assert fit.draws().shape == (50, 1, 7)
+    assert np.isfinite(fit.stan_variable("mu")).all()
+    assert fit.to_datatree().posterior.mu.shape == (1, 50)
+
+
+def test_native_pathfinder(models):
+    model, _ = models
+    fit = model.pathfinder(
+        {"N": 3, "y": [1.0, 1.0, 1.0]}, num_draws=60, num_elbo_draws=10, seed=31, inits={"mu": -1.5}
+    )
+    assert fit.draws().shape == (60, 1, 7)
+    assert np.isfinite(fit.stan_variable("mu")).all()
+
+
+def test_external_header_bundle(tmp_path):
+    source = tmp_path / "model.stan"
+    functions = tmp_path / "functions.stan"
+    functions.write_text(
+        "real scale_square(real x);\nreal f(real x) { return scale_square(x); }", encoding="utf-8"
+    )
+    source.write_text(
+        "functions {\n#include functions.stan\n}\nparameters { real x; }\nmodel { target += -f(x); }",
+        encoding="utf-8",
+    )
+    helper = tmp_path / "factor.hpp"
+    helper.write_text("#pragma once\nconstexpr double factor = 2.;\n", encoding="utf-8")
+    header = tmp_path / "functions.hpp"
+    header.write_text(
+        '#include "factor.hpp"\nnamespace pystan_model_namespace {\ntemplate<typename T> auto scale_square(const T& x, std::ostream*) { return factor*x*x; }\n}',
+        encoding="utf-8",
+    )
+    model = StanModel(file=source, user_header=header, build_jobs=2)
+    lp, grad, hess = model.bind().log_density_hessian([0.5])
+    assert lp == pytest.approx(-0.5)
+    np.testing.assert_allclose(grad, [-2.0])
+    np.testing.assert_allclose(hess, [[-4.0]], atol=1e-6)
+    bundle = model.save(tmp_path / "saved.zip")
+    for file in (source, functions, helper, header):
+        file.unlink()
+    loaded = StanModel.load(bundle, build_jobs=2)
+    assert loaded.library_path == model.library_path
+    assert loaded.bind().log_prob([0.5]) == lp

@@ -204,7 +204,7 @@ The cached parts are:
   or Clang `.pch` (enabled by default). This uses the same PIC, threading,
   visibility, optimization and compiler settings as the model library.
 - Four independent service objects: lifecycle/dispatch, NUTS, fixed-parameter
-  sampling and LBFGS. Their templates use Stan's `model_base` interface rather
+  sampling, optimization, ADVI, Laplace and single-path Pathfinder. Their templates use Stan's `model_base` interface rather
   than the generated model type, so the objects are reusable.
 - The upstream TBB and Sundials dependencies and the stanc3 compiler.
 
@@ -298,7 +298,7 @@ params = model.optimizing(data=data, seed=123)  # LBFGS point estimate
 ```
 
 Supported compatibility calls include `StanModel`, `stan`, `stanc`, `sampling`,
-`optimizing`, `extract`, indexing, `flatnames`, `sim`, `get_sampler_params`,
+`optimizing`, core `vb`, `extract`, indexing, `flatnames`, `sim`, `get_sampler_params`,
 `get_logposterior`, `get_seed`, `get_stancode` and `get_adaptation_info`.
 Legacy `iter` includes warmup; modern `iter_sampling` does not. Legacy `sampling`
 saves warmup by default. `pars` selects complete variables for legacy extraction
@@ -309,18 +309,166 @@ loaded by this implementation. New fit pickles contain NumPy data; new model
 pickles contain generated source and rebuild/load the library on restoration.
 As with all Python pickles, never unpickle untrusted data.
 
-NUTS with diagonal metric and adaptation, diagonal NUTS without adaptation,
-fixed-parameter sampling, and LBFGS (unadjusted log-density target) are the
-implemented native service targets. Legacy arguments not supported raise explicit
-errors where applicable. Legacy `refresh`, `check_hmc_diagnostics`, `verbose` and
-model-name obfuscation are compatibility placeholders (no progress/UI or automatic
-diagnostic calculation). `sample_file` / `diagnostic_file`, dense/unit metric,
-variational inference, Pathfinder, Laplace, static HMC, raw gradients/log-probability
-functions, constrained/unconstrained transforms, external C++ headers, custom
-inverse metrics, separate generated-quantities execution and complex/tuple output
-are not implemented. Sampling uses current Stan algorithms, so results need not
-match older versions at the same seed. The minimal surface deliberately leaves
-summary, R-hat, ESS, LOO, plotting and related diagnostics to ArviZ.
+NUTS with diagonal metric (adapted or not) and fixed-parameter sampling remain
+available. Legacy arguments not supported raise explicit errors. `refresh`,
+`check_hmc_diagnostics`, `verbose` and model-name obfuscation are compatibility
+placeholders. No automatic R-hat, ESS, plotting or other analysis is included.
+
+## Portable model bundles and caches
+
+The compiler caches stanc3 output by the complete frozen source snapshot and
+translator binary/options, and native libraries by generated C++, external
+headers and the shared native compiler configuration. Changing input data or
+sampling settings does not invalidate these caches. `library_path` exposes the
+local compiled library path. The default cache remains under `PYSTAN_STAN_HOME`.
+
+```python
+model = pystan.StanModel(file="model.stan", include_paths=["includes"], build_jobs=8)
+model.save("model.zip")
+restored = pystan.load_model("model.zip", build_jobs=8)
+```
+
+The ZIP is a versioned **source-only** bundle, not a pickle or a relocatable
+native DLL. It includes a manifest with SHA-256 checksums, pinned Stan/Math
+versions, model name, package version, stanc options, the original Stan source
+and frozen, rewritten copies of all static local Stan includes and user C++
+headers. The original source may contain its original paths or comments; the
+canonical compilation inputs do not depend on them. Local binary/PCH caches
+are reused when compatible; loading on a different platform compiles from
+source using the destination's toolchain. Install the matching Stan release
+on the destination first. The bundle does not redistribute the compiler,
+Stan/Math, data, posterior draws, or native binaries. It is not a self-contained
+offline Stan installation. Only load trusted model source, especially C++.
+
+## Inference services
+
+The modern methods use the same compiled native model (no CSV parsing).
+CmdStanPy-inspired interfaces are deliberately not drop-in copies of every
+option. See the native tests for examples.
+
+```python
+mode = model.optimize(data, algorithm="LBFGS", jacobian=True, seed=42)
+mode.stan_variable("mu")
+mode.create_inits()  # constrained parameter mapping, excludes GQ and TP
+mode.termination_code  # Stan's converged__ code, not a boolean
+mode.converged
+
+vi = model.variational(data, algorithm="fullrank", output_samples=2000, seed=42)
+vi.variational_mean
+vi.to_datatree()
+
+laplace = model.laplace_sample(mode=mode, draws=2000, seed=42)
+pf = model.pathfinder(data, num_paths=1, num_draws=1000, seed=42)
+gq = model.generate_quantities(data, previous_fit=vi, seed=42)
+```
+
+Optimization supports LBFGS, BFGS and Newton, including Jacobian adjustment and
+termination codes. Only the final point is stored; optimizer convergence must
+be checked by the caller. Native ADVI supports meanfield and fullrank and
+separates the initial variational-mean row from approximate posterior draws.
+`vb` exposes the core old mapping, without CSV/diagnostic paths. The ADVI
+`lp__` column is a historical placeholder; `log_p__` and `log_g__` are retained,
+and the placeholder is omitted from ArviZ sample statistics. Laplace uses
+Stan's native approximation around an unconstrained mode (matching Jacobian
+settings); the mode must be a suitable maximum with negative-definite Hessian.
+Pathfinder is single-path only, without multi-path PSIS resampling. These
+approximate fits use `StanFit` with an `inference_method` attribute in the
+DataTree posterior group. They are not independent MCMC chains; do not apply
+MCMC convergence diagnostics to them as if they were.
+
+Generated quantities can be recalculated from existing in-memory fit or mode
+objects, including with another model having matching parameter names/shapes.
+This path currently calls the native constrained/unconstrained transforms per
+draw. It does not import CmdStan CSVs or implement bulk native parallel GQ.
+
+## Log density, gradients and Hessians
+
+```python
+bound = model.bind(data)
+theta = bound.unconstrain_params({"mu": 0.3})
+lp, grad = bound.log_density_gradient(theta, jacobian=True)
+lp, grad, hess = bound.log_density_hessian(theta, jacobian=True)
+params = bound.constrain_params(theta)
+```
+
+The bound model parses input data once and uses the existing native model
+library; no subprocess or recompilation per evaluation. Gradients use Stan
+reverse-mode AD. The dense Hessian uses central finite differences of AD
+gradients (roughly two additional gradient evaluations per unconstrained
+parameter), symmetrized after evaluation. It is not exact second-order AD.
+`propto=False` retains normalizing terms present in the Stan program, while
+`jacobian` controls the unconstraining Jacobian. These are derivatives of the
+Stan model's target with respect to unconstrained parameters, not derivatives
+with respect to observed data. For an interior mode, `-hess` is local precision
+if positive definite. The persistent object serializes evaluations of one
+instance; create independent bound models for concurrent evaluations.
+
+`model.log_prob(params, data)` is a constrained-input convenience returning
+`(log_density, gradient)` (not a pandas DataFrame). Live `StanFit` objects also
+support legacy `log_prob`, `grad_log_prob`, `constrain_pars` and
+`unconstrain_pars`. Fit pickles intentionally do not retain native handles;
+use `model.bind(fit.data)` after reloading to evaluate derivatives.
+
+## User-defined functions
+
+Ordinary functions in a Stan `functions` block are compiled by stanc3. Include
+files are snapshotted. An external C++ function may be declared in Stan and
+implemented in a supplied header (automatically enables `--allow-undefined`):
+
+```stan
+functions { real scaled_square(real x); }
+parameters { real x; }
+model { target += -scaled_square(x); }
+```
+
+```cpp
+#pragma once
+namespace pystan_model_namespace {
+template <typename T>
+auto scaled_square(const T& x, std::ostream*) { return 2.0 * x * x; }
+}
+```
+
+```python
+model = pystan.StanModel(
+    file="model.stan", user_header="functions.hpp", cpp_include_paths=["headers"]
+)
+model.save("custom-model.zip")
+```
+
+The header must implement Stan's generated C++ calling convention and work
+with Stan Math autodiff types; do not cast autodiff arguments to doubles.
+Nested static local includes are bundled; standard and pinned upstream
+headers resolve from the destination installation. Macro-generated include
+paths, separately linked external libraries, arbitrary Python callbacks, and
+standalone `expose_stan_functions` are not implemented. User C++ is trusted
+native code and can execute arbitrary operations in the Python process.
+
+## External samplers (experimental)
+
+`nuts-rs` is an alternative sampler, not a Stan compiler. `sample_external`
+accepts an adapter that can call the bound model's log density, gradient and
+transforms. The adapter owns the algorithm and result type.
+
+```python
+result = model.sample_external(my_sampler_adapter, data)
+# Optional alternative: pip install ".[nuts]"
+result = model.sample_nutpie(data, draws=1000, tune=1000, chains=4)
+```
+
+The optional nutpie helper calls its public BridgeStan compilation API and
+returns nutpie's own result. It currently accepts only a self-contained model
+with default stanc flags. This does **not** make this package's private C ABI
+BridgeStan-compatible or reuse its native binary. It may require a separate
+compiler and Stan version, and is not included in default Windows CI. No
+MinGW integration is enabled in the main build. The nutpie helper has not
+been tested with real nutpie in this environment.
+
+Other current limitations: dense/unit metric, static HMC, custom inverse
+metrics, multi-path Pathfinder, profile/CSV/diagnostic file output, complex
+and tuple output, model-level standalone function export, and unsupported
+legacy options. Sampling uses current Stan algorithms, so results need not
+match old versions at identical seeds. ArviZ remains the analysis layer.
 
 ## Validation and development
 
@@ -346,8 +494,8 @@ An additional installed MSVC job is experimental. One Linux job builds directly
 from an unprepared source tree; other jobs prepare it first. CI builds wheels
 and validates the latest ArviZ conversion and NetCDF round trip. The tests include model compilation cache
 reuse, shared precompiled objects and headers, simultaneous chain output, thinning, data validation,
-scalar and matrix/array ordering, deterministic fixed-parameter output, LBFGS and
-ArviZ conversion. See [VALIDATION.md](VALIDATION.md) for what was actually executed.
+scalar and matrix/array ordering, deterministic fixed-parameter output, native optimization/VI/Laplace/Pathfinder,
+analytic density derivatives, user headers, source bundle reload and ArviZ conversion. See [VALIDATION.md](VALIDATION.md) for what was actually executed.
 
 Run `python benchmarks/access.py` for a synthetic NumPy access microbenchmark.
 It does not measure real Stan inference or compiler speed. For comparisons, use the

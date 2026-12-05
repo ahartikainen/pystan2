@@ -21,6 +21,9 @@ NUTS_COLUMNS = (
 )
 FIXED_COLUMNS = ("lp__", "accept_stat__")
 OPT_COLUMNS = ("lp__", "converged__")
+VI_COLUMNS = ("lp__", "log_p__", "log_g__")
+LAPLACE_COLUMNS = ("log_p__", "log_q__")
+PATHFINDER_COLUMNS = ("lp_approx__", "lp__", "path__")
 _STATS = {
     "lp__": ("lp", None),
     "accept_stat__": ("acceptance_rate", None),
@@ -29,6 +32,11 @@ _STATS = {
     "n_leapfrog__": ("n_steps", np.int64),
     "divergent__": ("diverging", bool),
     "energy__": ("energy", None),
+    "log_p__": ("log_p", None),
+    "log_g__": ("log_g", None),
+    "log_q__": ("log_q", None),
+    "lp_approx__": ("lp_approx", None),
+    "path__": ("path", np.int64),
 }
 
 
@@ -136,19 +144,19 @@ class _Layout:
         self.lookup = dict(zip(self.columns, range(len(self.columns)), strict=True))
 
     @classmethod
-    def from_metadata(cls, text, diagnostics):
+    def from_metadata(cls, text, diagnostics, *, parameters_only=False):
         names, dims, flat = [], [], []
         nparams = None
         for line in text.splitlines():
             kind, *items = line.split("\t")
             if kind == "P":
                 nparams = int(items[0])
-            elif kind == "V":
+            elif kind == ("A" if parameters_only else "V"):
                 names.append(items[0])
                 dims.append(tuple(map(int, items[1:])))
-            elif kind == "C":
+            elif kind == ("B" if parameters_only else "C"):
                 flat.append(items[0])
-            else:
+            elif kind not in {"A", "B", "U", "V", "C"}:
                 raise ValueError(f"Unknown model metadata record: {kind}")
         if nparams is None:
             raise ValueError("Stan metadata has no unconstrained parameter count")
@@ -173,7 +181,7 @@ class _LegacyHolder(dict):
         self.chains = OrderedDict(
             (_legacy_name(n), raw[:, chain, names[n]]) for n in fit._legacy_cols
         )
-        sampler_names = list(fit._layout.diagnostics[1:])
+        sampler_names = [n for n in fit._layout.diagnostics if n != "lp__"]
         super().__init__(
             sampler_param_names=sampler_names,
             sampler_params=[raw[:, chain, names[n]] for n in sampler_names],
@@ -205,6 +213,7 @@ class StanFit:
         pars=None,
         messages=None,
         adaptation=None,
+        method="sample",
     ):
         draws = np.asarray(draws)
         if (
@@ -219,6 +228,7 @@ class StanFit:
         draws.setflags(write=False)
         self._draws = draws
         self._layout = layout
+        self.method = method
         self._warmup = warmup
         self.seed = seed
         self.chain_ids = tuple(range(1, draws.shape[1] + 1) if chain_ids is None else chain_ids)
@@ -237,7 +247,10 @@ class StanFit:
             raise ValueError("sampling(pars=...) accepts complete Stan variable names only")
         selected = set(requested)
         self._selected = tuple(n for n in self.model_pars if n in selected)
-        self._legacy_cols = tuple(n for n in layout.flat if n.split(".")[0] in selected) + ("lp__",)
+        self._legacy_lp = ("lp__",) if "lp__" in layout.lookup else ()
+        self._legacy_cols = (
+            tuple(n for n in layout.flat if n.split(".")[0] in selected) + self._legacy_lp
+        )
         self.flatnames = [_legacy_name(n) for n in self._legacy_cols]
 
     @property
@@ -344,7 +357,7 @@ class StanFit:
             # Legacy order is model columns followed by lp__, not CmdStan order.
             result = raw[:, :, [self._layout.lookup[n] for n in self._legacy_cols]]
             return np.asfortranarray(result)
-        chosen = (*self._selected, "lp__") if pars is None else _names(pars)
+        chosen = (*self._selected, *self._legacy_lp) if pars is None else _names(pars)
         result = OrderedDict()
         for name in chosen:
             if name in result:
@@ -365,6 +378,39 @@ class StanFit:
         # The old shortcut performs permuted extraction, unlike stan_variable.
         return self.extract(key)[key]
 
+    def _attach_library(self, library):
+        self._native_library = library
+        return self
+
+    @cached_property
+    def _bound(self):
+        from ._density import BoundModel
+        from .model import _encode
+
+        if not hasattr(self, "_native_library"):
+            raise RuntimeError(
+                "Density operations require a live compiled model; use model.bind(fit.data)"
+            )
+        return BoundModel(self._native_library.bind(_encode(self.data), self.seed))
+
+    def log_prob(self, upar, adjust_transform=True, gradient=False):
+        """Legacy unnormalized log density; gradient flag retains scalar return."""
+        return self._bound.log_prob(np.asarray(upar).ravel(), jacobian=adjust_transform)
+
+    def grad_log_prob(self, upar, adjust_transform=True):
+        return self._bound.log_density_gradient(
+            np.asarray(upar).ravel(), jacobian=adjust_transform
+        )[1]
+
+    def unconstrain_pars(self, par):
+        return self._bound.unconstrain_params(par)
+
+    def constrain_pars(self, upar):
+        return self._bound._native.constrain(upar, self.seed, 1, False, False)
+
+    def num_pars_unconstrained(self):
+        return self._bound.num_params
+
     def get_sampler_params(self, inc_warmup=True):
         stats = self.method_variables(inc_warmup=inc_warmup)
         return [
@@ -373,7 +419,11 @@ class StanFit:
         ]
 
     def get_logposterior(self, inc_warmup=True):
-        arr = self.method_variables(inc_warmup=inc_warmup)["lp__"]
+        stats = self.method_variables(inc_warmup=inc_warmup)
+        key = "log_p__" if self.method.startswith("advi_") or self.method == "laplace" else "lp__"
+        if key not in stats:
+            raise ValueError(f"{self.method} has no log posterior column")
+        arr = stats[key]
         return [arr[:, c] for c in range(self.chains)]
 
     def get_stancode(self):
@@ -390,8 +440,9 @@ class StanFit:
         """Lazy legacy compatibility structure; scalar arrays share memory."""
         return {
             "samples": [_LegacyHolder(self, c) for c in range(self.chains)],
-            "pars_oi": [*self._selected, "lp__"],
-            "dims_oi": [list(self._layout.variables[n].dims) for n in self._selected] + [[]],
+            "pars_oi": [*self._selected, *self._legacy_lp],
+            "dims_oi": [list(self._layout.variables[n].dims) for n in self._selected]
+            + [[] for _ in self._legacy_lp],
             "fnames_oi": self.flatnames,
             "n_flatnames": len(self.flatnames),
             "n_save": [self._draws.shape[0]] * self.chains,
@@ -439,6 +490,8 @@ class StanFit:
             posterior = group(raw, {n: n for n in self._selected if n not in reserved})
             stats = {}
             for i, name in enumerate(self._layout.diagnostics):
+                if name == "lp__" and self.method.startswith("advi_"):
+                    continue  # ADVI writes a historical zero placeholder.
                 key, dtype = _STATS[name]
                 arr = raw[:, :, i].T
                 stats[key] = arr if dtype is None else arr.astype(dtype, copy=False)
@@ -473,12 +526,16 @@ class StanFit:
         from arviz_base import from_dict
 
         groups = self._groups(save_warmup=save_warmup, **kwargs)
-        return from_dict(
+        tree = from_dict(
             groups,
             coords={**(coords or {}), "chain": list(self.chain_ids)},
             dims=dims,
             save_warmup=save_warmup,
         )
+
+        if "posterior" in tree.children:
+            tree.posterior.attrs["inference_method"] = self.method
+        return tree
 
     def to_inference_data(self, *, coords=None, dims=None, save_warmup=False, **kwargs):
         """Explicit adapter for older ArviZ 0.x InferenceData installations."""
@@ -498,6 +555,8 @@ class StanFit:
         state = self.__dict__.copy()
         state.pop("sim", None)
         state.pop("_permutations", None)
+        state.pop("_native_library", None)
+        state.pop("_bound", None)
         return state
 
     def __setstate__(self, state):
@@ -510,3 +569,60 @@ class StanFit:
             f"draws={self.num_draws_sampling}, saved_warmup={self._warmup}, "
             f"variables={len(self._selected)})"
         )
+
+
+class StanOptimization:
+    """One optimized point, not posterior samples."""
+
+    def __init__(
+        self, output, layout, parameter_layout, *, jacobian, algorithm, seed, data, messages
+    ):
+        self._output = output
+        self._output.setflags(write=False)
+        self._layout = layout
+        self._parameter_layout = parameter_layout
+        self.jacobian = jacobian
+        self.algorithm = algorithm
+        self.seed = seed
+        self.data = data
+        self.messages = messages
+
+    @property
+    def column_names(self):
+        return self._layout.columns
+
+    @property
+    def optimized_params_np(self):
+        return self._output[0, 0, :]
+
+    @property
+    def optimized_params_dict(self):
+        return OrderedDict(zip(self.column_names, self.optimized_params_np, strict=True))
+
+    @property
+    def lp(self):
+        return float(self._output[0, 0, 0])
+
+    @property
+    def termination_code(self):
+        return int(self._output[0, 0, 1])
+
+    @property
+    def converged(self):
+        return self.termination_code in {10, 20, 21, 30, 31}
+
+    def stan_variable(self, name):
+        return self._layout.variable(name, self._output)[0, 0]
+
+    def stan_variables(self):
+        return OrderedDict((n, self.stan_variable(n)) for n in self._layout.variables)
+
+    def create_inits(self):
+        return OrderedDict((n, self.stan_variable(n)) for n in self._parameter_layout.variables)
+
+    def __getitem__(self, name):
+        if name == "par":
+            return self.stan_variables()
+        if name == "value":
+            return self.lp
+        return self.stan_variable(name)

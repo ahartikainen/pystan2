@@ -2,6 +2,10 @@
 #include "service_common.hpp"
 #include <stan/io/json/json_data.hpp>
 #include <stan/math/rev/core/chainablestack.hpp>
+#include <stan/model/log_prob_grad.hpp>
+#include <stan/services/util/create_rng.hpp>
+#include <cmath>
+#include <limits>
 #include <algorithm>
 #include <cstring>
 #include <memory>
@@ -26,7 +30,7 @@ void message(char* buf, size_t cap, const char* text) noexcept {
 
 struct State {
   std::unique_ptr<Model> model;
-  Names flat;
+  Names flat, parameters, with_tp, with_gq;
   std::string metadata;
   std::string adaptation;
   State(const char* json, uint32_t seed) {
@@ -39,6 +43,9 @@ struct State {
     model->get_param_names(names, true, true);
     model->get_dims(dims, true, true);
     model->constrained_param_names(flat, true, true);
+    model->constrained_param_names(parameters, false, false);
+    model->constrained_param_names(with_tp, true, false);
+    model->constrained_param_names(with_gq, false, true);
     if (names.size() != dims.size()) throw std::runtime_error("Invalid model metadata");
     std::ostringstream out;
     out << "P\t" << model->num_params_r() << '\n';
@@ -48,6 +55,18 @@ struct State {
       out << '\n';
     }
     for (const auto& name : flat) out << "C\t" << name << '\n';
+    Names parameter_names, unconstrained_names;
+    std::vector<std::vector<size_t>> parameter_dims;
+    model->get_param_names(parameter_names, false, false);
+    model->get_dims(parameter_dims, false, false);
+    model->unconstrained_param_names(unconstrained_names, false, false);
+    for (size_t i = 0; i < parameter_names.size(); ++i) {
+      out << "A\t" << parameter_names[i];
+      for (auto d : parameter_dims[i]) out << '\t' << d;
+      out << '\n';
+    }
+    for (const auto& name : parameters) out << "B\t" << name << '\n';
+    for (const auto& name : unconstrained_names) out << "U\t" << name << '\n';
     metadata = out.str();
   }
 };
@@ -91,11 +110,20 @@ struct ArrayWriter final : stan::callbacks::writer {
     if (names != expected) throw std::runtime_error("Stan output schema changed");
     header = true;
   }
-  void operator()(const std::vector<double>& values) override {
-    if (!header || count >= rows || values.size() != cols)
+  void append(const double* values, size_t n) {
+    if (!header || count >= rows || n != cols)
       throw std::runtime_error("Stan output buffer size mismatch");
     for (size_t c = 0; c < cols; ++c) dst[c * stride + count] = values[c];
     ++count;
+  }
+  void operator()(const std::vector<double>& values) override { append(values.data(), values.size()); }
+  void operator()(const Eigen::VectorXd& values) override { append(values.data(), values.size()); }
+  void operator()(const Eigen::RowVectorXd& values) override { append(values.data(), values.size()); }
+  void operator()(const Eigen::MatrixXd& values) override {
+    if (static_cast<size_t>(values.rows()) != cols)
+      throw std::runtime_error("Stan matrix writer has wrong number of parameters");
+    for (Eigen::Index i = 0; i < values.cols(); ++i)
+      append(values.col(i).data(), cols);
   }
   void operator()(const std::string& value) override {
     if (metric_line || value == "Adaptation terminated" ||
@@ -112,8 +140,14 @@ Names columns(const State& state, int algorithm) {
   Names result{"lp__", "accept_stat__"};
   if (algorithm == 0) {
     result.insert(result.end(), {"stepsize__", "treedepth__", "n_leapfrog__", "divergent__", "energy__"});
-  } else if (algorithm == 2) {
+  } else if (algorithm >= 2 && algorithm <= 4) {
     result = {"lp__", "converged__"};
+  } else if (algorithm == 5 || algorithm == 6) {
+    result = {"lp__", "log_p__", "log_g__"};
+  } else if (algorithm == 7) {
+    result = {"log_p__", "log_q__"};
+  } else if (algorithm == 8) {
+    result = {"lp_approx__", "lp__", "path__"};
   }
   result.insert(result.end(), state.flat.begin(), state.flat.end());
   return result;
@@ -156,8 +190,15 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
     if (o->algorithm == 1) {
       code = ps::fixed(model, init, *o, interrupt, logger, init_writer, writer,
                        diagnostic_writer);
-    } else if (o->algorithm == 2) {
+    } else if (o->algorithm >= 2 && o->algorithm <= 4) {
       code = ps::optimize(model, init, *o, interrupt, logger, init_writer, writer);
+    } else if (o->algorithm == 5 || o->algorithm == 6) {
+      code = ps::variational(model, init, *o, interrupt, logger, init_writer, writer,
+                             diagnostic_writer);
+    } else if (o->algorithm == 7) {
+      code = ps::laplace(model, init, *o, interrupt, logger, writer);
+    } else if (o->algorithm == 8) {
+      code = ps::pathfinder(model, init, *o, interrupt, logger, init_writer, writer);
     } else if (o->algorithm == 0) {
       code = ps::nuts(model, init, *o, interrupt, logger, init_writer, writer,
                       diagnostic_writer);
@@ -171,5 +212,107 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
     return 0;
   } catch (const std::exception& e) { message(err, cap, e.what()); }
   catch (...) { message(err, cap, "Unknown Stan service error"); }
+  return -1;
+}
+
+// Persistent data-bound model operations. No Python objects or allocations cross the ABI.
+extern "C" size_t ps_num_params(void* ptr) noexcept {
+  return static_cast<State*>(ptr)->model->num_params_r();
+}
+extern "C" size_t ps_num_constrained(void* ptr, int tp, int gq) noexcept {
+  const auto& s = *static_cast<State*>(ptr);
+  return tp ? (gq ? s.flat.size() : s.with_tp.size())
+            : (gq ? s.with_gq.size() : s.parameters.size());
+}
+namespace {
+template<bool Propto, bool Jacobian>
+double gradient(Model& m, Eigen::VectorXd& x, Eigen::VectorXd& g) {
+  return stan::model::log_prob_grad<Propto, Jacobian>(m, x, g, nullptr);
+}
+double gradient(Model& m, Eigen::VectorXd& x, Eigen::VectorXd& g, bool propto, bool jacobian) {
+  if (propto) return jacobian ? gradient<true,true>(m,x,g) : gradient<true,false>(m,x,g);
+  return jacobian ? gradient<false,true>(m,x,g) : gradient<false,false>(m,x,g);
+}
+}
+extern "C" int ps_evaluate(void* ptr, const double* x, size_t n, int propto, int jacobian,
+                           double* lp, double* grad, double* hess, char* err, size_t cap) noexcept {
+  try {
+    stan::math::ChainableStack stack;
+    auto& m = *static_cast<State*>(ptr)->model;
+    if (n != m.num_params_r() || !lp || (n && (!x || !grad)))
+      throw std::invalid_argument("Invalid unconstrained parameter buffer");
+    Eigen::VectorXd theta = Eigen::Map<const Eigen::VectorXd>(x, n), g(n);
+    *lp = gradient(m, theta, g, propto, jacobian);
+    if (n) std::copy(g.data(), g.data() + n, grad);
+    if (hess) {
+      // Same broadly applicable approach as BridgeStan's default: finite
+      // differences of reverse-mode gradients, not nested autodiff.
+      Eigen::VectorXd plus(n), minus(n);
+      for (size_t i = 0; i < n; ++i) {
+        double original = theta(i);
+        double step = std::cbrt(std::numeric_limits<double>::epsilon()) * std::max(1.0, std::abs(original));
+        theta(i) = original + step;
+        gradient(m, theta, plus, propto, jacobian);
+        theta(i) = original - step;
+        gradient(m, theta, minus, propto, jacobian);
+        theta(i) = original;
+        for (size_t j = 0; j < n; ++j) hess[j*n+i] = (plus(j)-minus(j))/(2*step);
+      }
+      for (size_t i = 0; i < n; ++i) for (size_t j = i+1; j < n; ++j)
+        hess[i*n+j] = hess[j*n+i] = 0.5*(hess[i*n+j]+hess[j*n+i]);
+    }
+    return 0;
+  } catch (const std::exception& e) { message(err, cap, e.what()); }
+  catch (...) { message(err, cap, "Unknown model evaluation error"); }
+  return -1;
+}
+extern "C" int ps_unconstrain(void* ptr, const char* json, double* out, size_t n,
+                              char* err, size_t cap) noexcept {
+  try {
+    stan::math::ChainableStack stack;
+    auto& m = *static_cast<State*>(ptr)->model;
+    if (n != m.num_params_r()) throw std::invalid_argument("Wrong unconstrained output size");
+    std::istringstream input(json);
+    stan::json::json_data data(input);
+    Eigen::VectorXd theta(n);
+    m.transform_inits(data, theta, nullptr);
+    if (static_cast<size_t>(theta.size()) != n) throw std::runtime_error("Wrong transformed size");
+    if (n) std::copy(theta.data(), theta.data()+n, out);
+    return 0;
+  } catch (const std::exception& e) { message(err, cap, e.what()); }
+  catch (...) { message(err, cap, "Unknown unconstraining error"); }
+  return -1;
+}
+extern "C" int ps_unconstrain_array(void* ptr, const double* x, size_t n, double* out,
+                                    size_t d, char* err, size_t cap) noexcept {
+  try {
+    stan::math::ChainableStack stack;
+    auto& m = *static_cast<State*>(ptr)->model;
+    if (n != ps_num_constrained(ptr, 0, 0) || d != m.num_params_r())
+      throw std::invalid_argument("Wrong constrained/unconstrained parameter size");
+    Eigen::VectorXd constrained = Eigen::Map<const Eigen::VectorXd>(x, n), theta(d);
+    m.unconstrain_array(constrained, theta, nullptr);
+    if (static_cast<size_t>(theta.size()) != d) throw std::runtime_error("Wrong transformed size");
+    if (d) std::copy(theta.data(), theta.data()+d, out);
+    return 0;
+  } catch (const std::exception& e) { message(err, cap, e.what()); }
+  catch (...) { message(err, cap, "Unknown unconstraining error"); }
+  return -1;
+}
+extern "C" int ps_constrain(void* ptr, const double* x, size_t n, uint32_t seed, uint32_t chain,
+                            int tp, int gq, double* out, size_t cols, char* err, size_t cap) noexcept {
+  try {
+    stan::math::ChainableStack stack;
+    auto& m = *static_cast<State*>(ptr)->model;
+    if (n != m.num_params_r() || cols != ps_num_constrained(ptr, tp, gq))
+      throw std::invalid_argument("Wrong constrained/unconstrained parameter size");
+    Eigen::VectorXd theta = Eigen::Map<const Eigen::VectorXd>(x, n), values(cols);
+    auto rng = stan::services::util::create_rng(seed, chain);
+    m.write_array(rng, theta, values, tp != 0, gq != 0, nullptr);
+    if (static_cast<size_t>(values.size()) != cols) throw std::runtime_error("Wrong constrained size");
+    if (cols) std::copy(values.data(), values.data()+cols, out);
+    return 0;
+  } catch (const std::exception& e) { message(err, cap, e.what()); }
+  catch (...) { message(err, cap, "Unknown constraining error"); }
   return -1;
 }
