@@ -1,6 +1,6 @@
 # PyStan 2 — experimental modernization
 
-**Version 2026.12.5 · Unofficial proof of concept · Not an official PyStan release.**
+**Version 2.2026.12.5 · Unofficial proof of concept · Not an official PyStan release.**
 
 This is an experimental, source-level replacement of the older PyStan 2 development
 repository. It retains a small PyStan 2-style Python interface while replacing the
@@ -22,7 +22,7 @@ inference engine. The GitHub Actions workflow is intended to establish that stat
 | Stan / stanc3 / CmdStan | 2.40.0 |
 | Stan Math | 5.4.0 (matching upstream bundled dependencies, including Eigen 5.0.1) |
 | Python native binding | pybind11 3.1.0, CMake 3.24+, scikit-build-core |
-| Model toolchain | Upstream Stan C++17 rules, GNU Make; GCC or Clang |
+| Model toolchain | C++17; GNU Make + GCC/Clang on Unix, native clang-cl/MSVC on Windows |
 | Draw storage | NumPy 2, native float64, Fortran-order |
 | Analysis | ArviZ 1.3+ / arviz-base 1.3.1+; optional legacy ArviZ 0.x |
 
@@ -49,8 +49,8 @@ Stan's service itself still constructs its row vector, which the callback copies
 into the output. This is not a claim that every step of Stan is zero-copy.
 
 A small versioned C ABI avoids exposing C++ types across the boundary between the
-Python extension and the Stan model library. On Windows this permits MSVC for the
-Python extension and MinGW-w64 GCC for the Stan compiler. Model libraries remain
+Python extension and the Stan model library. On Windows both the extension and the Stan model can use the MSVC ABI with
+clang-cl (preferred) or cl. The native backend never requires MSYS2 or MinGW. Model libraries remain
 loaded for the life of the Python process to avoid unsafe destruction of native
 thread-local state. Compile only trusted Stan source and use trusted cache locations.
 Native code executes in the Python process and is not sandboxed.
@@ -81,10 +81,12 @@ python -m pystan prepare --stan-home /path/to/cmdstan-2.40.0 --jobs 2
 
 Set `PYSTAN_STAN_HOME` to that same location for subsequent Python sessions, or pass
 `stan_home=` to model-building functions. The default is a platform-specific
-user cache. The path must not contain spaces or shell/make metacharacters. The
-installer does not overwrite existing trees. Preparation rebuilds TBB and Sundials
-if this is the first preparation of that tree, so do not share the directory with
-another active CmdStan build. Keep `make/local` empty. The cache uses locks and
+user cache. On Unix the path must not contain spaces or shell/make metacharacters.
+The native Windows backend passes paths as individual subprocess arguments. The
+installer does not overwrite existing trees. On Unix, preparation rebuilds TBB and Sundials if this is the first preparation of
+that tree; keep `make/local` empty. Do not share a source tree with an active
+CmdStan build. Windows keeps its patched headers and objects in a private cache
+without modifying the upstream headers. The cache uses locks and
 content-addressed model names; it is local to the prepared toolchain.
 Treat the pinned upstream Stan tree as immutable: do not edit or replace headers
 in place. Use a fresh tree when updating upstream dependencies.
@@ -94,27 +96,65 @@ in place. Use a fresh tree when updating upstream dependencies.
 - **Linux:** GNU Make, GCC/G++ or Clang/Clang++, and standard development tools.
 - **macOS:** Xcode Command Line Tools, including Apple Clang and Make. Native ARM64
   and x86_64 toolchains are intended; the workflow tests its macOS runner architecture.
-- **Windows x64:** Visual Studio C++ Build Tools for the Python wheel and an
-  independent UCRT64 MinGW-w64 GCC + GNU Make toolchain (e.g. MSYS2 or compatible
-  RTools). Add the compiler and MSYS2 `usr\bin` to PATH before starting Python.
-  MSVC is not used to compile Stan itself. Example in cmd.exe after installing
-  MSYS2's `make` and `mingw-w64-ucrt-x86_64-gcc`:
+- **Windows x64:** Native MSVC ABI using `clang-cl` by default, with the installed
+  Visual Studio 2022 SDK or the same portable LLVM/MSVC setup as the prior
+  httpstan experiment. No GNU Make, MinGW or MSYS2 is used on Windows.
+
+| Profile (`PYSTAN_WINDOWS_PROFILE`) | C++ compiler | SDK / linker |
+| --- | --- | --- |
+| `official-clang-cl` | Installed LLVM clang-cl | Installed VS 2022 / Windows SDK |
+| `portable-clang-cl` | Portable LLVM 20.1.8 | Portable MSVC / Windows SDK |
+| `official-msvc` | Installed cl | Installed VS 2022 / Windows SDK |
+| `portable-msvc` | Portable cl | Portable MSVC / Windows SDK |
+
+The default automatically selects `portable-clang-cl` if its files already exist,
+otherwise `official-clang-cl`. MSVC profiles are secondary experimental targets.
+The portable installer is adapted from the earlier httpstan build: it verifies
+pinned SHA-256 digests of the installer and LLVM archive and defaults to MSVC
+14.44 / SDK 26100. The existing httpstan cache is reused via
+`HTTPSTAN_TOOLCHAIN_DIR`, or explicitly override it with `PYSTAN_TOOLCHAIN_DIR`.
+Without either variable the cache is `%LOCALAPPDATA%\httpstan\toolchain`.
+A preinstalled compiler/SDK is not required in the portable profiles. The
+Microsoft tools are downloaded locally, not bundled in the package or wheel.
+Review the Microsoft Build Tools and SDK license terms before using `--accept-license`.
+
+For an existing portable compiler, from the repository root in cmd.exe:
 
 ```bat
-set "PATH=C:\msys64\ucrt64\bin;C:\msys64\usr\bin;%PATH%"
-set "PYSTAN_CXX=g++"
-set "PYSTAN_MAKE=make"
+set "PYSTAN_WINDOWS_PROFILE=portable-clang-cl"
 set "PYSTAN_STAN_HOME=C:\stan\cmdstan-2.40.0"
-python -m pip install -e ".[analysis,test]"
-python -m pystan install --jobs 2
+python -m pip install ninja
+python pystan\_toolchain.py --profile portable-clang-cl -- python -m pip install -e ".[analysis,test]"
+python -m pystan install --jobs 4
 ```
 
-`PYSTAN_CXX` selects the Stan C++ compiler, `PYSTAN_MAKE` selects Make, and
-`PYSTAN_OPT_LEVEL` selects compiler optimization (`0`, `1`, `2`, `3`, `s`; default `3`).
-The selected compiler, version, architecture, flags and private bridge source are
-part of the cache key. Use a fresh Stan tree when changing the toolchain or its
-flags. `STAN_THREADS` is enabled for thread-local autodiff; separately configurable
-within-chain parallelism, GPU/OpenCL and MPI are outside the current PoC.
+If the portable toolchain is missing, first run (only after accepting the terms):
+
+```bat
+python pystan\_toolchain.py --profile portable-clang-cl --install --accept-license
+```
+
+For installed LLVM / Visual Studio, substitute `official-clang-cl` for
+`portable-clang-cl`. The toolchain script activates only the child process,
+leaves global PATH unchanged and selects Ninja for the Python extension build.
+The model builder activates the selected profile internally, including when
+called from an ordinary Python process. Select the profile and toolchain
+location before launching Python. The profile, compiler, SDK, flags, and
+private bridge source contribute to the Windows cache key.
+
+On Windows, the build prepares the matching x64 TBB DLL/import library,
+SUNDIALS C objects/static libraries, a native `.pch`, and the four independent
+Stan service `.obj` files. One bounded executor schedules independent compiler
+processes; the model-specific translation unit remains single. The linked model
+DLL loads TBB from its own directory. PCH is enabled by default and
+`PYSTAN_PCH=0` creates a separate cache entry. These Windows paths are CI targets,
+not yet tested against real Stan locally.
+
+On Unix `PYSTAN_CXX` selects the Stan C++ compiler and `PYSTAN_MAKE` selects Make.
+`PYSTAN_OPT_LEVEL` selects compiler optimization (`0`, `1`, `2`, `3`, `s`;
+default `3`; on Windows `3` maps to `/O2`). Use a fresh Unix Stan tree when changing
+compiler/flags. `STAN_THREADS` is enabled for thread-local autodiff; separately
+configurable within-chain parallelism, GPU/OpenCL and MPI are outside the PoC.
 The default stanc optimization is `--O1`. Use `stanc_options=["--O0"]` to disable it.
 Do not enable fast-math or unsafe floating-point flags for probabilistic inference.
 
@@ -168,10 +208,11 @@ The cached parts are:
   than the generated model type, so the objects are reusable.
 - The upstream TBB and Sundials dependencies and the stanc3 compiler.
 
-On an unprepared tree, stanc3 is obtained first if necessary. A single Make
-dependency graph then builds the header and dependencies, compiles independent
+On an unprepared tree, stanc3 is obtained first if necessary. On Unix a single
+Make dependency graph builds the header and dependencies, compiles independent
 service objects and the generated model as jobs become available, and links the
-library. A prepared tree only needs the model-specific translation unit and
+library. On Windows the bounded native compile pool performs the analogous
+preparation and linking with clang-cl or cl. A prepared tree only needs the model-specific translation unit and
 linking for a new model. Identical translated models reuse their library. The
 shared tree is locked to prevent overlapping Make processes from corrupting
 shared artifacts. The generated C++ itself remains one translation unit:
@@ -227,8 +268,22 @@ and constant data. Use `save_warmup=True` both when sampling and converting if
 warmup groups are needed. `log_likelihood` maps the target group variable name to
 a Stan output variable name. `log_lik` is detected by default; pass `False` to
 keep it in the posterior. All MCMC analysis and visualization belongs in ArviZ.
-For ArviZ 0.x use `fit.to_inference_data(...)`; a small lazy `sim` shim also targets
-its old `az.from_pystan` converter (covered by a separate CI job, unverified locally).
+ArviZ 1.x does not currently implement direct `az.from_pystan(fit)` dispatch.
+Keep the PyStan 2.x API for sampling and extraction, but use the explicit
+DataTree conversion for current ArviZ. No monkey-patching of ArviZ is needed.
+The portable result file can be read independently of PyStan and the compiler:
+
+```python
+idata.to_netcdf("fit.nc", engine="h5netcdf")
+with az.from_netcdf("fit.nc", engine="h5netcdf") as restored:
+    print(az.summary(restored, var_names=["mu"]))
+```
+
+The `analysis` extra includes a NetCDF backend. CI verifies the round trip of
+posterior, statistics, log likelihood, predictive/observed data and warmup groups.
+ArviZ 0.x is optional; the `to_inference_data` adapter and lazy `sim` shim are
+best-effort compatibility for old consumers, not the primary analysis API.
+New code should use PyStan 2-style sampling with the current ArviZ DataTree.
 
 ### Selected PyStan 2 compatibility
 
@@ -284,10 +339,12 @@ python -m pytest -v -m native
 python -m pip wheel --no-deps . -w dist
 ```
 
-CI targets Python 3.12–3.14, GCC/Clang, macOS and Windows. One Linux job
-builds directly from the unprepared source tree, and the other jobs prepare it
-first. It also builds the wheel
-and runs a separate legacy ArviZ test. The tests include model compilation cache
+CI targets Python 3.12–3.14, GCC/Clang on Linux/macOS, and installed native
+clang-cl on Windows. The portable clang-cl and MSVC jobs are opt-in using the
+workflow-dispatch flag or repository variable `PYSTAN_ACCEPT_MSVC_LICENSE=yes`.
+An additional installed MSVC job is experimental. One Linux job builds directly
+from an unprepared source tree; other jobs prepare it first. CI builds wheels
+and validates the latest ArviZ conversion and NetCDF round trip. The tests include model compilation cache
 reuse, shared precompiled objects and headers, simultaneous chain output, thinning, data validation,
 scalar and matrix/array ordering, deterministic fixed-parameter output, LBFGS and
 ArviZ conversion. See [VALIDATION.md](VALIDATION.md) for what was actually executed.

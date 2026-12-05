@@ -4,7 +4,7 @@ from ._build import MATH_VERSION, STAN_VERSION, BuildError, install_stan, prepar
 from .fit import StanFit
 from .model import StanModel, stan
 
-__version__ = "2026.12.5"
+__version__ = "2.2026.12.5"
 __all__ = [
     "StanModel",
     "StanFit",

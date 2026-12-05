@@ -13,11 +13,6 @@ from pystan import StanModel
 @pytest.fixture(scope="module")
 def fake_model(tmp_path_factory):
     native = pytest.importorskip("pystan._native")
-    compiler = shutil.which(
-        os.environ.get("PYSTAN_CXX", "clang++" if sys.platform == "darwin" else "g++")
-    )
-    if not compiler:
-        pytest.skip("No C++ fixture compiler")
     base = Path(__file__).resolve().parents[1]
     root = tmp_path_factory.mktemp("native_fixture")
     library = root / (
@@ -27,33 +22,55 @@ def fake_model(tmp_path_factory):
         if sys.platform == "darwin"
         else "model.so"
     )
-    flags = (
-        ["-shared"]
-        if os.name == "nt"
-        else ["-dynamiclib", "-fPIC"]
-        if sys.platform == "darwin"
-        else ["-shared", "-fPIC"]
-    )
-    subprocess.run(
-        [
-            compiler,
-            "-std=c++17",
-            *flags,
-            "-I",
-            str(base / "pystan/_cpp"),
-            str(base / "tests/fake_plugin.cpp"),
-            "-o",
-            str(library),
-        ],
-        check=True,
-    )
     if os.name == "nt":
-        # Fixture may link to the same MinGW runtime as the real models.
-        from pystan import _build
+        from pystan import _toolchain as tc
 
-        lib = _build.load_library(library, root)
+        env = tc.toolchain_environment()
+        compiler = tc.tool(tc.family(tc.profile()), env)
+        obj = root / "fixture.obj"
+        subprocess.run(
+            [
+                compiler,
+                "/nologo",
+                "/std:c++17",
+                "/EHsc",
+                "/MD",
+                "/I" + str(base / "pystan/_cpp"),
+                "/c",
+                str(base / "tests/fake_plugin.cpp"),
+                "/Fo" + str(obj),
+            ],
+            cwd=root,
+            env=env,
+            check=True,
+        )
+        subprocess.run(
+            [tc.tool("link", env), "/NOLOGO", "/DLL", "/OUT:" + str(library), str(obj)],
+            cwd=root,
+            env=env,
+            check=True,
+        )
     else:
-        lib = native.Library(str(library))
+        compiler = shutil.which(
+            os.environ.get("PYSTAN_CXX", "clang++" if sys.platform == "darwin" else "g++")
+        )
+        if not compiler:
+            pytest.skip("No C++ fixture compiler")
+        flags = ["-dynamiclib", "-fPIC"] if sys.platform == "darwin" else ["-shared", "-fPIC"]
+        subprocess.run(
+            [
+                compiler,
+                "-std=c++17",
+                *flags,
+                "-I",
+                str(base / "pystan/_cpp"),
+                str(base / "tests/fake_plugin.cpp"),
+                "-o",
+                str(library),
+            ],
+            check=True,
+        )
+    lib = native.Library(str(library))
     model = object.__new__(StanModel)
     model.model_code = "fixture"
     model.model_name = "fixture"

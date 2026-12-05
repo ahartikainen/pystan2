@@ -27,16 +27,23 @@ def models():
     config = _build._config(first._stan_home)
     common = first._stan_home / _build._common_directory(config, _build._common_source_files())
     cached = {
-        p.name: p.stat().st_mtime_ns for p in common.iterdir() if p.suffix in (".o", ".gch", ".pch")
+        p.name: p.stat().st_mtime_ns
+        for p in common.iterdir()
+        if p.suffix in (".o", ".obj", ".gch", ".pch")
     }
-    assert {"services.o", "sample_nuts.o", "sample_fixed.o", "optimize.o"} <= cached.keys()
+    suffix = ".obj" if os.name == "nt" else ".o"
+    assert {
+        name + suffix for name in ("services", "sample_nuts", "sample_fixed", "optimize")
+    } <= cached.keys()
     if config[3]:
         assert any(p.endswith((".gch", ".pch")) for p in cached)
     second = StanModel(model_code=FIXED, build_jobs=2)
     repeated = StanModel(model_code=NORMAL, build_jobs=2)
     assert first.library_path == repeated.library_path
     assert cached == {
-        p.name: p.stat().st_mtime_ns for p in common.iterdir() if p.suffix in (".o", ".gch", ".pch")
+        p.name: p.stat().st_mtime_ns
+        for p in common.iterdir()
+        if p.suffix in (".o", ".obj", ".gch", ".pch")
     }
     return first, second
 
@@ -79,3 +86,27 @@ def test_optimize(models):
     output = model.optimize(data={"N": 3, "y": [1.0, 1.0, 1.0]}, seed=2)
     assert output["par"]["mu"] == pytest.approx(0.75, abs=1e-5)
     assert np.isfinite(output["value"])
+
+
+def test_arviz_native_file(models, tmp_path):
+    import arviz as az
+    import xarray as xr
+
+    model, _ = models
+    fit = model.sampling(
+        data={"N": 3, "y": [0.1, 0.2, 0.3]}, chains=2, iter=80, warmup=40, n_jobs=2, seed=18
+    )
+    tree = fit.to_datatree(
+        log_likelihood={"y": "log_lik"},
+        observed_data="y",
+        dims={"y": ["observation"]},
+        save_warmup=True,
+    )
+    path = tmp_path / "native-fit.nc"
+    tree.to_netcdf(path, engine="h5netcdf")
+    with az.from_netcdf(path, engine="h5netcdf") as restored:
+        assert restored.posterior.mu.shape == (2, 40)
+        assert restored.log_likelihood.y.shape == (2, 40, 3)
+        for group in tree.children:
+            xr.testing.assert_equal(restored[group].to_dataset(), tree[group].to_dataset())
+        assert not az.summary(restored, var_names=["mu"], kind="stats").empty

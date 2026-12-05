@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "pystan"
-version = "2026.12.5"
+version = "2.2026.12.5"
 description = "Experimental modernization of the PyStan 2 interface"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -14,8 +14,8 @@ dependencies = ["numpy>=2.0", "filelock>=3.16", "platformdirs>=4.3"]
 classifiers = ["Development Status :: 3 - Alpha", "Programming Language :: Python :: 3", "Programming Language :: C++"]
 
 [project.optional-dependencies]
-analysis = ["arviz>=1.3", "arviz-base>=1.3.1", "xarray>=2025.1", "pandas>=2.2"]
-test = ["pytest>=8", "ruff==0.17.6", "arviz-base>=1.3.1", "pandas>=2.2"]
+analysis = ["arviz[h5netcdf]>=1.3", "h5netcdf[h5py]>=1.8", "arviz-base>=1.3.1", "xarray>=2025.1", "pandas>=2.2"]
+test = ["pytest>=8", "ruff==0.17.6", "arviz[h5netcdf]>=1.3", "h5netcdf[h5py]>=1.8", "arviz-base>=1.3.1", "pandas>=2.2"]
 legacy-analysis = ["arviz>=0.22,<1", "pandas>=2.2"]
 
 [tool.scikit-build]

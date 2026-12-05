@@ -116,3 +116,41 @@ def test_arviz_legacy(fit):
     assert tree.posterior.theta.shape == (3, 5)
     legacy = az.from_pystan(posterior=fit, log_likelihood=False)
     assert legacy.posterior.theta.shape == (3, 5)
+
+
+def test_current_arviz_analysis(fit):
+    az = pytest.importorskip("arviz")
+    if not hasattr(az, "convert_to_datatree"):
+        pytest.skip("Current ArviZ DataTree API required")
+    tree = fit.to_datatree(log_likelihood={"y": "log_lik"}, observed_data="y")
+    assert az.convert_to_datatree(tree) is tree
+    # Check actual ArviZ, not just its data converter.
+    summary = az.summary(tree, var_names=["theta"], kind="stats")
+    assert not summary.empty
+    np.testing.assert_array_equal(tree.posterior.theta, fit.draws_xr(["theta"]).theta)
+
+
+def test_arviz_netcdf_roundtrip(fit, tmp_path):
+    az = pytest.importorskip("arviz")
+    pytest.importorskip("h5netcdf")
+    xr = pytest.importorskip("xarray")
+    if not hasattr(az, "convert_to_datatree"):
+        pytest.skip("Current ArviZ DataTree API required")
+    tree = fit.to_datatree(
+        posterior_predictive="y_rep",
+        log_likelihood={"y": "log_lik"},
+        observed_data="y",
+        coords={"observation": [10, 20]},
+        dims={"y": ["observation"], "y_rep": ["observation"]},
+        save_warmup=True,
+    )
+    path = tmp_path / "fit.nc"
+    tree.to_netcdf(path, engine="h5netcdf")
+    with az.from_netcdf(path, engine="h5netcdf") as restored:
+        assert set(restored.groups) == set(tree.groups)
+        for name in tree.children:
+            xr.testing.assert_equal(restored[name].to_dataset(), tree[name].to_dataset())
+        assert not az.summary(restored, var_names=["theta"], kind="stats").empty
+    # The current generic converter should also open an ArviZ file by path.
+    with az.convert_to_datatree(str(path), engine="h5netcdf") as restored:
+        xr.testing.assert_equal(restored.posterior.to_dataset(), tree.posterior.to_dataset())

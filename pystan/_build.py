@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import threading
 import urllib.request
 from pathlib import Path
 
@@ -25,8 +24,6 @@ _CPP = Path(__file__).with_name("_cpp")
 _CACHE = "pystan-poc"
 _EXE = ".exe" if os.name == "nt" else ""
 _LIB = {"win32": "model.dll", "darwin": "model.dylib"}.get(sys.platform, "model.so")
-_DLL_DIRS = {}
-_DLL_LOCK = threading.Lock()
 
 
 class BuildError(RuntimeError):
@@ -64,6 +61,8 @@ def _root_path(root=None):
 
 def _check_path(root):
     # The upstream GNU Make rules do not consistently escape these characters.
+    if os.name == "nt":
+        return  # Native Windows subprocess calls use separate arguments.
     if any(c.isspace() or c in "#$()'\";&|`\\" for c in root.as_posix()):
         raise BuildError(
             "Stan home must have a simple path without spaces or shell/make metacharacters"
@@ -91,14 +90,14 @@ def _source_check(root):
     return root
 
 
-def _run(command, cwd, *, log=None):
+def _run(command, cwd, *, log=None, env=None):
     try:
         if log is not None:
             with Path(log).open("w", encoding="utf-8") as handle:
                 handle.write(f"Command: {command!r}\n\n")
                 handle.flush()
                 proc = subprocess.run(
-                    command, cwd=cwd, stdout=handle, stderr=subprocess.STDOUT, check=False
+                    command, cwd=cwd, env=env, stdout=handle, stderr=subprocess.STDOUT, check=False
                 )
             if proc.returncode:
                 with Path(log).open("rb") as handle:
@@ -109,6 +108,7 @@ def _run(command, cwd, *, log=None):
         proc = subprocess.run(
             command,
             cwd=cwd,
+            env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -130,7 +130,11 @@ def _write(path, content):
 
 
 def _compiler():
-    # Separate from CXX used to build the Python wheel, especially on Windows.
+    if os.name == "nt":
+        from . import _windows_build
+
+        return _windows_build.compiler()
+    # Separate from CXX used to build the Python wheel on Unix.
     name = os.environ.get("PYSTAN_CXX", "clang++" if sys.platform == "darwin" else "g++")
     resolved = shutil.which(name)
     if resolved is None:
@@ -139,17 +143,13 @@ def _compiler():
     _check_path(path)
     if not any(x in Path(resolved).name for x in ("g++", "clang++")):
         # Some systems resolve g++ to a versioned target containing the same name.
-        raise BuildError(
-            "Use a GCC or Clang C++ driver for Stan; MSVC builds only the Python bridge"
-        )
+        raise BuildError("Use GCC or Clang on Unix")
     return Path(resolved).absolute()
 
 
 def _make():
-    name = os.environ.get("PYSTAN_MAKE", "mingw32-make" if os.name == "nt" else "make")
-    result = shutil.which(name) or (
-        shutil.which("make") if os.name == "nt" and name == "mingw32-make" else None
-    )
+    name = os.environ.get("PYSTAN_MAKE", "make")
+    result = shutil.which(name)
     if not result:
         raise BuildError("GNU Make not found; configure PYSTAN_MAKE or PATH")
     return result
@@ -157,10 +157,24 @@ def _make():
 
 def _config(root):
     compiler = _compiler()
-    version = _run([str(compiler), "--version"], root)
     optimization = os.environ.get("PYSTAN_OPT_LEVEL", "3")
     if optimization not in ("0", "1", "2", "3", "s"):
         raise ValueError("PYSTAN_OPT_LEVEL must be 0, 1, 2, 3 or s")
+    if os.name == "nt":
+        from . import _windows_build
+
+        pch = os.environ.get("PYSTAN_PCH", "1")
+        if pch not in ("0", "1"):
+            raise ValueError("PYSTAN_PCH must be 0 or 1")
+        return (
+            compiler,
+            optimization,
+            _hash(
+                STAN_VERSION, MATH_VERSION, _windows_build.fingerprint(root, compiler, optimization)
+            ),
+            pch == "1",
+        )
+    version = _run([str(compiler), "--version"], root)
     # Do not silently mix objects built with a user's CmdStan flags.
     local = root / "make" / "local"
     if local.exists() and local.read_text(encoding="utf-8").strip():
@@ -232,6 +246,12 @@ def _common_sources(root, config):
     src = _common_source_files()
     common = _common_directory(config, src)
     folder = root / common
+    if os.name == "nt":
+        # Windows dependencies are private to each compiler/configuration cache.
+        folder.mkdir(exist_ok=True)
+        for name, data in src.items():
+            _write(folder / name, data)
+        return common
     marker = cache / "toolchain.json"
     if marker.exists():
         old = json.loads(marker.read_text(encoding="utf-8"))
@@ -262,6 +282,10 @@ def _common_sources(root, config):
 
 def _common_ready(root, common, config):
     folder = root / common
+    if os.name == "nt":
+        from . import _windows_build
+
+        return _windows_build.ready(folder, config)
     required = ["ready", "services.o", "sample_nuts.o", "sample_fixed.o", "optimize.o"]
     if config[3]:
         suffix = ".pch" if "clang" in config[0].name else ".gch"
@@ -282,6 +306,11 @@ def _ensure_stanc(root, jobs):
     cache = root / _CACHE
     cache.mkdir(exist_ok=True)
     with FileLock(str(cache / "prepare.lock")):
+        if os.name == "nt":
+            from . import _windows_build
+
+            _windows_build.ensure_stanc(root)
+            return _check_stanc(root)
         if not (root / "bin" / f"stanc{_EXE}").is_file():
             _run(
                 [
@@ -310,6 +339,16 @@ def prepare_stan(root=None, *, jobs=None):
     with FileLock(str(cache / "prepare.lock")):
         common = _common_sources(root, config)
         folder = root / common
+        if os.name == "nt":
+            from . import _windows_build
+
+            _windows_build.ensure_stanc(root)
+            if not _common_ready(root, common, config):
+                (folder / "ready").unlink(missing_ok=True)
+                _windows_build.build(root, folder, config, jobs)
+                (folder / "ready").touch()
+            _check_stanc(root)
+            return root, common, config
         # Run Make even on a prepared tree: it checks all dependency targets and
         # repairs deleted files, but does not recompile up-to-date objects.
         (folder / "ready").unlink(missing_ok=True)
@@ -442,7 +481,7 @@ def stanc(
 
 
 def build_model(cppcode, root=None, *, jobs=None):
-    """Build one model with a single Make job pool and reuse shared compiled parts."""
+    """Build one model with a bounded job pool and reuse shared compiled parts."""
     root = _source_check(_root_path(root))
     jobs = _jobs(jobs)
     config = _config(root)
@@ -460,6 +499,7 @@ def build_model(cppcode, root=None, *, jobs=None):
             library.is_file()
             and (folder / "ready").is_file()
             and _common_ready(root, common, config)
+            and (os.name != "nt" or (folder / "tbb.dll").is_file())
         ):
             return library
         folder.mkdir(exist_ok=True)
@@ -467,16 +507,21 @@ def build_model(cppcode, root=None, *, jobs=None):
         (folder / "ready").unlink(missing_ok=True)
         (root / common / "ready").unlink(missing_ok=True)
         library.unlink(missing_ok=True)
-        _run(
-            [
-                *_make_args(root, common, config, jobs),
-                f"PS_MODEL={relative}",
-                f"PS_LIB={_LIB}",
-                "ps_model",
-            ],
-            root,
-            log=folder / "build.log",
-        )
+        if os.name == "nt":
+            from . import _windows_build
+
+            _windows_build.build(root, root / common, config, jobs, model=folder)
+        else:
+            _run(
+                [
+                    *_make_args(root, common, config, jobs),
+                    f"PS_MODEL={relative}",
+                    f"PS_LIB={_LIB}",
+                    "ps_model",
+                ],
+                root,
+                log=folder / "build.log",
+            )
         if not library.is_file():
             raise BuildError(f"Build did not create {library}")
         (root / common / "ready").touch()
@@ -487,12 +532,6 @@ def build_model(cppcode, root=None, *, jobs=None):
 def load_library(path, root):
     from . import _native
 
-    if os.name == "nt":
-        # Python >=3.8 does not automatically search PATH for dependent DLLs.
-        candidates = [Path(root) / "stan/lib/stan_math/lib/tbb", _compiler().parent]
-        with _DLL_LOCK:
-            for directory in candidates:
-                directory = directory.resolve()
-                if directory.is_dir() and directory not in _DLL_DIRS:
-                    _DLL_DIRS[directory] = os.add_dll_directory(str(directory))
+    # LoadLibraryExW uses the directory of the model DLL for its TBB dependency.
+    # No compiler activation or global PATH/DLL-directory modification is needed.
     return _native.Library(str(Path(path).resolve()))
