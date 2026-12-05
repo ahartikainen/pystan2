@@ -1,0 +1,105 @@
+name: build and test
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python-and-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: '3.12'
+            compiler: g++
+          - os: ubuntu-latest
+            python: '3.14'
+            compiler: clang++
+          - os: macos-15
+            python: '3.13'
+            compiler: clang++
+          - os: windows-2022
+            python: '3.12'
+            compiler: g++
+          - os: windows-2022
+            python: '3.14'
+            compiler: g++
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      PYSTAN_CXX: ${{ matrix.compiler }}
+      PYSTAN_OPT_LEVEL: '2'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Set Unix Stan directory
+        if: runner.os != 'Windows'
+        shell: bash
+        run: echo "PYSTAN_STAN_HOME=$RUNNER_TEMP/cmdstan-2.40.0" >> "$GITHUB_ENV"
+      - name: Install Windows native toolchain
+        id: msys2
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            make
+            mingw-w64-ucrt-x86_64-gcc
+      - name: Configure MinGW and GNU Make
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          "$env:MSYS2_LOCATION\usr\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$env:MSYS2_LOCATION\ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "PYSTAN_CXX=$env:MSYS2_LOCATION\ucrt64\bin\g++.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PYSTAN_MAKE=$env:MSYS2_LOCATION\usr\bin\make.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          'PYSTAN_STAN_HOME=C:\stan-ci\cmdstan-2.40.0' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Install MSVC environment for Python extension
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Install package and current ArviZ
+        run: python -m pip install -e ".[test,analysis]"
+      - name: Lint
+        run: python -m ruff check .
+      - name: Unit and bridge tests
+        run: python -m pytest -q -m "not native"
+      - name: Prepare Stan and Math
+        run: python -m pystan install --jobs 2
+      - name: Real native Stan integration tests
+        env:
+          PYSTAN_RUN_NATIVE: '1'
+        run: python -m pytest -v -m native
+      - name: Build distribution wheel
+        run: python -m pip wheel --no-deps . -w dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}-py${{ matrix.python }}
+          path: dist/*.whl
+      - name: Upload compilation logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ matrix.os }}-py${{ matrix.python }}
+          path: ${{ env.PYSTAN_STAN_HOME }}/pystan-poc/**/*.log
+          if-no-files-found: ignore
+
+  legacy-arviz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e ".[legacy-analysis]" pytest
+      - run: python -m pytest -q tests/test_fit.py -k "legacy or pandas_xarray"

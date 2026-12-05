@@ -1,0 +1,415 @@
+"""Draw access with explicit index ordering and no redundant analysis implementation."""
+
+from __future__ import annotations
+
+import math
+import warnings
+from collections import OrderedDict
+from dataclasses import dataclass
+from functools import cached_property
+
+import numpy as np
+
+NUTS_COLUMNS = ("lp__", "accept_stat__", "stepsize__", "treedepth__", "n_leapfrog__",
+                "divergent__", "energy__")
+FIXED_COLUMNS = ("lp__", "accept_stat__")
+OPT_COLUMNS = ("lp__", "converged__")
+_STATS = {"lp__": ("lp", None), "accept_stat__": ("acceptance_rate", None),
+          "stepsize__": ("step_size", None), "treedepth__": ("tree_depth", np.int64),
+          "n_leapfrog__": ("n_steps", np.int64), "divergent__": ("diverging", bool),
+          "energy__": ("energy", None)}
+
+
+def _names(value):
+    if value is None:
+        return []
+    return [value] if isinstance(value, str) else list(value)
+
+
+def _legacy_name(name):
+    base, *indices = name.split(".")
+    return base + ("[" + ",".join(indices) + "]" if indices else "")
+
+
+def _dot_name(name):
+    return name.replace("[", ".").replace(",", ".").replace("]", "")
+
+
+@dataclass(frozen=True)
+class _Variable:
+    dims: tuple[int, ...]
+    columns: tuple[int, ...]  # ordered by NumPy Fortran indexes
+    strides: tuple[int, ...] | None  # in units of scalar columns
+
+    def view(self, draws):
+        if not self.columns:
+            return np.empty((*draws.shape[:2], *self.dims), dtype=draws.dtype)
+        if not self.dims:
+            return draws[:, :, self.columns[0]]
+        if self.strides is not None:
+            # Layout was fully validated against the actual Stan index names.
+            # The anchor keeps the original array alive, including for slices.
+            anchor = draws[:, :, self.columns[0]]
+            return np.lib.stride_tricks.as_strided(
+                anchor, shape=(*draws.shape[:2], *self.dims),
+                strides=(*anchor.strides, *(s * draws.strides[2] for s in self.strides)),
+                writeable=False,
+            )
+        values = draws[:, :, self.columns]
+        result = values.reshape((*draws.shape[:2], *self.dims), order="F")
+        result.setflags(write=False)
+        return result
+
+
+class _Layout:
+    def __init__(self, names, dims, flat, diagnostics):
+        self.flat = tuple(flat)
+        self.diagnostics = tuple(diagnostics)
+        self.columns = self.diagnostics + self.flat
+        if len(set(self.columns)) != len(self.columns):
+            raise ValueError("Duplicate scalar column names")
+        if len(names) != len(dims) or len(set(names)) != len(names):
+            raise ValueError("Invalid Stan parameter metadata")
+        self.variables = {}
+        indexed = {name: {} for name in names}
+        for column, full in enumerate(self.flat, start=len(diagnostics)):
+            name, *indices = full.split(".")
+            if name not in indexed or any(not part.isdecimal() for part in indices):
+                raise NotImplementedError(f"Unsupported complex/tuple output variable: {full}")
+            index = tuple(int(i) - 1 for i in indices)
+            if index in indexed[name]:
+                raise ValueError(f"Duplicate Stan output index: {full}")
+            indexed[name][index] = column
+        for name, shape in zip(names, dims, strict=True):
+            shape = tuple(shape)
+            mapping = indexed[name]
+            count = math.prod(shape)
+            if count != len(mapping) or any(
+                len(idx) != len(shape) or any(i < 0 or i >= d for i, d in zip(idx, shape))
+                for idx in mapping
+            ):
+                raise NotImplementedError(f"Unsupported/nonrectangular output variable: {name}")
+            if count == 0:
+                self.variables[name] = _Variable(shape, (), None)
+                continue
+            if not shape:
+                self.variables[name] = _Variable(shape, (mapping[()],), ())
+                continue
+            # Stan's array vs matrix flattening has differed by type/version;
+            # derive the mapping from the names, never assume all arrays are F-order.
+            offsets = [0] * count
+            for idx, col in mapping.items():
+                pos = 0
+                multiplier = 1
+                for i, size in zip(idx, shape, strict=True):
+                    pos += i * multiplier
+                    multiplier *= size
+                offsets[pos] = col
+            zero = (0,) * len(shape)
+            start = mapping[zero]
+            strides = []
+            for axis, length in enumerate(shape):
+                index = list(zero)
+                index[axis] = 1 if length > 1 else 0
+                strides.append(mapping[tuple(index)] - start)
+            affine = all(start + sum(i * step for i, step in zip(idx, strides)) == col
+                         for idx, col in mapping.items())
+            self.variables[name] = _Variable(shape, tuple(offsets), tuple(strides) if affine else None)
+        self.lookup = dict(zip(self.columns, range(len(self.columns)), strict=True))
+
+    @classmethod
+    def from_metadata(cls, text, diagnostics):
+        names, dims, flat = [], [], []
+        nparams = None
+        for line in text.splitlines():
+            kind, *items = line.split("\t")
+            if kind == "P":
+                nparams = int(items[0])
+            elif kind == "V":
+                names.append(items[0])
+                dims.append(tuple(map(int, items[1:])))
+            elif kind == "C":
+                flat.append(items[0])
+            else:
+                raise ValueError(f"Unknown model metadata record: {kind}")
+        if nparams is None:
+            raise ValueError("Stan metadata has no unconstrained parameter count")
+        return cls(names, dims, flat, diagnostics), nparams
+
+    def variable(self, name, draws):
+        if name in self.variables:
+            return self.variables[name].view(draws)
+        name = _dot_name(name)
+        try:
+            return draws[:, :, self.lookup[name]]
+        except KeyError:
+            raise KeyError(f"Unknown Stan variable: {name}") from None
+
+
+class _LegacyHolder(dict):
+    """View-only shim for ArviZ 0.x's PyStan2 converter."""
+
+    def __init__(self, fit, chain):
+        raw = fit._draws
+        names = fit._layout.lookup
+        self.chains = OrderedDict((_legacy_name(n), raw[:, chain, names[n]]) for n in fit._legacy_cols)
+        sampler_names = list(fit._layout.diagnostics[1:])
+        super().__init__(sampler_param_names=sampler_names,
+                         sampler_params=[raw[:, chain, names[n]] for n in sampler_names])
+        self.args = {"seed": fit.seed, "chain_id": fit.chain_ids[chain], "init": "unknown"}
+        # Do not fabricate constrained initial values or inverse metrics.
+        self.inits = None
+        self.adaptation_info = fit._adaptation[chain]
+
+
+class StanFit:
+    """In-memory sampling result; raw storage is (draw, chain, scalar column).
+
+    Accessors return read-only views when possible. A chain concatenation with
+    discarded warmup, advanced indexing, dtype conversions or permutations can copy.
+    """
+
+    def __init__(self, draws, layout, *, warmup=0, seed=1, chain_ids=None, data=None,
+                 model_code="", model_name="anon_model", pars=None, messages=None,
+                 adaptation=None):
+        draws = np.asarray(draws)
+        if (draws.ndim != 3 or draws.dtype != np.float64 or not draws.flags.f_contiguous
+                or draws.shape[2] != len(layout.columns)):
+            raise ValueError("Expected a Fortran-order float64 (draw, chain, column) buffer")
+        if not 0 <= warmup < draws.shape[0] or draws.shape[1] < 1:
+            raise ValueError("Invalid saved warmup or chain count")
+        draws.setflags(write=False)
+        self._draws = draws
+        self._layout = layout
+        self._warmup = warmup
+        self.seed = seed
+        self.chain_ids = tuple(range(1, draws.shape[1] + 1) if chain_ids is None else chain_ids)
+        if len(self.chain_ids) != draws.shape[1]:
+            raise ValueError("Invalid chain IDs")
+        self.data = {} if data is None else data
+        self.model_code = model_code
+        self.model_name = model_name
+        self.messages = tuple(messages or [""] * self.chains)
+        self._adaptation = tuple(adaptation or [""] * self.chains)
+        self.mode = 0  # legacy ArviZ expects this attribute
+        self.model_pars = list(layout.variables)
+        self.par_dims = [list(v.dims) for v in layout.variables.values()]
+        requested = _names(pars) if pars is not None else self.model_pars
+        if any(name not in layout.variables and name != "lp__" for name in requested):
+            raise ValueError("sampling(pars=...) accepts complete Stan variable names only")
+        selected = set(requested)
+        self._selected = tuple(n for n in self.model_pars if n in selected)
+        self._legacy_cols = tuple(n for n in layout.flat if n.split(".")[0] in selected) + ("lp__",)
+        self.flatnames = [_legacy_name(n) for n in self._legacy_cols]
+
+    @property
+    def chains(self):
+        return self._draws.shape[1]
+
+    @property
+    def num_draws_sampling(self):
+        return self._draws.shape[0] - self._warmup
+
+    @property
+    def num_draws_warmup(self):
+        return self._warmup
+
+    @property
+    def column_names(self):
+        return self._layout.columns
+
+    def _slice(self, inc_warmup=False):
+        return self._draws if inc_warmup else self._draws[self._warmup:]
+
+    def draws(self, *, inc_warmup=False, concat_chains=False):
+        """CmdStanPy-style array including method and model columns."""
+        arr = self._slice(inc_warmup)
+        if concat_chains:
+            arr = arr.reshape((-1, arr.shape[2]), order="F")
+            arr.setflags(write=False)
+        return arr
+
+    def stan_variable(self, var, *, inc_warmup=False):
+        """Structured variable with leading axis (chain1 draws, chain2 draws, ...)."""
+        arr = self._layout.variable(var, self._slice(inc_warmup))
+        result = arr.reshape((arr.shape[0] * arr.shape[1], *arr.shape[2:]), order="F")
+        result.setflags(write=False)
+        return result
+
+    def stan_variables(self, *, inc_warmup=False):
+        return {name: self.stan_variable(name, inc_warmup=inc_warmup) for name in self._selected}
+
+    def method_variables(self, *, inc_warmup=False):
+        arr = self._slice(inc_warmup)
+        return {name: arr[:, :, i] for i, name in enumerate(self._layout.diagnostics)}
+
+    def draws_pd(self, vars=None, *, inc_warmup=False):
+        import pandas as pd
+
+        raw = self.draws(inc_warmup=inc_warmup, concat_chains=True)
+        names = self.column_names
+        if vars is not None:
+            wanted = set(_names(vars))
+            valid = set(names) | set(self._layout.variables)
+            if not wanted <= valid:
+                raise KeyError(f"Unknown variables: {wanted - valid}")
+            indices = [i for i, n in enumerate(names) if n in wanted or n.split(".")[0] in wanted]
+            names = tuple(names[i] for i in indices)
+            raw = raw[:, indices]
+        return pd.DataFrame(raw, columns=[_legacy_name(n) for n in names], copy=False)
+
+    def draws_xr(self, vars=None, *, inc_warmup=False, coords=None, dims=None):
+        import xarray as xr
+
+        raw = self._slice(inc_warmup)
+        variables = self._selected if vars is None else _names(vars)
+        return xr.Dataset({n: (("chain", "draw", *tuple((dims or {}).get(n,
+                                [f"{n}_dim_{i}" for i in range(len(self._layout.variables[n].dims))]))),
+                               self._layout.variable(n, raw).swapaxes(0, 1))
+                           for n in variables},
+                          coords={**(coords or {}), "chain": list(self.chain_ids),
+                                  "draw": np.arange(raw.shape[0])})
+
+    @cached_property
+    def _permutations(self):
+        # Identical permutation across all variables in a chain, preserving joint draws.
+        rng = np.random.default_rng(self.seed)
+        return [rng.permutation(self.num_draws_sampling) for _ in range(self.chains)]
+
+    def extract(self, pars=None, permuted=True, inc_warmup=False, dtypes=None):
+        """Legacy PyStan 2 shape and within-chain permutation semantics."""
+        if permuted and inc_warmup:
+            warnings.warn("inc_warmup is ignored for permuted extraction", stacklevel=2)
+            inc_warmup = False
+        raw = self._slice(inc_warmup)
+        if not permuted and pars is None:
+            # Legacy order is model columns followed by lp__, not CmdStan order.
+            result = raw[:, :, [self._layout.lookup[n] for n in self._legacy_cols]]
+            return np.asfortranarray(result)
+        chosen = (*self._selected, "lp__") if pars is None else _names(pars)
+        result = OrderedDict()
+        for name in chosen:
+            if name in result:
+                continue
+            arr = self._layout.variable(name, raw)
+            if permuted:
+                if arr.size == 0:
+                    continue
+                arr = np.concatenate([arr[p, chain, ...] for chain, p in enumerate(self._permutations)])
+            if dtypes and name in dtypes:
+                arr = arr.astype(dtypes[name], copy=False)
+            result[name] = arr
+        return result
+
+    def __getitem__(self, key):
+        # The old shortcut performs permuted extraction, unlike stan_variable.
+        return self.extract(key)[key]
+
+    def get_sampler_params(self, inc_warmup=True):
+        stats = self.method_variables(inc_warmup=inc_warmup)
+        return [OrderedDict((n, a[:, c]) for n, a in stats.items() if n != "lp__")
+                for c in range(self.chains)]
+
+    def get_logposterior(self, inc_warmup=True):
+        arr = self.method_variables(inc_warmup=inc_warmup)["lp__"]
+        return [arr[:, c] for c in range(self.chains)]
+
+    def get_stancode(self):
+        return self.model_code
+
+    def get_seed(self):
+        return self.seed
+
+    def get_adaptation_info(self):
+        return list(self._adaptation)
+
+    @cached_property
+    def sim(self):
+        """Lazy legacy compatibility structure; scalar arrays share memory."""
+        return {"samples": [_LegacyHolder(self, c) for c in range(self.chains)],
+                "pars_oi": [*self._selected, "lp__"],
+                "dims_oi": [list(self._layout.variables[n].dims) for n in self._selected] + [[]],
+                "fnames_oi": self.flatnames, "n_flatnames": len(self.flatnames),
+                "n_save": [self._draws.shape[0]] * self.chains,
+                "warmup2": [self._warmup] * self.chains, "chains": self.chains,
+                "permutation": self._permutations}
+
+    def _groups(self, *, posterior_predictive=None, predictions=None, log_likelihood=None,
+                observed_data=None, constant_data=None, predictions_constant_data=None,
+                save_warmup=False, dtypes=None):
+        """Return nested dict following current ArviZ chain/draw conventions."""
+        predictive = _names(posterior_predictive)
+        predicted = _names(predictions)
+        if log_likelihood is True or log_likelihood is None:
+            ll = {"log_lik": "log_lik"} if "log_lik" in self._layout.variables else {}
+        elif log_likelihood is False:
+            ll = {}
+        elif isinstance(log_likelihood, dict):
+            ll = log_likelihood
+        else:
+            ll = {n: n for n in _names(log_likelihood)}
+        reserved = set(predictive) | set(predicted) | set(ll.values())
+        if len(reserved) != len(set(predictive)) + len(set(predicted)) + len(set(ll.values())):
+            raise ValueError("A variable cannot be assigned to multiple inference groups")
+
+        def group(raw, mapping):
+            result = {}
+            for key, name in mapping.items():
+                arr = self._layout.variable(name, raw).swapaxes(0, 1)
+                dtype = (dtypes or {}).get(name)
+                result[key] = arr if dtype is None else arr.astype(dtype, copy=False)
+            return result
+
+        def sample_groups(raw):
+            posterior = group(raw, {n: n for n in self._selected if n not in reserved})
+            stats = {}
+            for i, name in enumerate(self._layout.diagnostics):
+                key, dtype = _STATS[name]
+                arr = raw[:, :, i].T
+                stats[key] = arr if dtype is None else arr.astype(dtype, copy=False)
+            return {k: v for k, v in {"posterior": posterior, "sample_stats": stats,
+                        "posterior_predictive": group(raw, {n: n for n in predictive}),
+                        "predictions": group(raw, {n: n for n in predicted}),
+                        "log_likelihood": group(raw, ll)}.items() if v}
+
+        groups = sample_groups(self._slice())
+        if save_warmup and self._warmup:
+            groups.update({"warmup_" + k: v for k, v in sample_groups(self._draws[:self._warmup]).items()})
+        for name, keys in (("observed_data", observed_data), ("constant_data", constant_data),
+                           ("predictions_constant_data", predictions_constant_data)):
+            if keys is not None:
+                groups[name] = {key: np.asarray(self.data[key]) for key in _names(keys)}
+        return groups
+
+    def to_datatree(self, *, coords=None, dims=None, save_warmup=False, **kwargs):
+        """ArviZ 1.x DataTree via its supported nested-dictionary conversion API."""
+        from arviz_base import from_dict
+
+        groups = self._groups(save_warmup=save_warmup, **kwargs)
+        return from_dict(groups, coords={**(coords or {}), "chain": list(self.chain_ids)},
+                         dims=dims, save_warmup=save_warmup)
+
+    def to_inference_data(self, *, coords=None, dims=None, save_warmup=False, **kwargs):
+        """Explicit adapter for older ArviZ 0.x InferenceData installations."""
+        import arviz as az
+
+        if not hasattr(az, "InferenceData"):
+            raise RuntimeError("ArviZ 1.x uses DataTree; use fit.to_datatree()")
+        groups = self._groups(save_warmup=save_warmup, **kwargs)
+        return az.from_dict(**groups, coords={**(coords or {}), "chain": list(self.chain_ids)},
+                            dims=dims, save_warmup=save_warmup)
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop("sim", None)
+        state.pop("_permutations", None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._draws.setflags(write=False)
+
+    def __repr__(self):
+        return (f"StanFit(model={self.model_name!r}, chains={self.chains}, "
+                f"draws={self.num_draws_sampling}, saved_warmup={self._warmup}, "
+                f"variables={len(self._selected)})")
