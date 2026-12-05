@@ -10,14 +10,26 @@ from functools import cached_property
 
 import numpy as np
 
-NUTS_COLUMNS = ("lp__", "accept_stat__", "stepsize__", "treedepth__", "n_leapfrog__",
-                "divergent__", "energy__")
+NUTS_COLUMNS = (
+    "lp__",
+    "accept_stat__",
+    "stepsize__",
+    "treedepth__",
+    "n_leapfrog__",
+    "divergent__",
+    "energy__",
+)
 FIXED_COLUMNS = ("lp__", "accept_stat__")
 OPT_COLUMNS = ("lp__", "converged__")
-_STATS = {"lp__": ("lp", None), "accept_stat__": ("acceptance_rate", None),
-          "stepsize__": ("step_size", None), "treedepth__": ("tree_depth", np.int64),
-          "n_leapfrog__": ("n_steps", np.int64), "divergent__": ("diverging", bool),
-          "energy__": ("energy", None)}
+_STATS = {
+    "lp__": ("lp", None),
+    "accept_stat__": ("acceptance_rate", None),
+    "stepsize__": ("step_size", None),
+    "treedepth__": ("tree_depth", np.int64),
+    "n_leapfrog__": ("n_steps", np.int64),
+    "divergent__": ("diverging", bool),
+    "energy__": ("energy", None),
+}
 
 
 def _names(value):
@@ -51,7 +63,8 @@ class _Variable:
             # The anchor keeps the original array alive, including for slices.
             anchor = draws[:, :, self.columns[0]]
             return np.lib.stride_tricks.as_strided(
-                anchor, shape=(*draws.shape[:2], *self.dims),
+                anchor,
+                shape=(*draws.shape[:2], *self.dims),
                 strides=(*anchor.strides, *(s * draws.strides[2] for s in self.strides)),
                 writeable=False,
             )
@@ -85,7 +98,8 @@ class _Layout:
             mapping = indexed[name]
             count = math.prod(shape)
             if count != len(mapping) or any(
-                len(idx) != len(shape) or any(i < 0 or i >= d for i, d in zip(idx, shape))
+                len(idx) != len(shape)
+                or any(i < 0 or i >= d for i, d in zip(idx, shape, strict=True))
                 for idx in mapping
             ):
                 raise NotImplementedError(f"Unsupported/nonrectangular output variable: {name}")
@@ -112,9 +126,13 @@ class _Layout:
                 index = list(zero)
                 index[axis] = 1 if length > 1 else 0
                 strides.append(mapping[tuple(index)] - start)
-            affine = all(start + sum(i * step for i, step in zip(idx, strides)) == col
-                         for idx, col in mapping.items())
-            self.variables[name] = _Variable(shape, tuple(offsets), tuple(strides) if affine else None)
+            affine = all(
+                start + sum(i * step for i, step in zip(idx, strides, strict=True)) == col
+                for idx, col in mapping.items()
+            )
+            self.variables[name] = _Variable(
+                shape, tuple(offsets), tuple(strides) if affine else None
+            )
         self.lookup = dict(zip(self.columns, range(len(self.columns)), strict=True))
 
     @classmethod
@@ -152,10 +170,14 @@ class _LegacyHolder(dict):
     def __init__(self, fit, chain):
         raw = fit._draws
         names = fit._layout.lookup
-        self.chains = OrderedDict((_legacy_name(n), raw[:, chain, names[n]]) for n in fit._legacy_cols)
+        self.chains = OrderedDict(
+            (_legacy_name(n), raw[:, chain, names[n]]) for n in fit._legacy_cols
+        )
         sampler_names = list(fit._layout.diagnostics[1:])
-        super().__init__(sampler_param_names=sampler_names,
-                         sampler_params=[raw[:, chain, names[n]] for n in sampler_names])
+        super().__init__(
+            sampler_param_names=sampler_names,
+            sampler_params=[raw[:, chain, names[n]] for n in sampler_names],
+        )
         self.args = {"seed": fit.seed, "chain_id": fit.chain_ids[chain], "init": "unknown"}
         # Do not fabricate constrained initial values or inverse metrics.
         self.inits = None
@@ -169,12 +191,28 @@ class StanFit:
     discarded warmup, advanced indexing, dtype conversions or permutations can copy.
     """
 
-    def __init__(self, draws, layout, *, warmup=0, seed=1, chain_ids=None, data=None,
-                 model_code="", model_name="anon_model", pars=None, messages=None,
-                 adaptation=None):
+    def __init__(
+        self,
+        draws,
+        layout,
+        *,
+        warmup=0,
+        seed=1,
+        chain_ids=None,
+        data=None,
+        model_code="",
+        model_name="anon_model",
+        pars=None,
+        messages=None,
+        adaptation=None,
+    ):
         draws = np.asarray(draws)
-        if (draws.ndim != 3 or draws.dtype != np.float64 or not draws.flags.f_contiguous
-                or draws.shape[2] != len(layout.columns)):
+        if (
+            draws.ndim != 3
+            or draws.dtype != np.float64
+            or not draws.flags.f_contiguous
+            or draws.shape[2] != len(layout.columns)
+        ):
             raise ValueError("Expected a Fortran-order float64 (draw, chain, column) buffer")
         if not 0 <= warmup < draws.shape[0] or draws.shape[1] < 1:
             raise ValueError("Invalid saved warmup or chain count")
@@ -219,7 +257,7 @@ class StanFit:
         return self._layout.columns
 
     def _slice(self, inc_warmup=False):
-        return self._draws if inc_warmup else self._draws[self._warmup:]
+        return self._draws if inc_warmup else self._draws[self._warmup :]
 
     def draws(self, *, inc_warmup=False, concat_chains=False):
         """CmdStanPy-style array including method and model columns."""
@@ -263,12 +301,32 @@ class StanFit:
 
         raw = self._slice(inc_warmup)
         variables = self._selected if vars is None else _names(vars)
-        return xr.Dataset({n: (("chain", "draw", *tuple((dims or {}).get(n,
-                                [f"{n}_dim_{i}" for i in range(len(self._layout.variables[n].dims))]))),
-                               self._layout.variable(n, raw).swapaxes(0, 1))
-                           for n in variables},
-                          coords={**(coords or {}), "chain": list(self.chain_ids),
-                                  "draw": np.arange(raw.shape[0])})
+        return xr.Dataset(
+            {
+                n: (
+                    (
+                        "chain",
+                        "draw",
+                        *tuple(
+                            (dims or {}).get(
+                                n,
+                                [
+                                    f"{n}_dim_{i}"
+                                    for i in range(len(self._layout.variables[n].dims))
+                                ],
+                            )
+                        ),
+                    ),
+                    self._layout.variable(n, raw).swapaxes(0, 1),
+                )
+                for n in variables
+            },
+            coords={
+                **(coords or {}),
+                "chain": list(self.chain_ids),
+                "draw": np.arange(raw.shape[0]),
+            },
+        )
 
     @cached_property
     def _permutations(self):
@@ -295,7 +353,9 @@ class StanFit:
             if permuted:
                 if arr.size == 0:
                     continue
-                arr = np.concatenate([arr[p, chain, ...] for chain, p in enumerate(self._permutations)])
+                arr = np.concatenate(
+                    [arr[p, chain, ...] for chain, p in enumerate(self._permutations)]
+                )
             if dtypes and name in dtypes:
                 arr = arr.astype(dtypes[name], copy=False)
             result[name] = arr
@@ -307,8 +367,10 @@ class StanFit:
 
     def get_sampler_params(self, inc_warmup=True):
         stats = self.method_variables(inc_warmup=inc_warmup)
-        return [OrderedDict((n, a[:, c]) for n, a in stats.items() if n != "lp__")
-                for c in range(self.chains)]
+        return [
+            OrderedDict((n, a[:, c]) for n, a in stats.items() if n != "lp__")
+            for c in range(self.chains)
+        ]
 
     def get_logposterior(self, inc_warmup=True):
         arr = self.method_variables(inc_warmup=inc_warmup)["lp__"]
@@ -326,17 +388,30 @@ class StanFit:
     @cached_property
     def sim(self):
         """Lazy legacy compatibility structure; scalar arrays share memory."""
-        return {"samples": [_LegacyHolder(self, c) for c in range(self.chains)],
-                "pars_oi": [*self._selected, "lp__"],
-                "dims_oi": [list(self._layout.variables[n].dims) for n in self._selected] + [[]],
-                "fnames_oi": self.flatnames, "n_flatnames": len(self.flatnames),
-                "n_save": [self._draws.shape[0]] * self.chains,
-                "warmup2": [self._warmup] * self.chains, "chains": self.chains,
-                "permutation": self._permutations}
+        return {
+            "samples": [_LegacyHolder(self, c) for c in range(self.chains)],
+            "pars_oi": [*self._selected, "lp__"],
+            "dims_oi": [list(self._layout.variables[n].dims) for n in self._selected] + [[]],
+            "fnames_oi": self.flatnames,
+            "n_flatnames": len(self.flatnames),
+            "n_save": [self._draws.shape[0]] * self.chains,
+            "warmup2": [self._warmup] * self.chains,
+            "chains": self.chains,
+            "permutation": self._permutations,
+        }
 
-    def _groups(self, *, posterior_predictive=None, predictions=None, log_likelihood=None,
-                observed_data=None, constant_data=None, predictions_constant_data=None,
-                save_warmup=False, dtypes=None):
+    def _groups(
+        self,
+        *,
+        posterior_predictive=None,
+        predictions=None,
+        log_likelihood=None,
+        observed_data=None,
+        constant_data=None,
+        predictions_constant_data=None,
+        save_warmup=False,
+        dtypes=None,
+    ):
         """Return nested dict following current ArviZ chain/draw conventions."""
         predictive = _names(posterior_predictive)
         predicted = _names(predictions)
@@ -367,16 +442,28 @@ class StanFit:
                 key, dtype = _STATS[name]
                 arr = raw[:, :, i].T
                 stats[key] = arr if dtype is None else arr.astype(dtype, copy=False)
-            return {k: v for k, v in {"posterior": posterior, "sample_stats": stats,
-                        "posterior_predictive": group(raw, {n: n for n in predictive}),
-                        "predictions": group(raw, {n: n for n in predicted}),
-                        "log_likelihood": group(raw, ll)}.items() if v}
+            return {
+                k: v
+                for k, v in {
+                    "posterior": posterior,
+                    "sample_stats": stats,
+                    "posterior_predictive": group(raw, {n: n for n in predictive}),
+                    "predictions": group(raw, {n: n for n in predicted}),
+                    "log_likelihood": group(raw, ll),
+                }.items()
+                if v
+            }
 
         groups = sample_groups(self._slice())
         if save_warmup and self._warmup:
-            groups.update({"warmup_" + k: v for k, v in sample_groups(self._draws[:self._warmup]).items()})
-        for name, keys in (("observed_data", observed_data), ("constant_data", constant_data),
-                           ("predictions_constant_data", predictions_constant_data)):
+            groups.update(
+                {"warmup_" + k: v for k, v in sample_groups(self._draws[: self._warmup]).items()}
+            )
+        for name, keys in (
+            ("observed_data", observed_data),
+            ("constant_data", constant_data),
+            ("predictions_constant_data", predictions_constant_data),
+        ):
             if keys is not None:
                 groups[name] = {key: np.asarray(self.data[key]) for key in _names(keys)}
         return groups
@@ -386,8 +473,12 @@ class StanFit:
         from arviz_base import from_dict
 
         groups = self._groups(save_warmup=save_warmup, **kwargs)
-        return from_dict(groups, coords={**(coords or {}), "chain": list(self.chain_ids)},
-                         dims=dims, save_warmup=save_warmup)
+        return from_dict(
+            groups,
+            coords={**(coords or {}), "chain": list(self.chain_ids)},
+            dims=dims,
+            save_warmup=save_warmup,
+        )
 
     def to_inference_data(self, *, coords=None, dims=None, save_warmup=False, **kwargs):
         """Explicit adapter for older ArviZ 0.x InferenceData installations."""
@@ -396,8 +487,12 @@ class StanFit:
         if not hasattr(az, "InferenceData"):
             raise RuntimeError("ArviZ 1.x uses DataTree; use fit.to_datatree()")
         groups = self._groups(save_warmup=save_warmup, **kwargs)
-        return az.from_dict(**groups, coords={**(coords or {}), "chain": list(self.chain_ids)},
-                            dims=dims, save_warmup=save_warmup)
+        return az.from_dict(
+            **groups,
+            coords={**(coords or {}), "chain": list(self.chain_ids)},
+            dims=dims,
+            save_warmup=save_warmup,
+        )
 
     def __getstate__(self):
         state = self.__dict__.copy()
@@ -410,6 +505,8 @@ class StanFit:
         self._draws.setflags(write=False)
 
     def __repr__(self):
-        return (f"StanFit(model={self.model_name!r}, chains={self.chains}, "
-                f"draws={self.num_draws_sampling}, saved_warmup={self._warmup}, "
-                f"variables={len(self._selected)})")
+        return (
+            f"StanFit(model={self.model_name!r}, chains={self.chains}, "
+            f"draws={self.num_draws_sampling}, saved_warmup={self._warmup}, "
+            f"variables={len(self._selected)})"
+        )

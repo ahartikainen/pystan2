@@ -71,10 +71,16 @@ jobs:
       - name: Install package and current ArviZ
         run: python -m pip install -e ".[test,analysis]"
       - name: Lint
-        run: python -m ruff check .
+        run: |
+          python -m ruff format --check .
+          python -m ruff check .
       - name: Unit and bridge tests
         run: python -m pytest -q -m "not native"
-      - name: Prepare Stan and Math
+      - name: Install Stan without precompilation (cold-build test)
+        if: matrix.os == 'ubuntu-latest' && matrix.compiler == 'g++'
+        run: python -c "import pystan; pystan.install_stan(prepare=False)"
+      - name: Prepare Stan and Math (warm-build test)
+        if: matrix.os != 'ubuntu-latest' || matrix.compiler != 'g++'
         run: python -m pystan install --jobs 2
       - name: Real native Stan integration tests
         env:

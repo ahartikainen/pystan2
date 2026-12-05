@@ -102,7 +102,8 @@ def _inits(init, ids, radius):
     if callable(init):
         parameters = inspect.signature(init).parameters
         accepts_chain = "chain_id" in parameters or any(
-            p.kind == p.VAR_KEYWORD for p in parameters.values())
+            p.kind == p.VAR_KEYWORD for p in parameters.values()
+        )
         values = [init(chain_id=chain) if accepts_chain else init() for chain in ids]
     elif isinstance(init, Sequence) and not isinstance(init, (str, bytes, Mapping)):
         values = list(init)
@@ -171,14 +172,34 @@ def _workers(n_jobs, chains):
 class StanModel:
     """Compiled Stan model with content-addressed native library reuse."""
 
-    def __init__(self, file=None, charset="utf-8", model_name="anon_model", model_code=None,
-                 stanc_ret=None, include_paths=None, *, stan_home=None, build_jobs=None,
-                 stanc_options=None, verbose=False, obfuscate_model_name=True):
+    def __init__(
+        self,
+        file=None,
+        charset="utf-8",
+        model_name="anon_model",
+        model_code=None,
+        stanc_ret=None,
+        include_paths=None,
+        *,
+        stan_home=None,
+        build_jobs=None,
+        stanc_options=None,
+        verbose=False,
+        obfuscate_model_name=True,
+    ):
         if stanc_ret is None:
-            translated = _build.stanc(file=file, charset=charset, model_code=model_code,
-                                      model_name=model_name, include_paths=include_paths,
-                                      stanc_options=stanc_options, stan_home=stan_home,
-                                      verbose=verbose, obfuscate_model_name=obfuscate_model_name)
+            translated = _build.stanc(
+                file=file,
+                charset=charset,
+                model_code=model_code,
+                model_name=model_name,
+                include_paths=include_paths,
+                stanc_options=stanc_options,
+                stan_home=stan_home,
+                verbose=verbose,
+                obfuscate_model_name=obfuscate_model_name,
+                build_jobs=build_jobs,
+            )
         else:
             if file is not None or model_code is not None:
                 raise ValueError("Do not supply source and stanc_ret together")
@@ -199,9 +220,24 @@ class StanModel:
     def get_include_paths(self):
         return list(self.model_include_paths)
 
-    def sample(self, data=None, *, chains=4, iter_warmup=1000, iter_sampling=1000, thin=1,
-               seed=None, inits="random", save_warmup=False, parallel_chains=None,
-               chain_ids=None, control=None, fixed_param=False, init_radius=2.0, pars=None):
+    def sample(
+        self,
+        data=None,
+        *,
+        chains=4,
+        iter_warmup=1000,
+        iter_sampling=1000,
+        thin=1,
+        seed=None,
+        inits="random",
+        save_warmup=False,
+        parallel_chains=None,
+        chain_ids=None,
+        control=None,
+        fixed_param=False,
+        init_radius=2.0,
+        pars=None,
+    ):
         """Sample using diagonal-metric NUTS or the fixed-parameter service."""
         chains = _int(chains, "chains", 1)
         warmup = _int(iter_warmup, "iter_warmup")
@@ -229,19 +265,31 @@ class StanModel:
                 raise ValueError("Unknown variable in pars")
         saved_warmup = (warmup + thin - 1) // thin if save_warmup else 0
         saved_samples = (samples + thin - 1) // thin
-        draws = np.empty((saved_warmup + saved_samples, chains, len(layout.columns)),
-                         dtype=np.float64, order="F")
+        draws = np.empty(
+            (saved_warmup + saved_samples, chains, len(layout.columns)), dtype=np.float64, order="F"
+        )
         cancel = _native_module().Cancel()
-        settings = {**control_options, "seed": seed, "warmup": warmup, "samples": samples,
-                    "thin": thin, "save_warmup": int(bool(save_warmup)),
-                    "algorithm": int(bool(fixed_param))}
+        settings = {
+            **control_options,
+            "seed": seed,
+            "warmup": warmup,
+            "samples": samples,
+            "thin": thin,
+            "save_warmup": int(bool(save_warmup)),
+            "algorithm": int(bool(fixed_param)),
+        }
         messages, adaptation = [""] * chains, [""] * chains
 
         def run(index):
             init_json, radius = initial[index]
-            return self._library.run(encoded, init_json,
-                                     {**settings, "chain": ids[index], "init_radius": radius},
-                                     draws, index, cancel)
+            return self._library.run(
+                encoded,
+                init_json,
+                {**settings, "chain": ids[index], "init_radius": radius},
+                draws,
+                index,
+                cancel,
+            )
 
         # All Python-side metadata and init callbacks are resolved before worker
         # threads start. The pybind bridge releases the GIL for every native run.
@@ -256,13 +304,38 @@ class StanModel:
                 for future in futures:
                     future.cancel()
                 raise
-        return StanFit(draws, layout, warmup=saved_warmup, seed=seed, chain_ids=ids,
-                       data=input_data, model_code=self.model_code, model_name=self.model_name,
-                       pars=pars, messages=messages, adaptation=adaptation)
+        return StanFit(
+            draws,
+            layout,
+            warmup=saved_warmup,
+            seed=seed,
+            chain_ids=ids,
+            data=input_data,
+            model_code=self.model_code,
+            model_name=self.model_name,
+            pars=pars,
+            messages=messages,
+            adaptation=adaptation,
+        )
 
-    def sampling(self, data=None, pars=None, chains=4, iter=2000, warmup=None, thin=1,
-                 seed=None, init="random", sample_file=None, diagnostic_file=None,
-                 verbose=False, algorithm=None, control=None, n_jobs=-1, **kwargs):
+    def sampling(
+        self,
+        data=None,
+        pars=None,
+        chains=4,
+        iter=2000,
+        warmup=None,
+        thin=1,
+        seed=None,
+        init="random",
+        sample_file=None,
+        diagnostic_file=None,
+        verbose=False,
+        algorithm=None,
+        control=None,
+        n_jobs=-1,
+        **kwargs,
+    ):
         """PyStan 2 compatibility entry point (iter includes warmup)."""
         if sample_file is not None or diagnostic_file is not None:
             raise NotImplementedError("CSV and diagnostic-file writing are not implemented")
@@ -282,13 +355,34 @@ class StanModel:
         kwargs.pop("check_hmc_diagnostics", None)
         if kwargs:
             raise NotImplementedError(f"Unsupported sampling arguments: {', '.join(kwargs)}")
-        return self.sample(data, chains=chains, iter_warmup=warmup, iter_sampling=total-warmup,
-                           thin=thin, seed=seed, inits=init, save_warmup=save_warmup,
-                           parallel_chains=n_jobs, chain_ids=chain_ids, control=control,
-                           fixed_param=fixed, init_radius=init_radius, pars=pars if pars is not None and len(pars) else None)
+        return self.sample(
+            data,
+            chains=chains,
+            iter_warmup=warmup,
+            iter_sampling=total - warmup,
+            thin=thin,
+            seed=seed,
+            inits=init,
+            save_warmup=save_warmup,
+            parallel_chains=n_jobs,
+            chain_ids=chain_ids,
+            control=control,
+            fixed_param=fixed,
+            init_radius=init_radius,
+            pars=pars if pars is not None and len(pars) else None,
+        )
 
-    def optimizing(self, data=None, seed=None, init="random", sample_file=None,
-                   algorithm=None, verbose=False, as_vector=True, **kwargs):
+    def optimizing(
+        self,
+        data=None,
+        seed=None,
+        init="random",
+        sample_file=None,
+        algorithm=None,
+        verbose=False,
+        as_vector=True,
+        **kwargs,
+    ):
         """Legacy LBFGS point estimate (unadjusted log density)."""
         if (algorithm or "LBFGS").upper() != "LBFGS" or sample_file is not None:
             raise NotImplementedError("Only in-memory LBFGS optimization is supported")
@@ -301,9 +395,17 @@ class StanModel:
         init_json, radius = _inits(init, [1], 2.0)[0]
         layout, _ = _Layout.from_metadata(self._library.describe(encoded, seed), OPT_COLUMNS)
         output = np.empty((1, 1, len(layout.columns)), dtype=np.float64, order="F")
-        settings = {**_control(None, 0), "seed": seed, "chain": 1, "warmup": 0,
-                    "samples": iterations, "thin": 1, "save_warmup": 0, "algorithm": 2,
-                    "init_radius": radius}
+        settings = {
+            **_control(None, 0),
+            "seed": seed,
+            "chain": 1,
+            "warmup": 0,
+            "samples": iterations,
+            "thin": 1,
+            "save_warmup": 0,
+            "algorithm": 2,
+            "init_radius": radius,
+        }
         cancel = _native_module().Cancel()
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(self._library.run, encoded, init_json, settings, output, 0, cancel)
@@ -334,14 +436,31 @@ class StanModel:
         return f"StanModel(model_name={self.model_name!r}, stan={_build.STAN_VERSION})"
 
 
-def stan(file=None, model_name="anon_model", model_code=None, fit=None, data=None, *,
-         stan_home=None, build_jobs=None, include_paths=None, stanc_options=None, **kwargs):
+def stan(
+    file=None,
+    model_name="anon_model",
+    model_code=None,
+    fit=None,
+    data=None,
+    *,
+    stan_home=None,
+    build_jobs=None,
+    include_paths=None,
+    stanc_options=None,
+    **kwargs,
+):
     """Legacy one-call compile-and-sample helper."""
     if fit is not None:
         if file is not None or model_code is not None:
             raise ValueError("Do not supply fit and model source together")
         model_code, model_name = fit.get_stancode(), fit.model_name
-    model = StanModel(file=file, model_name=model_name, model_code=model_code,
-                      stan_home=stan_home, build_jobs=build_jobs, include_paths=include_paths,
-                      stanc_options=stanc_options)
+    model = StanModel(
+        file=file,
+        model_name=model_name,
+        model_code=model_code,
+        stan_home=stan_home,
+        build_jobs=build_jobs,
+        include_paths=include_paths,
+        stanc_options=stanc_options,
+    )
     return model.sampling(data=data, **kwargs)

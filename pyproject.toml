@@ -15,7 +15,7 @@ classifiers = ["Development Status :: 3 - Alpha", "Programming Language :: Pytho
 
 [project.optional-dependencies]
 analysis = ["arviz>=1.3", "arviz-base>=1.3.1", "xarray>=2025.1", "pandas>=2.2"]
-test = ["pytest>=8", "ruff>=0.11", "arviz-base>=1.3.1", "pandas>=2.2"]
+test = ["pytest>=8", "ruff==0.17.6", "arviz-base>=1.3.1", "pandas>=2.2"]
 legacy-analysis = ["arviz>=0.22,<1", "pandas>=2.2"]
 
 [tool.scikit-build]
@@ -33,4 +33,5 @@ target-version = "py312"
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F"]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]  # Long strings and generated examples need not be split.

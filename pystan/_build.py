@@ -14,8 +14,6 @@ import tarfile
 import tempfile
 import threading
 import urllib.request
-from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from filelock import FileLock
@@ -53,14 +51,23 @@ def _jobs(value):
 
 
 def _root_path(root=None):
-    return Path(root or os.environ.get("PYSTAN_STAN_HOME") or
-                Path(user_cache_dir("pystan2-poc")) / f"cmdstan-{STAN_VERSION}").expanduser().resolve()
+    return (
+        Path(
+            root
+            or os.environ.get("PYSTAN_STAN_HOME")
+            or Path(user_cache_dir("pystan2-poc")) / f"cmdstan-{STAN_VERSION}"
+        )
+        .expanduser()
+        .resolve()
+    )
 
 
 def _check_path(root):
     # The upstream GNU Make rules do not consistently escape these characters.
     if any(c.isspace() or c in "#$()'\";&|`\\" for c in root.as_posix()):
-        raise BuildError("Stan home must have a simple path without spaces or shell/make metacharacters")
+        raise BuildError(
+            "Stan home must have a simple path without spaces or shell/make metacharacters"
+        )
 
 
 def _source_check(root):
@@ -72,10 +79,12 @@ def _source_check(root):
     if not re.search(rf"(?m)^CMDSTAN_VERSION\s*:?=\s*{re.escape(STAN_VERSION)}\s*$", makefile):
         raise BuildError(f"Expected the CmdStan {STAN_VERSION} source release")
     # The release tarball has the matching Stan and Math submodules. Check the headers too.
-    for path, version, prefix in ((required[1], STAN_VERSION, "STAN"),
-                                  (required[2], MATH_VERSION, "STAN_MATH")):
+    for path, version, prefix in (
+        (required[1], STAN_VERSION, "STAN"),
+        (required[2], MATH_VERSION, "STAN_MATH"),
+    ):
         header = (root / path).read_text(encoding="utf-8")
-        for field, part in zip(("MAJOR", "MINOR", "PATCH"), version.split(".")):
+        for field, part in zip(("MAJOR", "MINOR", "PATCH"), version.split("."), strict=True):
             match = re.search(rf"\b{prefix}_{field}\b\s+(\d+)", header)
             if not match or match.group(1) != part:
                 raise BuildError(f"Version mismatch in {path}: expected {version}")
@@ -88,21 +97,30 @@ def _run(command, cwd, *, log=None):
             with Path(log).open("w", encoding="utf-8") as handle:
                 handle.write(f"Command: {command!r}\n\n")
                 handle.flush()
-                proc = subprocess.run(command, cwd=cwd, stdout=handle, stderr=subprocess.STDOUT,
-                                      check=False)
+                proc = subprocess.run(
+                    command, cwd=cwd, stdout=handle, stderr=subprocess.STDOUT, check=False
+                )
             if proc.returncode:
                 with Path(log).open("rb") as handle:
                     handle.seek(max(0, Path(log).stat().st_size - 12000))
                     tail = handle.read().decode(errors="replace")
                 raise BuildError(f"Build failed ({proc.returncode}): {log}\n{tail}")
             return ""
-        proc = subprocess.run(command, cwd=cwd, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-                              check=False)
+        proc = subprocess.run(
+            command,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
     except OSError as exc:
         raise BuildError(f"Cannot start {command[0]}: {exc}") from exc
     if proc.returncode:
-        raise BuildError(f"Command failed ({proc.returncode}): {command!r}\n{proc.stdout}\n{proc.stderr}")
+        raise BuildError(
+            f"Command failed ({proc.returncode}): {command!r}\n{proc.stdout}\n{proc.stderr}"
+        )
     return proc.stdout + proc.stderr
 
 
@@ -121,13 +139,17 @@ def _compiler():
     _check_path(path)
     if not any(x in Path(resolved).name for x in ("g++", "clang++")):
         # Some systems resolve g++ to a versioned target containing the same name.
-        raise BuildError("Use a GCC or Clang C++ driver for Stan; MSVC builds only the Python bridge")
+        raise BuildError(
+            "Use a GCC or Clang C++ driver for Stan; MSVC builds only the Python bridge"
+        )
     return Path(resolved).absolute()
 
 
 def _make():
     name = os.environ.get("PYSTAN_MAKE", "mingw32-make" if os.name == "nt" else "make")
-    result = shutil.which(name) or (shutil.which("make") if os.name == "nt" and name == "mingw32-make" else None)
+    result = shutil.which(name) or (
+        shutil.which("make") if os.name == "nt" and name == "mingw32-make" else None
+    )
     if not result:
         raise BuildError("GNU Make not found; configure PYSTAN_MAKE or PATH")
     return result
@@ -143,56 +165,159 @@ def _config(root):
     local = root / "make" / "local"
     if local.exists() and local.read_text(encoding="utf-8").strip():
         raise BuildError("Use a dedicated Stan tree with an empty make/local for this PoC")
-    environment = {name: os.environ.get(name, "") for name in (
-        "CFLAGS", "CPPFLAGS", "CXXFLAGS", "LDFLAGS", "LDLIBS", "CC", "AR", "SDKROOT",
-        "MACOSX_DEPLOYMENT_TARGET", "CPATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH",
-    )}
-    fingerprint = _hash(str(compiler), version, platform.system(), platform.machine(),
-                        optimization, json.dumps(environment, sort_keys=True), STAN_VERSION, MATH_VERSION)
-    return compiler, optimization, fingerprint
+    environment = {
+        name: os.environ.get(name, "")
+        for name in (
+            "CFLAGS",
+            "CPPFLAGS",
+            "CXXFLAGS",
+            "LDFLAGS",
+            "LDLIBS",
+            "CC",
+            "AR",
+            "SDKROOT",
+            "MACOSX_DEPLOYMENT_TARGET",
+            "CPATH",
+            "CPLUS_INCLUDE_PATH",
+            "LIBRARY_PATH",
+        )
+    }
+    fingerprint = _hash(
+        str(compiler),
+        version,
+        platform.system(),
+        platform.machine(),
+        optimization,
+        json.dumps(environment, sort_keys=True),
+        STAN_VERSION,
+        MATH_VERSION,
+    )
+    pch = os.environ.get("PYSTAN_PCH", "1")
+    if pch not in ("0", "1"):
+        raise ValueError("PYSTAN_PCH must be 0 or 1")
+    return compiler, optimization, fingerprint, pch == "1"
 
 
 def _make_args(root, common, config, jobs):
-    compiler, opt, _ = config
-    return [_make(), "-f", "makefile", "-f", f"{common}/bridge.mk", f"-j{jobs}",
-            f"CXX={compiler.as_posix()}", f"O={opt}", "STAN_THREADS=true",
-            "PRECOMPILED_HEADERS=false", f"STANC3_VERSION=v{STAN_VERSION}", f"PS_COMMON={common}"]
+    compiler, opt, _, pch = config
+    return [
+        _make(),
+        "-f",
+        "makefile",
+        "-f",
+        f"{common}/bridge.mk",
+        f"-j{jobs}",
+        f"CXX={compiler.as_posix()}",
+        f"O={opt}",
+        "STAN_THREADS=true",
+        "PRECOMPILED_HEADERS=false",
+        f"STANC3_VERSION=v{STAN_VERSION}",
+        f"PS_COMMON={common}",
+        f"PS_PCH={str(pch).lower()}",
+    ]
+
+
+def _common_source_files():
+    return {p.name: p.read_bytes() for p in sorted(_CPP.glob("*")) if p.is_file()}
+
+
+def _common_directory(config, src):
+    key = _hash(config[2], config[3], *(x for item in src.items() for x in item))[:32]
+    return f"{_CACHE}/common-{key}"
+
+
+def _common_sources(root, config):
+    """Set up the content-addressed shared build directory under prepare.lock."""
+    cache = root / _CACHE
+    src = _common_source_files()
+    common = _common_directory(config, src)
+    folder = root / common
+    marker = cache / "toolchain.json"
+    if marker.exists():
+        old = json.loads(marker.read_text(encoding="utf-8"))
+        if old["fingerprint"] != config[2]:
+            raise BuildError(
+                "Stan tree was prepared with another toolchain/options; use a fresh tree"
+            )
+    else:
+        # Rebuild dependencies that may have been produced for an executable without PIC.
+        _run(
+            [
+                _make(),
+                "-f",
+                "makefile",
+                f"CXX={config[0].as_posix()}",
+                "clean-sundials",
+                "clean-tbb",
+            ],
+            root,
+            log=cache / "clean.log",
+        )
+        marker.write_text(json.dumps({"fingerprint": config[2]}, indent=2), encoding="utf-8")
+    folder.mkdir(exist_ok=True)
+    for name, data in src.items():
+        _write(folder / name, data)
+    return common
+
+
+def _common_ready(root, common, config):
+    folder = root / common
+    required = ["ready", "services.o", "sample_nuts.o", "sample_fixed.o", "optimize.o"]
+    if config[3]:
+        suffix = ".pch" if "clang" in config[0].name else ".gch"
+        required.append("model_pch.hpp" + suffix)
+    return all((folder / p).is_file() for p in required)
+
+
+def _check_stanc(root):
+    stanc = root / "bin" / f"stanc{_EXE}"
+    version = _run([str(stanc), "--version"], root)
+    if not re.search(rf"(?<![\w.])v?{re.escape(STAN_VERSION)}(?![\w.])", version):
+        raise BuildError(f"Unexpected stanc version: {version}")
+    return stanc
+
+
+def _ensure_stanc(root, jobs):
+    """Obtain just the translator; do not serialize cold model builds behind preparation."""
+    cache = root / _CACHE
+    cache.mkdir(exist_ok=True)
+    with FileLock(str(cache / "prepare.lock")):
+        if not (root / "bin" / f"stanc{_EXE}").is_file():
+            _run(
+                [
+                    _make(),
+                    "-f",
+                    "makefile",
+                    f"-j{jobs}",
+                    f"CXX={_compiler().as_posix()}",
+                    "PRECOMPILED_HEADERS=false",
+                    f"STANC3_VERSION=v{STAN_VERSION}",
+                    f"bin/stanc{_EXE}",
+                ],
+                root,
+                log=cache / "stanc.log",
+            )
+        return _check_stanc(root)
 
 
 def prepare_stan(root=None, *, jobs=None):
-    """Build Stan dependencies and the common service object once, with a process lock."""
+    """Precompile the common header, Stan libraries and independent service objects."""
     root = _source_check(_root_path(root))
     jobs = _jobs(jobs)
     config = _config(root)
     cache = root / _CACHE
     cache.mkdir(exist_ok=True)
-    src = {p.name: p.read_bytes() for p in sorted(_CPP.glob("*")) if p.is_file()}
-    key = _hash(config[2], *(x for item in src.items() for x in item))[:32]
-    common = f"{_CACHE}/common-{key}"
-    folder = root / common
     with FileLock(str(cache / "prepare.lock")):
-        marker = cache / "toolchain.json"
-        if marker.exists():
-            old = json.loads(marker.read_text(encoding="utf-8"))
-            if old["fingerprint"] != config[2]:
-                raise BuildError("Stan tree was prepared with another toolchain/options; use a fresh tree")
-        else:
-            # CmdStan may already have non-PIC static Sundials objects. Rebuild them
-            # before linking shared libraries, and do not reuse an old TBB toolchain.
-            _run([_make(), "-f", "makefile", f"CXX={config[0].as_posix()}",
-                  "clean-sundials", "clean-tbb"], root, log=cache / "clean.log")
-            marker.write_text(json.dumps({"fingerprint": config[2]}, indent=2), encoding="utf-8")
-        folder.mkdir(exist_ok=True)
-        for name, data in src.items():
-            _write(folder / name, data)
-        stanc = root / "bin" / f"stanc{_EXE}"
-        if not (folder / "ready").is_file() or not (folder / "services.o").is_file() or not stanc.is_file():
-            _run([*_make_args(root, common, config, jobs), "ps_prepare"], root,
-                 log=folder / "build.log")
-            version = _run([str(stanc), "--version"], root)
-            if not re.search(rf"\b{re.escape(STAN_VERSION)}\b", version):
-                raise BuildError(f"Unexpected stanc version: {version}")
-            (folder / "ready").touch()
+        common = _common_sources(root, config)
+        folder = root / common
+        # Run Make even on a prepared tree: it checks all dependency targets and
+        # repairs deleted files, but does not recompile up-to-date objects.
+        (folder / "ready").unlink(missing_ok=True)
+        _run(
+            [*_make_args(root, common, config, jobs), "ps_prepare"], root, log=folder / "build.log"
+        )
+        _check_stanc(root)
+        (folder / "ready").touch()
     return root, common, config
 
 
@@ -208,7 +333,10 @@ def install_stan(root=None, *, jobs=None, prepare=True):
                 temp = Path(temp)
                 archive = temp / "cmdstan.tar.gz"
                 try:
-                    with urllib.request.urlopen(url, timeout=120) as response, archive.open("wb") as handle:
+                    with (
+                        urllib.request.urlopen(url, timeout=120) as response,
+                        archive.open("wb") as handle,
+                    ):
                         shutil.copyfileobj(response, handle)
                     with tarfile.open(archive, "r:gz") as tar:
                         tar.extractall(temp, filter="data")
@@ -252,63 +380,106 @@ def _flags(options, paths):
     return options
 
 
-def _translate(code, root, paths=(), options=()):
+def _translate(code, root, paths=(), options=(), *, jobs=None):
     root = _source_check(root)
-    stanc = root / "bin" / f"stanc{_EXE}"
-    if not stanc.is_file():
-        prepare_stan(root)
-    else:
-        version = _run([str(stanc), "--version"], root)
-        if not re.search(rf"\b{re.escape(STAN_VERSION)}\b", version):
-            raise BuildError(f"Unexpected stanc version: {version}")
-    with tempfile.TemporaryDirectory(prefix="stanc-", dir=root / _CACHE if (root / _CACHE).exists() else root) as temp:
+    stanc = _ensure_stanc(root, _jobs(jobs))
+    with tempfile.TemporaryDirectory(
+        prefix="stanc-", dir=root / _CACHE if (root / _CACHE).exists() else root
+    ) as temp:
         temp = Path(temp)
         stan_path = temp / "model.stan"
         cpp_path = temp / "model.hpp"
         stan_path.write_text(code, encoding="utf-8")
         # Relative file names keep generated source stable across temporary directories.
-        warnings = _run([str(stanc), "--name=pystan_model", *_flags(options, paths),
-                         "--o=model.hpp", "model.stan"], temp)
+        warnings = _run(
+            [
+                str(stanc),
+                "--name=pystan_model",
+                *_flags(options, paths),
+                "--o=model.hpp",
+                "model.stan",
+            ],
+            temp,
+        )
         return cpp_path.read_text(encoding="utf-8"), warnings
 
 
-def stanc(file=None, charset="utf-8", model_code=None, model_name="anon_model", *,
-          include_paths=None, stanc_options=None, stan_home=None, verbose=False,
-          obfuscate_model_name=True):
+def stanc(
+    file=None,
+    charset="utf-8",
+    model_code=None,
+    model_name="anon_model",
+    *,
+    include_paths=None,
+    stanc_options=None,
+    stan_home=None,
+    verbose=False,
+    obfuscate_model_name=True,
+    build_jobs=None,
+):
     """Legacy-shaped result from the modern stanc3 compiler (errors raise BuildError)."""
     code, directory = _program(file, model_code, charset)
     paths = [Path(p).expanduser().resolve() for p in (include_paths or [])]
     if directory is not None:
         paths.insert(0, directory)
     root = _root_path(stan_home)
-    cpp, messages = _translate(code, root, paths, stanc_options or ())
+    cpp, messages = _translate(code, root, paths, stanc_options or (), jobs=build_jobs)
     if verbose and messages:
         import logging
 
         logging.getLogger(__name__).info("%s", messages.rstrip())
-    return {"status": 0, "model_code": code, "model_name": model_name,
-            "model_cppname": "pystan_model", "cppcode": cpp,
-            "include_paths": [str(p) for p in paths], "messages": messages,
-            "stan_version": STAN_VERSION, "stan_home": str(root)}
+    return {
+        "status": 0,
+        "model_code": code,
+        "model_name": model_name,
+        "model_cppname": "pystan_model",
+        "cppcode": cpp,
+        "include_paths": [str(p) for p in paths],
+        "messages": messages,
+        "stan_version": STAN_VERSION,
+        "stan_home": str(root),
+    }
 
 
 def build_model(cppcode, root=None, *, jobs=None):
-    """Compile/link one generated model, with shared dependencies and an atomic cache."""
-    root, common, config = prepare_stan(root, jobs=jobs)
-    key = _hash(common, cppcode)[:40]
-    relative = f"{_CACHE}/model-{key}"
-    folder = root / relative
-    library = folder / _LIB
-    with FileLock(str(root / _CACHE / f"{key}.lock")):
-        if library.is_file() and (folder / "ready").is_file():
+    """Build one model with a single Make job pool and reuse shared compiled parts."""
+    root = _source_check(_root_path(root))
+    jobs = _jobs(jobs)
+    config = _config(root)
+    cache = root / _CACHE
+    cache.mkdir(exist_ok=True)
+    # One lock protects all shared upstream dependency files. A single Make DAG
+    # handles both model-specific and common compilation on the cold path.
+    with FileLock(str(cache / "prepare.lock")):
+        common = _common_sources(root, config)
+        key = _hash(common, cppcode)[:40]
+        relative = f"{_CACHE}/model-{key}"
+        folder = root / relative
+        library = folder / _LIB
+        if (
+            library.is_file()
+            and (folder / "ready").is_file()
+            and _common_ready(root, common, config)
+        ):
             return library
         folder.mkdir(exist_ok=True)
         _write(folder / "model.cpp", cppcode.encode("utf-8"))
+        (folder / "ready").unlink(missing_ok=True)
+        (root / common / "ready").unlink(missing_ok=True)
         library.unlink(missing_ok=True)
-        _run([*_make_args(root, common, config, _jobs(jobs)), f"PS_MODEL={relative}",
-              f"PS_LIB={_LIB}", "ps_model"], root, log=folder / "build.log")
+        _run(
+            [
+                *_make_args(root, common, config, jobs),
+                f"PS_MODEL={relative}",
+                f"PS_LIB={_LIB}",
+                "ps_model",
+            ],
+            root,
+            log=folder / "build.log",
+        )
         if not library.is_file():
             raise BuildError(f"Build did not create {library}")
+        (root / common / "ready").touch()
         (folder / "ready").touch()
     return library
 
@@ -325,16 +496,3 @@ def load_library(path, root):
                 if directory.is_dir() and directory not in _DLL_DIRS:
                     _DLL_DIRS[directory] = os.add_dll_directory(str(directory))
     return _native.Library(str(Path(path).resolve()))
-
-
-def build_models(programs: Sequence[str], *, max_workers=2, jobs_per_model=1, **kwargs):
-    """Build independent model sources concurrently, preserving input order."""
-    from .model import StanModel
-
-    if isinstance(programs, str):
-        raise TypeError("programs must be a sequence of Stan source strings")
-    workers = _jobs(max_workers)
-    prepare_stan(kwargs.get("stan_home"), jobs=jobs_per_model)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(lambda code: StanModel(model_code=code, build_jobs=jobs_per_model,
-                                                   **kwargs), programs))

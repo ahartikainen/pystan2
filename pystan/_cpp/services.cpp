@@ -1,14 +1,7 @@
-// GPL-3.0-only. Common, model-independent Stan services, compiled once.
-#define PS_BUILD_PLUGIN
-#include "abi.h"
-#include <stan/model/model_header.hpp>
-#include <stan/model/model_base.hpp>
+// GPL-3.0-only. Common model lifecycle, output callbacks and dispatch.
+#include "service_common.hpp"
 #include <stan/io/json/json_data.hpp>
 #include <stan/math/rev/core/chainablestack.hpp>
-#include <stan/services/sample/hmc_nuts_diag_e_adapt.hpp>
-#include <stan/services/sample/hmc_nuts_diag_e.hpp>
-#include <stan/services/sample/fixed_param.hpp>
-#include <stan/services/optimize/lbfgs.hpp>
 #include <algorithm>
 #include <cstring>
 #include <memory>
@@ -161,24 +154,13 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
     ArrayWriter writer(out, rows, cols, stride, std::move(names));
     int code;
     if (o->algorithm == 1) {
-      code = stan::services::sample::fixed_param(model, init, o->seed, o->chain,
-          o->init_radius, o->samples, o->thin, 0, interrupt, logger,
-          init_writer, writer, diagnostic_writer);
+      code = ps::fixed(model, init, *o, interrupt, logger, init_writer, writer,
+                       diagnostic_writer);
     } else if (o->algorithm == 2) {
-      code = stan::services::optimize::lbfgs<Model, false>(model, init, o->seed,
-          o->chain, o->init_radius, 5, 0.001, 1e-12, 1e4, 1e-8, 1e7, 1e-8,
-          o->samples, false, 0, interrupt, logger, init_writer, writer);
-    } else if (o->algorithm == 0 && o->adapt) {
-      code = stan::services::sample::hmc_nuts_diag_e_adapt(model, init, o->seed,
-          o->chain, o->init_radius, o->warmup, o->samples, o->thin,
-          o->save_warmup != 0, 0, o->stepsize, o->jitter, o->max_depth,
-          o->delta, o->gamma, o->kappa, o->t0, o->init_buffer, o->term_buffer,
-          o->window, interrupt, logger, init_writer, writer, diagnostic_writer);
+      code = ps::optimize(model, init, *o, interrupt, logger, init_writer, writer);
     } else if (o->algorithm == 0) {
-      code = stan::services::sample::hmc_nuts_diag_e(model, init, o->seed,
-          o->chain, o->init_radius, o->warmup, o->samples, o->thin,
-          o->save_warmup != 0, 0, o->stepsize, o->jitter, o->max_depth,
-          interrupt, logger, init_writer, writer, diagnostic_writer);
+      code = ps::nuts(model, init, *o, interrupt, logger, init_writer, writer,
+                      diagnostic_writer);
     } else {
       throw std::runtime_error("Unsupported Stan algorithm");
     }

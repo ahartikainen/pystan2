@@ -33,7 +33,9 @@ rules. It is not the sampler executable used at runtime.
 
 ```text
 Stan source -> stanc3 -> generated C++ -> model.o ------+
-Stan Math + services.cpp -> shared cached services.o ---+--> model.so/dylib/dll
+Stan + Math headers -> cached PCH -----------^          |
+Stan services -> cached independent service objects ---+--> model.so/dylib/dll
+TBB + Sundials -> cached dependency libraries ---------+
 Python -> pybind11 bridge -> versioned C ABI -----------> model library
                     -> native threads, independent Stan chains
                     <- directly written NumPy draws -> ArviZ
@@ -64,7 +66,7 @@ python -m pystan install --jobs 2
 ```
 
 The second command downloads the complete **version-pinned** CmdStan release archive
-and prepares the common objects. It validates source header and stanc versions.
+and prepares the common objects and precompiled header. It validates source header and stanc versions.
 It does not verify a separately pinned cryptographic digest of the archive. The
 first install requires network access to GitHub and PyPI and sufficient disk space
 and RAM for a native Stan build. Once the source tree and wheels exist, compiling
@@ -84,6 +86,8 @@ installer does not overwrite existing trees. Preparation rebuilds TBB and Sundia
 if this is the first preparation of that tree, so do not share the directory with
 another active CmdStan build. Keep `make/local` empty. The cache uses locks and
 content-addressed model names; it is local to the prepared toolchain.
+Treat the pinned upstream Stan tree as immutable: do not edit or replace headers
+in place. Use a fresh tree when updating upstream dependencies.
 
 ### OS-specific toolchains (CI targets; unverified locally)
 
@@ -130,8 +134,7 @@ generated quantities {
 """
 data = {"N": 4, "y": [0.2, 0.4, -0.3, 0.1]}
 model = pystan.StanModel(model_code=code, model_name="normal")
-fit = model.sample(data, chains=4, iter_warmup=500, iter_sampling=1000,
-                   seed=123, parallel_chains=4)
+fit = model.sample(data, chains=4, iter_warmup=500, iter_sampling=1000, seed=123, parallel_chains=4)
 ```
 
 `StanModel(file="model.stan")` and `pystan.stanc(...)` also work with the same
@@ -142,19 +145,46 @@ initial implementation serializes the data to JSON once in Python and parses it
 per chain inside Stan. It is optimized for draw access rather than a zero-copy
 input-data interface. Data cannot contain NaN or infinity in this JSON adapter.
 
-### Parallel model compilation
+### Fast compilation of a single model
 
 ```python
-models = pystan.build_models([code, "parameters {real x;} model {x ~ normal(0,1);}"],
-                            max_workers=2, jobs_per_model=1)
+model = pystan.StanModel(model_code=code, build_jobs=4)
 ```
 
-Independent models compile concurrently, and repeated identical generated C++
-reuses the existing binary. First preparation is serialized; separate models
-have separate build locks. Set `max_workers` conservatively: C++ template
-instantiation can consume significant RAM per compiler process. A single model's
-translation unit cannot be automatically split into independent C++ compilations.
-`build_jobs` controls Make jobs for preparation/build, not Stan sampling chains.
+`build_jobs` is the maximum GNU Make job budget for **one** model. It is not a
+batch-model API and does not change `parallel_chains`. The default is two jobs
+(or one on a single-core machine) to limit peak memory consumption. Use
+`python -m pystan install --jobs 4` or `python -m pystan prepare --jobs 4`
+to precompile the reusable parts before compiling any model. The same operation
+is available as `pystan.prepare_stan(jobs=4)`.
+
+The cached parts are:
+
+- The model-independent Stan/Stan Math umbrella header as a native GCC `.gch`
+  or Clang `.pch` (enabled by default). This uses the same PIC, threading,
+  visibility, optimization and compiler settings as the model library.
+- Four independent service objects: lifecycle/dispatch, NUTS, fixed-parameter
+  sampling and LBFGS. Their templates use Stan's `model_base` interface rather
+  than the generated model type, so the objects are reusable.
+- The upstream TBB and Sundials dependencies and the stanc3 compiler.
+
+On an unprepared tree, stanc3 is obtained first if necessary. A single Make
+dependency graph then builds the header and dependencies, compiles independent
+service objects and the generated model as jobs become available, and links the
+library. A prepared tree only needs the model-specific translation unit and
+linking for a new model. Identical translated models reuse their library. The
+shared tree is locked to prevent overlapping Make processes from corrupting
+shared artifacts. The generated C++ itself remains one translation unit:
+there is no safe general-purpose parallel split of arbitrary stanc output.
+
+A PCH avoids repeated parsing and may reuse template work, but model-specific
+template instantiation and optimization are still required. Setting `build_jobs`
+to a larger value does not make that single compilation run on multiple cores.
+Cold preparation can consume substantial RAM; increase the job limit carefully.
+Set `PYSTAN_PCH=0` before compilation to diagnose a compiler/PCH incompatibility.
+That uses a separate common cache entry and does not change the sampling API.
+The speedup is model- and compiler-dependent and has not yet been benchmarked
+with the real Stan toolchain.
 
 ### Modern draw access
 
@@ -203,11 +233,12 @@ its old `az.from_pystan` converter (covered by a separate CI job, unverified loc
 ### Selected PyStan 2 compatibility
 
 ```python
-fit = model.sampling(data=data, chains=4, iter=2000, warmup=1000,
-                     seed=123, n_jobs=4, control={"adapt_delta": 0.9})
+fit = model.sampling(
+    data=data, chains=4, iter=2000, warmup=1000, seed=123, n_jobs=4, control={"adapt_delta": 0.9}
+)
 a = fit.extract(permuted=True)["mu"]
 b = fit.extract(permuted=False)  # legacy columns: model columns, then lp__
-c = fit["mu"]                  # permuted extraction
+c = fit["mu"]  # permuted extraction
 params = model.optimizing(data=data, seed=123)  # LBFGS point estimate
 ```
 
@@ -240,6 +271,7 @@ summary, R-hat, ESS, LOO, plotting and related diagnostics to ArviZ.
 
 ```sh
 python -m pytest -q -m "not native"
+python -m ruff format --check .
 python -m ruff check .
 python -m pystan install --jobs 2
 ```
@@ -252,9 +284,11 @@ python -m pytest -v -m native
 python -m pip wheel --no-deps . -w dist
 ```
 
-CI tests Python 3.12–3.14, GCC/Clang, macOS and Windows. It also builds the wheel
+CI targets Python 3.12–3.14, GCC/Clang, macOS and Windows. One Linux job
+builds directly from the unprepared source tree, and the other jobs prepare it
+first. It also builds the wheel
 and runs a separate legacy ArviZ test. The tests include model compilation cache
-reuse, parallel model builds, simultaneous chain output, thinning, data validation,
+reuse, shared precompiled objects and headers, simultaneous chain output, thinning, data validation,
 scalar and matrix/array ordering, deterministic fixed-parameter output, LBFGS and
 ArviZ conversion. See [VALIDATION.md](VALIDATION.md) for what was actually executed.
 
