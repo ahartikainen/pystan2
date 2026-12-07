@@ -4,6 +4,9 @@
 #include <stan/math/rev/core/chainablestack.hpp>
 #include <stan/model/log_prob_grad.hpp>
 #include <stan/model/log_prob_propto.hpp>
+#ifdef STAN_MODEL_FVAR_VAR
+#include <stan/math/mix.hpp>
+#endif
 #include <stan/services/util/create_rng.hpp>
 #include <tbb/task_arena.h>
 #include <cmath>
@@ -250,6 +253,35 @@ double gradient(Model& m, Eigen::VectorXd& x, Eigen::VectorXd& g, bool propto, b
   if (propto) return jacobian ? gradient<true,true>(m,x,g) : gradient<true,false>(m,x,g);
   return jacobian ? gradient<false,true>(m,x,g) : gradient<false,false>(m,x,g);
 }
+// Forward-only density, preserving the proportional-density semantics.
+double density(Model& m, Eigen::VectorXd& theta, bool propto, bool jacobian) {
+  if (propto) return jacobian ? stan::model::log_prob_propto<true>(m, theta, nullptr)
+                              : stan::model::log_prob_propto<false>(m, theta, nullptr);
+  return jacobian ? m.log_prob<false, true>(theta, nullptr)
+                  : m.log_prob<false, false>(theta, nullptr);
+}
+#ifdef STAN_MODEL_FVAR_VAR
+// Mixed forward-over-reverse AD: seed a tangent and reverse its derivative.
+// This uses only the model_base fvar<var> virtual methods, so all shared
+// objects and the generated model must use the same STAN_MODEL_FVAR_VAR flag.
+void exact_hvp(Model& m, const Eigen::VectorXd& theta, const Eigen::VectorXd& v,
+               bool propto, bool jacobian, double& lp, Eigen::VectorXd& hv) {
+  using AD = stan::math::fvar<stan::math::var>;
+  stan::math::nested_rev_autodiff nested;
+  Eigen::Matrix<AD, Eigen::Dynamic, 1> ad(theta.size());
+  for (Eigen::Index i = 0; i < theta.size(); ++i)
+    ad(i) = AD(stan::math::var(theta(i)), stan::math::var(v(i)));
+  AD result = propto ? (jacobian ? m.log_prob<true, true>(ad, nullptr)
+                                  : m.log_prob<true, false>(ad, nullptr))
+                     : (jacobian ? m.log_prob<false, true>(ad, nullptr)
+                                  : m.log_prob<false, false>(ad, nullptr));
+  lp = result.val_.val();
+  stan::math::grad(result.d_.vi_);
+  hv.resize(theta.size());
+  for (Eigen::Index i = 0; i < theta.size(); ++i) hv(i) = ad(i).val_.adj();
+}
+#endif
+
 }
 extern "C" int ps_log_prob(void* ptr, const double* x, size_t n, int propto, int jacobian,
                            double* lp, char* err, size_t cap) noexcept {
@@ -261,20 +293,14 @@ extern "C" int ps_log_prob(void* ptr, const double* x, size_t n, int propto, int
     Eigen::VectorXd theta = Eigen::Map<const Eigen::VectorXd>(x, n);
     // Dropping constants with doubles drops parameter-dependent terms too.
     // Stan's helper uses var in the proportional case, without a reverse sweep.
-    if (propto) {
-      *lp = jacobian ? stan::model::log_prob_propto<true>(m, theta, nullptr)
-                     : stan::model::log_prob_propto<false>(m, theta, nullptr);
-    } else {
-      *lp = jacobian ? m.log_prob<false, true>(theta, nullptr)
-                     : m.log_prob<false, false>(theta, nullptr);
-    }
+    *lp = density(m, theta, propto, jacobian);
     return 0;
   } catch (const std::exception& e) { message(err, cap, e.what()); }
   catch (...) { message(err, cap, "Unknown model density error"); }
   return -1;
 }
 extern "C" int ps_evaluate(void* ptr, const double* x, size_t n, int propto, int jacobian,
-                           double* lp, double* grad, double* hess, char* err, size_t cap) noexcept {
+                           double* lp, double* grad, double* hess, int method, char* err, size_t cap) noexcept {
   try {
     stan::math::ChainableStack stack;
     auto& m = *static_cast<State*>(ptr)->model;
@@ -283,7 +309,20 @@ extern "C" int ps_evaluate(void* ptr, const double* x, size_t n, int propto, int
     Eigen::VectorXd theta = Eigen::Map<const Eigen::VectorXd>(x, n), g(n);
     *lp = gradient(m, theta, g, propto, jacobian);
     if (n) std::copy(g.data(), g.data() + n, grad);
-    if (hess) {
+    if (hess && method == 1) {
+#ifdef STAN_MODEL_FVAR_VAR
+      Eigen::VectorXd direction = Eigen::VectorXd::Zero(n), hv(n);
+      double ignored;
+      for (size_t i = 0; i < n; ++i) {
+        direction(i) = 1;
+        exact_hvp(m, theta, direction, propto, jacobian, ignored, hv);
+        direction(i) = 0;
+        for (size_t j = 0; j < n; ++j) hess[j*n+i] = hv(j);
+      }
+#else
+      throw std::invalid_argument("Recompile with derivatives=second for autodiff Hessians");
+#endif
+    } else if (hess && method == 0) {
       // Same broadly applicable approach as BridgeStan's default: finite
       // differences of reverse-mode gradients, not nested autodiff.
       Eigen::VectorXd plus(n), minus(n);
@@ -299,10 +338,59 @@ extern "C" int ps_evaluate(void* ptr, const double* x, size_t n, int propto, int
       }
       for (size_t i = 0; i < n; ++i) for (size_t j = i+1; j < n; ++j)
         hess[i*n+j] = hess[j*n+i] = 0.5*(hess[i*n+j]+hess[j*n+i]);
+    } else if (hess) {
+      throw std::invalid_argument("Unknown Hessian method");
     }
     return 0;
   } catch (const std::exception& e) { message(err, cap, e.what()); }
   catch (...) { message(err, cap, "Unknown model evaluation error"); }
+  return -1;
+}
+extern "C" int ps_derivative_order() noexcept {
+#ifdef STAN_MODEL_FVAR_VAR
+  return 2;
+#else
+  return 1;
+#endif
+}
+extern "C" int ps_hvp(void* ptr, const double* x, const double* v, size_t n,
+                       int propto, int jacobian, int method, double* lp,
+                       double* hvp, char* err, size_t cap) noexcept {
+  try {
+    stan::math::ChainableStack stack;
+    auto& m = *static_cast<State*>(ptr)->model;
+    if (n != m.num_params_r() || !lp || (n && (!x || !v || !hvp)))
+      throw std::invalid_argument("Invalid HVP buffers");
+    Eigen::VectorXd theta = Eigen::Map<const Eigen::VectorXd>(x, n);
+    Eigen::VectorXd direction = Eigen::Map<const Eigen::VectorXd>(v, n), hv(n);
+    if (!theta.allFinite() || !direction.allFinite())
+      throw std::invalid_argument("HVP inputs must be finite");
+    if (method == 1 && ps_derivative_order() < 2)
+      throw std::invalid_argument("Recompile with derivatives=second for autodiff HVPs");
+    if (method != 0 && method != 1) throw std::invalid_argument("Unknown HVP method");
+    if (n == 0 || direction.isZero(0)) {
+      *lp = density(m, theta, propto, jacobian);
+      hv.setZero();
+    } else if (method == 1) {
+#ifdef STAN_MODEL_FVAR_VAR
+      exact_hvp(m, theta, direction, propto, jacobian, *lp, hv);
+#endif
+    } else {
+      *lp = density(m, theta, propto, jacobian);
+      double scale = direction.cwiseAbs().maxCoeff();
+      direction /= scale;
+      const double step = std::cbrt(std::numeric_limits<double>::epsilon()) *
+                          std::max(1.0, theta.cwiseAbs().maxCoeff());
+      Eigen::VectorXd xp = theta + step*direction, xm = theta - step*direction;
+      Eigen::VectorXd plus(n), minus(n);
+      gradient(m, xp, plus, propto, jacobian);
+      gradient(m, xm, minus, propto, jacobian);
+      hv = ((plus-minus)/(2*step))*scale;
+    }
+    if (n) std::copy(hv.data(), hv.data()+n, hvp);
+    return 0;
+  } catch (const std::exception& e) { message(err, cap, e.what()); }
+  catch (...) { message(err, cap, "Unknown HVP error"); }
   return -1;
 }
 extern "C" int ps_unconstrain(void* ptr, const char* json, double* out, size_t n,

@@ -275,3 +275,38 @@ def test_density_scalar_and_batch(models):
             np.testing.assert_allclose(lps, lp)
             np.testing.assert_allclose(grads, np.tile(grad, (3, 1)))
             np.testing.assert_allclose(bound.log_prob_batch(np.tile(theta, (3, 1)), **kw), lp)
+
+
+def test_autodiff_curvature(tmp_path):
+    # Full mixed derivative, cross terms and nonlinear positive transform.
+    # The second-order build is deliberately separate from first-order models.
+    model = StanModel(
+        model_code="""
+parameters { real x; real<lower=0> y; }
+model { target += -0.5 * (x*x + y*y + x*y); }
+""",
+        derivatives="second",
+        build_jobs=2,
+    )
+    b = model.bind()
+    assert b.derivative_order == 2
+    assert b.hessian_method == "autodiff"
+    theta = np.array([0.3, -0.1])
+    y = np.exp(theta[1])
+    expected = np.array([[-1.0, -0.5 * y], [-0.5 * y, -2 * y * y - 0.5 * theta[0] * y]])
+    for jacobian in [False, True]:
+        kw = dict(jacobian=jacobian)
+        lp, g, h = b.log_density_hessian(theta, **kw)
+        assert lp == pytest.approx(b.log_prob(theta, **kw))
+        np.testing.assert_allclose(h, expected, rtol=1e-10, atol=1e-10)
+        _, _, numerical = b.log_density_hessian(theta, method="numerical", **kw)
+        np.testing.assert_allclose(h, numerical, atol=1e-7)
+        v = np.array([1.2, -0.7])
+        lp2, hv = b.hessian_vector_product(theta, v, **kw)
+        assert lp2 == pytest.approx(lp)
+        np.testing.assert_allclose(hv, expected @ v, atol=1e-10)
+        np.testing.assert_allclose(b.hessian_columns(theta, [1], **kw), expected[:, [1]])
+        np.testing.assert_allclose(b.hessian_diagonal(theta, **kw), np.diag(expected))
+        np.testing.assert_allclose(b.hessian_block(theta, [1, 0], **kw), expected[::-1, ::-1])
+    bundle = model.save(tmp_path / "second.zip")
+    assert StanModel.load(bundle, build_jobs=2).bind().derivative_order == 2

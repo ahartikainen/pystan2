@@ -25,10 +25,16 @@ extern "C" size_t ps_num_constrained(void*, int, int) noexcept { return 1; }
 extern "C" int ps_log_prob(void*, const double* x, size_t, int, int, double* lp,
                           char*, size_t) noexcept { *lp = -0.5*x[0]*x[0]; return 0; }
 extern "C" int ps_evaluate(void*, const double* x, size_t, int, int, double* lp, double* g,
-                          double* h, char*, size_t) noexcept {
+                          double* h, int, char*, size_t) noexcept {
   *lp = -0.5*x[0]*x[0]; g[0] = -x[0]; if(h) h[0] = -1; return 0;
 }
 extern "C" int ps_unconstrain(void*, const char*, double* x, size_t, char*, size_t) noexcept { x[0] = 2.; return 0; }
 extern "C" int ps_unconstrain_array(void*, const double* x, size_t, double* y, size_t, char*, size_t) noexcept { y[0]=x[0]; return 0; }
 extern "C" int ps_constrain(void*, const double* x, size_t, uint32_t, uint32_t, int, int,
                            double* y, size_t, char*, size_t) noexcept { y[0]=x[0]; return 0; }
+
+extern "C" int ps_derivative_order() noexcept { return 1; }
+extern "C" int ps_hvp(void*, const double* x, const double* v, size_t, int, int,
+                       int, double* lp, double* hv, char*, size_t) noexcept {
+  *lp = -0.5*x[0]*x[0]; hv[0] = -v[0]; return 0;
+}

@@ -1,5 +1,7 @@
 """Persistent data-bound native model, suitable for external sampler adapters."""
 
+import operator
+
 import numpy as np
 
 from .fit import _Layout
@@ -17,6 +19,7 @@ class BoundModel:
         )
         self.param_names = tuple(self._parameters.variables)
         self.constrained_param_names = self._parameters.flat
+        self.derivative_order = native.derivative_order
 
     def log_density_gradient(self, theta, *, propto=True, jacobian=True, out=None):
         """Return (log density, gradient), or scalar density when writing into out.
@@ -42,9 +45,81 @@ class BoundModel:
         """Return densities (points,) and gradients (points, num_params)."""
         return self._native.batch(theta, propto, jacobian, True)
 
-    def log_density_hessian(self, theta, *, propto=True, jacobian=True):
-        """Return log density, gradient and finite-difference Hessian of the gradient."""
-        return self._native.evaluate(theta, propto, jacobian, True)
+    @property
+    def hessian_method(self):
+        """Default derivative method, reflecting the compiled capability."""
+        return "autodiff" if self.derivative_order >= 2 else "numerical"
+
+    def _method(self, method):
+        if method == "auto":
+            method = self.hessian_method
+        if method == "autodiff":
+            if self.derivative_order < 2:
+                raise ValueError("Recompile with derivatives='second' for autodiff Hessians")
+            return 1
+        if method == "numerical":
+            return 0
+        raise ValueError("method must be auto, autodiff or numerical")
+
+    def log_density_hessian(self, theta, *, propto=True, jacobian=True, method="auto"):
+        """Return log density, gradient and dense unconstrained Hessian."""
+        return self._native.evaluate(theta, propto, jacobian, True, self._method(method))
+
+    def hessian_vector_product(self, theta, vector, *, propto=True, jacobian=True, method="auto"):
+        """Return (log density, Hessian @ vector) without constructing a Hessian."""
+        return self._native.hvp(theta, vector, propto, jacobian, self._method(method))
+
+    def _indices(self, indices):
+        out = []
+        for value in indices:
+            if isinstance(value, (bool, np.bool_)):
+                raise TypeError("Hessian indices must be integers")
+            index = operator.index(value)
+            if not 0 <= index < self.num_params:
+                raise IndexError("Hessian index out of bounds")
+            out.append(index)
+        return out
+
+    def hessian_columns(self, theta, indices, **kwargs):
+        """Selected columns in unconstrained parameter order, shape (D, K)."""
+        indices = self._indices(indices)
+        theta = np.asarray(theta, dtype=np.float64)
+        if theta.shape != (self.num_params,):
+            raise ValueError("Wrong parameter vector shape")
+        out = np.empty((self.num_params, len(indices)))
+        direction = np.zeros(self.num_params)
+        for k, i in enumerate(indices):
+            direction[i] = 1
+            out[:, k] = self.hessian_vector_product(theta, direction, **kwargs)[1]
+            direction[i] = 0
+        return out
+
+    def hessian_block(self, theta, indices, **kwargs):
+        """Principal submatrix, shape (K, K), without storing D by K columns."""
+        indices = self._indices(indices)
+        theta = np.asarray(theta, dtype=np.float64)
+        if theta.shape != (self.num_params,):
+            raise ValueError("Wrong parameter vector shape")
+        out = np.empty((len(indices), len(indices)))
+        direction = np.zeros(self.num_params)
+        for k, i in enumerate(indices):
+            direction[i] = 1
+            out[:, k] = self.hessian_vector_product(theta, direction, **kwargs)[1][indices]
+            direction[i] = 0
+        return out
+
+    def hessian_diagonal(self, theta, **kwargs):
+        """Diagonal curvature; D directional evaluations, O(D) output storage."""
+        theta = np.asarray(theta, dtype=np.float64)
+        if theta.shape != (self.num_params,):
+            raise ValueError("Wrong parameter vector shape")
+        out = np.empty(self.num_params)
+        direction = np.zeros(self.num_params)
+        for i in range(self.num_params):
+            direction[i] = 1
+            out[i] = self.hessian_vector_product(theta, direction, **kwargs)[1][i]
+            direction[i] = 0
+        return out
 
     def unconstrain_params(self, params):
         from .model import _encode, _json_mapping

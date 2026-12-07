@@ -46,6 +46,7 @@ class BoundModel {
   Model model_;
   decltype(&ps_evaluate) evaluate_;
   decltype(&ps_log_prob) log_prob_;
+  decltype(&ps_hvp) hvp_;
   decltype(&ps_unconstrain) unconstrain_;
   decltype(&ps_unconstrain_array) unconstrain_array_;
   decltype(&ps_constrain) constrain_;
@@ -69,13 +70,15 @@ class BoundModel {
  public:
   const std::string metadata;
   const size_t num_params;
+  const int derivative_order;
   BoundModel(Model m, decltype(&ps_metadata) meta, decltype(&ps_num_params) count,
              decltype(&ps_num_constrained) nc, decltype(&ps_evaluate) ev, decltype(&ps_log_prob) lp,
+             decltype(&ps_hvp) hv, int order,
              decltype(&ps_unconstrain) unc, decltype(&ps_unconstrain_array) unca,
              decltype(&ps_constrain) con)
-      : model_(std::move(m)), evaluate_(ev), log_prob_(lp), unconstrain_(unc), unconstrain_array_(unca),
+      : model_(std::move(m)), evaluate_(ev), log_prob_(lp), hvp_(hv), unconstrain_(unc), unconstrain_array_(unca),
         constrain_(con), num_constrained_(nc), metadata(meta(model_.get())),
-        num_params(count(model_.get())) {}
+        num_params(count(model_.get())), derivative_order(order) {}
   size_t num_constrained(bool tp, bool gq) const {
     return num_constrained_(model_.get(), tp, gq);
   }
@@ -97,7 +100,7 @@ class BoundModel {
     auto* gp = static_cast<double*>(out.mutable_data());
     double lp;
     call([&](char* error, size_t cap) {
-      return evaluate_(model_.get(), xp, num_params, propto, jacobian, &lp, gp, nullptr, error, cap);
+      return evaluate_(model_.get(), xp, num_params, propto, jacobian, &lp, gp, nullptr, 0, error, cap);
     });
     return lp;
   }
@@ -112,7 +115,7 @@ class BoundModel {
     call([&](char* error, size_t cap) {
       for (py::ssize_t i = 0; i < rows; ++i) {
         int code = gradient ? evaluate_(model_.get(), xp+i*num_params, num_params,
-                          propto, jacobian, values+i, gp+i*num_params, nullptr, error, cap)
+                          propto, jacobian, values+i, gp+i*num_params, nullptr, 0, error, cap)
                             : log_prob_(model_.get(), xp+i*num_params, num_params,
                           propto, jacobian, values+i, error, cap);
         if (code) return code;
@@ -122,7 +125,7 @@ class BoundModel {
     if (gradient) return py::make_tuple(lp, grad);
     return lp;
   }
-  py::tuple evaluate(const Vector& x, bool propto, bool jacobian, bool hessian) {
+  py::tuple evaluate(const Vector& x, bool propto, bool jacobian, bool hessian, int method) {
     check(x, num_params);
     py::array_t<double> grad(num_params);
     auto n = static_cast<py::ssize_t>(num_params);
@@ -131,10 +134,21 @@ class BoundModel {
     const auto* xp = x.data(); auto* gp = grad.mutable_data();
     auto* hp = hessian ? hess.mutable_data() : nullptr;
     call([&](char* error, size_t cap) {
-      return evaluate_(model_.get(), xp, num_params, propto, jacobian, &lp, gp, hp, error, cap);
+      return evaluate_(model_.get(), xp, num_params, propto, jacobian, &lp, gp, hp, method, error, cap);
     });
     if (hessian) return py::make_tuple(lp, grad, hess);
     return py::make_tuple(lp, grad);
+  }
+  py::tuple hvp(const Vector& x, const Vector& v, bool propto, bool jacobian, int method) {
+    check(x, num_params); check(v, num_params);
+    py::array_t<double> product(num_params);
+    double lp;
+    auto* out = product.mutable_data();
+    const auto* xp = x.data(); const auto* vp = v.data();
+    call([&](char* error, size_t cap) {
+      return hvp_(model_.get(), xp, vp, num_params, propto, jacobian, method, &lp, out, error, cap);
+    });
+    return py::make_tuple(lp, product);
   }
   Vector unconstrain(const std::string& json) {
     Vector out(num_params); auto* p = out.mutable_data();
@@ -165,11 +179,13 @@ class Library {
   decltype(&ps_destroy) destroy_;
   decltype(&ps_metadata) metadata_;
   decltype(&ps_run) run_;
+  int derivative_order_;
   decltype(&ps_adaptation) adaptation_;
   decltype(&ps_num_params) num_params_;
   decltype(&ps_num_constrained) num_constrained_;
   decltype(&ps_evaluate) evaluate_;
   decltype(&ps_log_prob) log_prob_;
+  decltype(&ps_hvp) hvp_;
   decltype(&ps_unconstrain) unconstrain_;
   decltype(&ps_unconstrain_array) unconstrain_array_;
   decltype(&ps_constrain) constrain_;
@@ -215,6 +231,8 @@ class Library {
       num_constrained_ = symbol<decltype(num_constrained_)>("ps_num_constrained");
       evaluate_ = symbol<decltype(evaluate_)>("ps_evaluate");
       log_prob_ = symbol<decltype(log_prob_)>("ps_log_prob");
+      hvp_ = symbol<decltype(hvp_)>("ps_hvp");
+      derivative_order_ = symbol<decltype(&ps_derivative_order)>("ps_derivative_order")();
       unconstrain_ = symbol<decltype(unconstrain_)>("ps_unconstrain");
       unconstrain_array_ = symbol<decltype(unconstrain_array_)>("ps_unconstrain_array");
       constrain_ = symbol<decltype(constrain_)>("ps_constrain");
@@ -241,7 +259,7 @@ class Library {
   std::unique_ptr<BoundModel> bind(const std::string& data, uint32_t seed) const {
     py::gil_scoped_release release;
     return std::make_unique<BoundModel>(model(data, seed), metadata_, num_params_,
-      num_constrained_, evaluate_, log_prob_, unconstrain_, unconstrain_array_, constrain_);
+      num_constrained_, evaluate_, log_prob_, hvp_, derivative_order_, unconstrain_, unconstrain_array_, constrain_);
   }
 
   py::tuple run(const std::string& data, const std::string& init,
@@ -297,7 +315,10 @@ PYBIND11_MODULE(_native, m) {
       .def_readonly("metadata", &BoundModel::metadata)
       .def_readonly("num_params", &BoundModel::num_params)
       .def("num_constrained", &BoundModel::num_constrained)
-      .def("evaluate", &BoundModel::evaluate)
+      .def_readonly("derivative_order", &BoundModel::derivative_order)
+      .def("evaluate", &BoundModel::evaluate, py::arg("theta"), py::arg("propto"),
+           py::arg("jacobian"), py::arg("hessian"), py::arg("method") = 0)
+      .def("hvp", &BoundModel::hvp)
       .def("log_prob", &BoundModel::log_prob)
       .def("gradient_into", &BoundModel::gradient_into)
       .def("batch", &BoundModel::batch)

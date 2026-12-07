@@ -232,3 +232,20 @@ def test_density_buffers_and_batch(fake_model):
         b.log_density_gradient([2.0], out=np.empty(1, dtype=np.float32))
     with pytest.raises(ValueError, match="points"):
         b.log_prob_batch([1.0, 2.0])
+
+
+@pytest.mark.bridge
+def test_hessian_capabilities(fake_model):
+    b = fake_model.bind()
+    assert b.derivative_order == 1
+    assert b.hessian_method == "numerical"
+    lp, hv = b.hessian_vector_product([2.0], [3.0])
+    assert lp == -2
+    np.testing.assert_array_equal(hv, [-3])
+    np.testing.assert_array_equal(b.hessian_diagonal([2.0]), [-1])
+    np.testing.assert_array_equal(b.hessian_columns([2.0], [0, 0]), [[-1, -1]])
+    np.testing.assert_array_equal(b.hessian_block([2.0], [0]), [[-1]])
+    with pytest.raises(ValueError, match="second"):
+        b.log_density_hessian([2.0], method="autodiff")
+    with pytest.raises(IndexError):
+        b.hessian_columns([2.0], [1])

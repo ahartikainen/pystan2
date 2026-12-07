@@ -585,3 +585,29 @@ Portable bundles recompile for the destination CPU. `model.build_info` reports
 translation, native build and total times, compiler flags, jobs and cache hits.
 Environment defaults: `PYSTAN_BUILD_PROFILE`, `PYSTAN_CPU_TARGET`,
 `PYSTAN_DERIVATIVES`. Build flags do not enable fast-math or disable checks.
+
+### Native curvature for supported Stan models
+
+`StanModel(..., derivatives="second")` compiles the model, shared services and
+PCH with `STAN_MODEL_FVAR_VAR`; this enables mixed forward-over-reverse AD via
+Stan's model_base virtual methods. Some Stan functions (notably certain implicit
+solvers and ODEs) do not support nested AD; use `derivatives="first"` for those.
+`bound.derivative_order` and `bound.hessian_method` report capabilities. Exact
+AD refers to differentiation of the implemented expression, not exact real
+arithmetic. `method="auto"` selects the compiled capability; `"autodiff"` refuses
+a first-order model, `"numerical"` explicitly uses finite differences.
+
+```python
+lp, grad, hess = bound.log_density_hessian(theta)
+lp, hv = bound.hessian_vector_product(theta, vector)
+columns = bound.hessian_columns(theta, [0, 2])  # (D, 2)
+block = bound.hessian_block(theta, [0, 2])  # (2, 2)
+diag = bound.hessian_diagonal(theta)  # (D,)
+```
+
+Selected columns require one directional derivative each. A full diagonal
+still needs D directions; no sparse/coloring speedup is implied. These are
+unconstrained-coordinate derivatives including the Jacobian by default.
+The portable bundle records the derivative mode, not host-specific CPU flags.
+Exact third derivatives require additional concrete-model support and are not
+implemented here.
