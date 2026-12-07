@@ -372,6 +372,7 @@ class StanModel:
         fixed_param=False,
         init_radius=2.0,
         pars=None,
+        output_vars=None,
         progress=False,
         on_draws=None,
         refresh=1,
@@ -399,6 +400,9 @@ class StanModel:
         layout, nparams = _Layout.from_metadata(self._library.describe(encoded, seed), diagnostics)
         if nparams == 0 and not fixed_param:
             raise ValueError("Model has no unconstrained parameters; use fixed_param=True")
+        selection = None
+        if output_vars is not None:
+            layout, selection = layout.select(output_vars)
         if pars is not None:
             pars = [pars] if isinstance(pars, str) else list(pars)
             if any(name not in layout.variables and name != "lp__" for name in pars):
@@ -442,6 +446,7 @@ class StanModel:
                 index,
                 cancel,
                 counters[index],
+                selection,
             )
 
         # Stan publishes saved rows with release/acquire ordering. Only the
@@ -556,6 +561,7 @@ class StanModel:
         refresh = kwargs.pop("refresh", 1)
         progress = kwargs.pop("progress", False)
         on_draws = kwargs.pop("on_draws", None)
+        output_vars = kwargs.pop("output_vars", None)
         threads_per_chain = kwargs.pop("threads_per_chain", 1)
         kwargs.pop("check_hmc_diagnostics", None)
         if kwargs:
@@ -576,6 +582,7 @@ class StanModel:
             fixed_param=fixed,
             init_radius=init_radius,
             pars=pars if pars is not None and len(pars) else None,
+            output_vars=output_vars,
             progress=progress,
             on_draws=on_draws,
             refresh=refresh,
@@ -886,6 +893,9 @@ class StanModel:
         seed = _seed(seed)
         bound = self.bind(input_data, seed=seed)
         source = previous_fit.draws() if isinstance(previous_fit, StanFit) else previous_fit._output
+        missing = set(bound.constrained_param_names) - previous_fit._layout.lookup.keys()
+        if missing:
+            raise ValueError("Previous fit omitted required constrained parameters")
         indices = [previous_fit._layout.lookup[n] for n in bound.constrained_param_names]
         rows, chains = source.shape[:2]
         points = np.ascontiguousarray(source[:, :, indices].transpose(1, 0, 2))

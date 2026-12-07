@@ -262,3 +262,33 @@ def test_generated_batch_matches_scalar(fake_model):
     np.testing.assert_array_equal(result, points.transpose(1, 0, 2))
     with pytest.raises(ValueError, match="matching seeds"):
         b._native.generated_batch(points, seeds.T)
+
+
+@pytest.mark.bridge
+def test_filtered_native_output(fake_model):
+    kwargs = dict(chains=2, iter_warmup=0, iter_sampling=3, seed=4)
+    all_draws = fake_model.sample(**kwargs)
+    filtered = fake_model.sample(**kwargs, output_vars=[])
+    assert filtered.column_names == all_draws.column_names[:-1]
+    np.testing.assert_array_equal(filtered.draws(), all_draws.draws()[:, :, :-1])
+    with pytest.raises(ValueError, match="omitted"):
+        fake_model.generate_quantities(previous_fit=filtered)
+    with pytest.raises(ValueError, match="Unknown output"):
+        fake_model.sample(**kwargs, output_vars=["missing"])
+
+
+@pytest.mark.bridge
+def test_live_partial_batches(fake_model):
+    batches = []
+    fit = fake_model.sample(
+        chains=1, iter_warmup=0, iter_sampling=12, seed=991, on_draws=batches.append
+    )
+    assert len(batches) > 1
+    assert batches[0].stop < 12
+    np.testing.assert_array_equal(np.concatenate([b.values for b in batches]), fit.draws()[:, 0])
+
+    def stop(_):
+        raise ValueError("stop callback")
+
+    with pytest.raises(ValueError, match="stop callback"):
+        fake_model.sample(chains=2, iter_warmup=0, iter_sampling=12, seed=991, on_draws=stop)

@@ -665,3 +665,11 @@ vectors. It retains the original chain-major seed generation and writes the
 result in Fortran order for direct use by `StanFit`. It still evaluates all
 transformed parameters and generated quantities; this is a bridge-overhead
 optimization, not a change to the model's computations.
+
+`sample(output_vars=["mu", "beta"])` stores only the requested complete model
+variables plus all native sampler diagnostic columns. Selection is performed
+in the native writer; unwanted columns do not occupy the draws buffer and
+are never copied to live batches. An empty list retains diagnostics only.
+This does **not** prevent Stan from computing omitted generated quantities;
+`pars` retains its existing extraction-only meaning. Retain all constrained
+parameters if you intend to run `generate_quantities` from the saved draws.

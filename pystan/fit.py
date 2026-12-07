@@ -63,7 +63,9 @@ class _Variable:
 
     def view(self, draws):
         if not self.columns:
-            return np.empty((*draws.shape[:2], *self.dims), dtype=draws.dtype)
+            result = np.empty((*draws.shape[:2], *self.dims), dtype=draws.dtype)
+            result.setflags(write=False)
+            return result
         if not self.dims:
             return draws[:, :, self.columns[0]]
         if self.strides is not None:
@@ -161,6 +163,16 @@ class _Layout:
         if nparams is None:
             raise ValueError("Stan metadata has no unconstrained parameter count")
         return cls(names, dims, flat, diagnostics), nparams
+
+    def select(self, names):
+        """Keep complete variables in native column order and all diagnostics."""
+        requested = set(_names(names))
+        if not requested <= self.variables.keys():
+            raise ValueError(f"Unknown output variables: {requested - self.variables.keys()}")
+        keep = [name for name in self.variables if name in requested]
+        flat = [col for col in self.flat if col.split(".")[0] in requested]
+        layout = _Layout(keep, [self.variables[n].dims for n in keep], flat, self.diagnostics)
+        return layout, tuple(self.lookup[n] for n in layout.columns)
 
     def variable(self, name, draws):
         if name in self.variables:

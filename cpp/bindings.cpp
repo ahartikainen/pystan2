@@ -299,7 +299,7 @@ class Library {
 
   py::tuple run(const std::string& data, const std::string& init,
                   const py::dict& settings, py::array output, py::ssize_t chain_index,
-                  Cancel& cancel, Progress* progress) const {
+                  Cancel& cancel, Progress* progress, const py::object& selection) const {
     ps_options o{};
 #define PS_FIELD(x) o.x = settings[#x].cast<decltype(o.x)>()
     PS_FIELD(seed); PS_FIELD(chain); PS_FIELD(warmup); PS_FIELD(samples);
@@ -326,6 +326,13 @@ class Library {
     const auto cols = static_cast<size_t>(output.shape(2));
     const auto stride = rows * static_cast<size_t>(output.shape(1));
     auto* ptr = static_cast<double*>(output.mutable_data()) + rows * chain_index;
+    std::vector<size_t> selected;
+    if (!selection.is_none()) {
+      auto seq = selection.cast<py::sequence>();
+      if (static_cast<size_t>(seq.size()) != cols) throw py::value_error("Wrong number of selected columns");
+      selected.reserve(cols);
+      for (auto item : seq) selected.push_back(item.cast<size_t>());
+    }
     std::array<char, 65536> error{};
     int code;
     std::string adaptation;
@@ -333,7 +340,7 @@ class Library {
       py::gil_scoped_release release;
       auto m = model(data, o.seed);
       code = run_(m.get(), init.c_str(), &o, ptr, rows, cols, stride,
-                  &Cancel::check, &cancel, progress ? &Progress::publish : nullptr,
+                  selected.empty() ? nullptr : selected.data(), &Cancel::check, &cancel, progress ? &Progress::publish : nullptr,
                   progress, error.data(), error.size());
       if (code == 0) adaptation = adaptation_(m.get());
     }
@@ -364,5 +371,5 @@ PYBIND11_MODULE(_native, m) {
   py::class_<Library>(m, "Library")
       .def(py::init<const py::str&>()).def("describe", &Library::describe).def("run", &Library::run, py::arg("data"), py::arg("init"), py::arg("settings"),
            py::arg("output"), py::arg("chain_index"), py::arg("cancel"),
-           py::arg("progress") = nullptr).def("bind", &Library::bind);
+           py::arg("progress") = nullptr, py::arg("selection") = py::none()).def("bind", &Library::bind);
 }

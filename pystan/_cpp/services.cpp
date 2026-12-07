@@ -111,21 +111,22 @@ struct ArrayWriter final : stan::callbacks::writer {
   double* dst;
   size_t rows, cols, stride, count = 0;
   Names expected;
+  const size_t* selected;
   ps_progress_fn progress;
   void* progress_arg;
   bool header = false;
   bool metric_line = false;
   std::string adaptation;
-  ArrayWriter(double* p, size_t r, size_t c, size_t s, Names e, ps_progress_fn f, void* a)
-      : dst(p), rows(r), cols(c), stride(s), expected(std::move(e)), progress(f), progress_arg(a) {}
+  ArrayWriter(double* p, size_t r, size_t c, size_t s, Names e, const size_t* sel, ps_progress_fn f, void* a)
+      : dst(p), rows(r), cols(c), stride(s), expected(std::move(e)), selected(sel), progress(f), progress_arg(a) {}
   void operator()(const Names& names) override {
     if (names != expected) throw std::runtime_error("Stan output schema changed");
     header = true;
   }
   void append(const double* values, size_t n) {
-    if (!header || count >= rows || n != cols)
+    if (!header || count >= rows || n != expected.size())
       throw std::runtime_error("Stan output buffer size mismatch");
-    for (size_t c = 0; c < cols; ++c) dst[c * stride + count] = values[c];
+    for (size_t c = 0; c < cols; ++c) dst[c * stride + count] = values[selected ? selected[c] : c];
     ++count;
     if (progress) progress(progress_arg, 1, count);
   }
@@ -133,10 +134,10 @@ struct ArrayWriter final : stan::callbacks::writer {
   void operator()(const Eigen::VectorXd& values) override { append(values.data(), values.size()); }
   void operator()(const Eigen::RowVectorXd& values) override { append(values.data(), values.size()); }
   void operator()(const Eigen::MatrixXd& values) override {
-    if (static_cast<size_t>(values.rows()) != cols)
+    if (static_cast<size_t>(values.rows()) != expected.size())
       throw std::runtime_error("Stan matrix writer has wrong number of parameters");
     for (Eigen::Index i = 0; i < values.cols(); ++i)
-      append(values.col(i).data(), cols);
+      append(values.col(i).data(), expected.size());
   }
   void operator()(const std::string& value) override {
     if (metric_line || value == "Adaptation terminated" ||
@@ -185,7 +186,7 @@ extern "C" const char* ps_adaptation(void* model) noexcept {
 }
 extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
                        double* out, size_t rows, size_t cols, size_t stride,
-                       ps_cancel_fn cancel, void* cancel_arg, ps_progress_fn progress,
+                       const size_t* selected, ps_cancel_fn cancel, void* cancel_arg, ps_progress_fn progress,
                        void* progress_arg, char* err, size_t cap) noexcept {
   try {
     if (o->threads_per_chain < 1) throw std::invalid_argument("Invalid thread count");
@@ -202,9 +203,14 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
       Log logger;
       stan::callbacks::writer init_writer, diagnostic_writer;
       auto names = columns(state, o->algorithm);
-      if (names.size() != cols || stride < rows || !out || !rows)
+      if ((!selected && names.size() != cols) || cols > names.size() || stride < rows || !out || !rows)
         throw std::runtime_error("Invalid output buffer dimensions");
-      ArrayWriter writer(out, rows, cols, stride, std::move(names), progress, progress_arg);
+      if (selected) {
+        for (size_t i = 0; i < cols; ++i)
+          if (selected[i] >= names.size() || (i && selected[i] <= selected[i-1]))
+            throw std::invalid_argument("Output column indices must be unique, ordered and in range");
+      }
+      ArrayWriter writer(out, rows, cols, stride, std::move(names), selected, progress, progress_arg);
       int code;
       if (o->algorithm == 1) {
         code = ps::fixed(model, init, *o, interrupt, logger, init_writer, writer,

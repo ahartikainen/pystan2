@@ -12,7 +12,7 @@
 #endif
 
 // No C++ ownership, STL objects, exceptions, or Python objects cross this ABI.
-#define PS_ABI_VERSION 6
+#define PS_ABI_VERSION 7
 struct ps_options {
   uint32_t seed, chain;
   int32_t warmup, samples, thin, save_warmup, algorithm, adapt, max_depth;
@@ -50,5 +50,5 @@ PS_EXPORT int ps_unconstrain_array(void*, const double*, size_t, double*, size_t
 PS_EXPORT int ps_constrain(void*, const double*, size_t, uint32_t, uint32_t, int, int,
                            double*, size_t, char*, size_t) noexcept;
 PS_EXPORT int ps_run(void*, const char*, const ps_options*, double*, size_t,
-                     size_t, size_t, ps_cancel_fn, void*, ps_progress_fn, void*, char*, size_t) noexcept;
+                     size_t, size_t, const size_t*, ps_cancel_fn, void*, ps_progress_fn, void*, char*, size_t) noexcept;
 }

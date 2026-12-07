@@ -310,3 +310,16 @@ model { target += -0.5 * (x*x + y*y + x*y); }
         np.testing.assert_allclose(b.hessian_block(theta, [1, 0], **kw), expected[::-1, ::-1])
     bundle = model.save(tmp_path / "second.zip")
     assert StanModel.load(bundle, build_jobs=2).bind().derivative_order == 2
+
+
+def test_native_filtered_output(models):
+    model, _ = models
+    kw = dict(
+        data={"N": 3, "y": [0.2, 0.4, -0.3]}, chains=1, iter_warmup=20, iter_sampling=8, seed=4
+    )
+    full = model.sample(**kw)
+    filtered = model.sample(**kw, output_vars=["mu"])
+    assert "log_lik" not in filtered.model_pars
+    np.testing.assert_array_equal(filtered.draws(), full.draws()[:, :, :8])
+    recovered = model.generate_quantities(previous_fit=filtered, seed=8)
+    np.testing.assert_array_equal(recovered.variable("mu"), filtered.variable("mu"))
