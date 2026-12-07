@@ -556,3 +556,16 @@ setting does not automatically parallelize arbitrary Stan code. It does not
 change process-global `STAN_NUM_THREADS`; transformed-data construction and
 other inference methods are not yet covered by the per-chain setting.
 Use `reduce_sum_static` where reproducible partitioning is important.
+
+### Fast native density calls
+
+`bound.log_prob(theta, propto=False)` evaluates the complete log density using
+ordinary double arithmetic; `propto=True` uses Stan's proportional-density
+helper without the reverse gradient sweep. The default retains proportional
+semantics. `bound.log_density_gradient(theta, out=gradient)` writes into a
+caller-owned contiguous float64 array and returns only the density. Batch
+methods `log_prob_batch(points)` and `log_density_gradient_batch(points)` accept
+`(points, num_params)` and avoid repeated Python calls and allocations. Batch
+evaluation is serial within one persistent model; use separate bound models
+for concurrent evaluation. `model.log_prob(params, data, gradient=False)` is
+the scalar-only constrained-input shortcut (the old tuple default is retained).

@@ -12,7 +12,7 @@
 #endif
 
 // No C++ ownership, STL objects, exceptions, or Python objects cross this ABI.
-#define PS_ABI_VERSION 4
+#define PS_ABI_VERSION 5
 struct ps_options {
   uint32_t seed, chain;
   int32_t warmup, samples, thin, save_warmup, algorithm, adapt, max_depth;
@@ -37,6 +37,7 @@ PS_EXPORT const char* ps_adaptation(void*) noexcept;
 // Hessian, when requested, is dense row-major. Caller owns every output buffer.
 PS_EXPORT size_t ps_num_params(void*) noexcept;
 PS_EXPORT size_t ps_num_constrained(void*, int, int) noexcept;
+PS_EXPORT int ps_log_prob(void*, const double*, size_t, int, int, double*, char*, size_t) noexcept;
 PS_EXPORT int ps_evaluate(void*, const double*, size_t, int, int, double*, double*,
                           double*, char*, size_t) noexcept;
 PS_EXPORT int ps_unconstrain(void*, const char*, double*, size_t, char*, size_t) noexcept;

@@ -3,6 +3,7 @@
 #include <stan/io/json/json_data.hpp>
 #include <stan/math/rev/core/chainablestack.hpp>
 #include <stan/model/log_prob_grad.hpp>
+#include <stan/model/log_prob_propto.hpp>
 #include <stan/services/util/create_rng.hpp>
 #include <tbb/task_arena.h>
 #include <cmath>
@@ -249,6 +250,28 @@ double gradient(Model& m, Eigen::VectorXd& x, Eigen::VectorXd& g, bool propto, b
   if (propto) return jacobian ? gradient<true,true>(m,x,g) : gradient<true,false>(m,x,g);
   return jacobian ? gradient<false,true>(m,x,g) : gradient<false,false>(m,x,g);
 }
+}
+extern "C" int ps_log_prob(void* ptr, const double* x, size_t n, int propto, int jacobian,
+                           double* lp, char* err, size_t cap) noexcept {
+  try {
+    stan::math::ChainableStack stack;
+    auto& m = *static_cast<State*>(ptr)->model;
+    if (n != m.num_params_r() || !lp || (n && !x))
+      throw std::invalid_argument("Invalid unconstrained parameter buffer");
+    Eigen::VectorXd theta = Eigen::Map<const Eigen::VectorXd>(x, n);
+    // Dropping constants with doubles drops parameter-dependent terms too.
+    // Stan's helper uses var in the proportional case, without a reverse sweep.
+    if (propto) {
+      *lp = jacobian ? stan::model::log_prob_propto<true>(m, theta, nullptr)
+                     : stan::model::log_prob_propto<false>(m, theta, nullptr);
+    } else {
+      *lp = jacobian ? m.log_prob<false, true>(theta, nullptr)
+                     : m.log_prob<false, false>(theta, nullptr);
+    }
+    return 0;
+  } catch (const std::exception& e) { message(err, cap, e.what()); }
+  catch (...) { message(err, cap, "Unknown model density error"); }
+  return -1;
 }
 extern "C" int ps_evaluate(void* ptr, const double* x, size_t n, int propto, int jacobian,
                            double* lp, double* grad, double* hess, char* err, size_t cap) noexcept {

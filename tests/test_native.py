@@ -257,3 +257,21 @@ model { mu ~ normal(0, 1); target += reduce_sum(partial_sum, y, 1, mu); }
             np.concatenate([b.values for b in batches if b.chain_id == chain]), fit.draws()[:, i, :]
         )
         assert any(e.chain_id == chain and e.completed == 35 for e in events)
+
+
+def test_density_scalar_and_batch(models):
+    model, _ = models
+    bound = model.bind({"N": 3, "y": [1.0, 2.0, 3.0]})
+    theta = np.array([0.25])
+    for propto in [False, True]:
+        for jacobian in [False, True]:
+            kw = dict(propto=propto, jacobian=jacobian)
+            lp, grad = bound.log_density_gradient(theta, **kw)
+            assert bound.log_prob(theta, **kw) == pytest.approx(lp)
+            out = np.empty_like(theta)
+            assert bound.log_density_gradient(theta, out=out, **kw) == pytest.approx(lp)
+            np.testing.assert_allclose(out, grad)
+            lps, grads = bound.log_density_gradient_batch(np.tile(theta, (3, 1)), **kw)
+            np.testing.assert_allclose(lps, lp)
+            np.testing.assert_allclose(grads, np.tile(grad, (3, 1)))
+            np.testing.assert_allclose(bound.log_prob_batch(np.tile(theta, (3, 1)), **kw), lp)

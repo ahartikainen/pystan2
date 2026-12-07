@@ -517,12 +517,13 @@ class StanModel:
 
         return BoundModel(self._library.bind(_encode(_json_mapping(data)), _seed(seed)))
 
-    def log_prob(self, params, data=None, *, jacobian=True, propto=True):
-        """Convenience density and gradient at a constrained parameter mapping."""
+    def log_prob(self, params, data=None, *, jacobian=True, propto=True, gradient=True):
+        """Constrained-input convenience; gradient=False requests density only."""
         bound = self.bind(data)
-        return bound.log_density_gradient(
-            bound.unconstrain_params(params), jacobian=jacobian, propto=propto
-        )
+        theta = bound.unconstrain_params(params)
+        if gradient:
+            return bound.log_density_gradient(theta, jacobian=jacobian, propto=propto)
+        return bound.log_prob(theta, jacobian=jacobian, propto=propto)
 
     def sample_external(self, sampler, data=None, *, seed=None, **kwargs):
         """Call a third-party sampler adapter with a persistent BoundModel."""

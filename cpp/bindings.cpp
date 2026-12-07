@@ -45,6 +45,7 @@ using Vector = py::array_t<double, py::array::c_style | py::array::forcecast>;
 class BoundModel {
   Model model_;
   decltype(&ps_evaluate) evaluate_;
+  decltype(&ps_log_prob) log_prob_;
   decltype(&ps_unconstrain) unconstrain_;
   decltype(&ps_unconstrain_array) unconstrain_array_;
   decltype(&ps_constrain) constrain_;
@@ -55,7 +56,8 @@ class BoundModel {
       throw py::value_error("Wrong parameter vector shape");
   }
   template<class F> void call(F f) {
-    std::array<char, 65536> error{};
+    std::array<char, 65536> error;
+    error[0] = '\0';
     int code;
     {
       py::gil_scoped_release release;
@@ -68,14 +70,57 @@ class BoundModel {
   const std::string metadata;
   const size_t num_params;
   BoundModel(Model m, decltype(&ps_metadata) meta, decltype(&ps_num_params) count,
-             decltype(&ps_num_constrained) nc, decltype(&ps_evaluate) ev,
+             decltype(&ps_num_constrained) nc, decltype(&ps_evaluate) ev, decltype(&ps_log_prob) lp,
              decltype(&ps_unconstrain) unc, decltype(&ps_unconstrain_array) unca,
              decltype(&ps_constrain) con)
-      : model_(std::move(m)), evaluate_(ev), unconstrain_(unc), unconstrain_array_(unca),
+      : model_(std::move(m)), evaluate_(ev), log_prob_(lp), unconstrain_(unc), unconstrain_array_(unca),
         constrain_(con), num_constrained_(nc), metadata(meta(model_.get())),
         num_params(count(model_.get())) {}
   size_t num_constrained(bool tp, bool gq) const {
     return num_constrained_(model_.get(), tp, gq);
+  }
+  double log_prob(const Vector& x, bool propto, bool jacobian) {
+    check(x, num_params);
+    double lp;
+    const auto* xp = x.data();
+    call([&](char* error, size_t cap) {
+      return log_prob_(model_.get(), xp, num_params, propto, jacobian, &lp, error, cap);
+    });
+    return lp;
+  }
+  double gradient_into(const Vector& x, bool propto, bool jacobian, py::array out) {
+    check(x, num_params);
+    if (out.ndim() != 1 || static_cast<size_t>(out.size()) != num_params ||
+        !out.dtype().is(py::dtype::of<double>()) || !(out.flags() & py::array::c_style) || !out.writeable())
+      throw py::value_error("out must be a writable contiguous float64 parameter vector");
+    const auto* xp = x.data();
+    auto* gp = static_cast<double*>(out.mutable_data());
+    double lp;
+    call([&](char* error, size_t cap) {
+      return evaluate_(model_.get(), xp, num_params, propto, jacobian, &lp, gp, nullptr, error, cap);
+    });
+    return lp;
+  }
+  // One GIL release, model lock and buffer allocation for a whole batch.
+  py::object batch(const Vector& x, bool propto, bool jacobian, bool gradient) {
+    if (x.ndim() != 2 || static_cast<size_t>(x.shape(1)) != num_params)
+      throw py::value_error("Expected a (points, unconstrained parameters) array");
+    auto rows = x.shape(0);
+    py::array_t<double> lp(rows);
+    py::array_t<double> grad(py::array::ShapeContainer{gradient ? rows : 0, static_cast<py::ssize_t>(num_params)});
+    const auto* xp = x.data(); auto* values = lp.mutable_data(); auto* gp = grad.mutable_data();
+    call([&](char* error, size_t cap) {
+      for (py::ssize_t i = 0; i < rows; ++i) {
+        int code = gradient ? evaluate_(model_.get(), xp+i*num_params, num_params,
+                          propto, jacobian, values+i, gp+i*num_params, nullptr, error, cap)
+                            : log_prob_(model_.get(), xp+i*num_params, num_params,
+                          propto, jacobian, values+i, error, cap);
+        if (code) return code;
+      }
+      return 0;
+    });
+    if (gradient) return py::make_tuple(lp, grad);
+    return lp;
   }
   py::tuple evaluate(const Vector& x, bool propto, bool jacobian, bool hessian) {
     check(x, num_params);
@@ -124,6 +169,7 @@ class Library {
   decltype(&ps_num_params) num_params_;
   decltype(&ps_num_constrained) num_constrained_;
   decltype(&ps_evaluate) evaluate_;
+  decltype(&ps_log_prob) log_prob_;
   decltype(&ps_unconstrain) unconstrain_;
   decltype(&ps_unconstrain_array) unconstrain_array_;
   decltype(&ps_constrain) constrain_;
@@ -168,6 +214,7 @@ class Library {
       num_params_ = symbol<decltype(num_params_)>("ps_num_params");
       num_constrained_ = symbol<decltype(num_constrained_)>("ps_num_constrained");
       evaluate_ = symbol<decltype(evaluate_)>("ps_evaluate");
+      log_prob_ = symbol<decltype(log_prob_)>("ps_log_prob");
       unconstrain_ = symbol<decltype(unconstrain_)>("ps_unconstrain");
       unconstrain_array_ = symbol<decltype(unconstrain_array_)>("ps_unconstrain_array");
       constrain_ = symbol<decltype(constrain_)>("ps_constrain");
@@ -194,7 +241,7 @@ class Library {
   std::unique_ptr<BoundModel> bind(const std::string& data, uint32_t seed) const {
     py::gil_scoped_release release;
     return std::make_unique<BoundModel>(model(data, seed), metadata_, num_params_,
-      num_constrained_, evaluate_, unconstrain_, unconstrain_array_, constrain_);
+      num_constrained_, evaluate_, log_prob_, unconstrain_, unconstrain_array_, constrain_);
   }
 
   py::tuple run(const std::string& data, const std::string& init,
@@ -251,6 +298,9 @@ PYBIND11_MODULE(_native, m) {
       .def_readonly("num_params", &BoundModel::num_params)
       .def("num_constrained", &BoundModel::num_constrained)
       .def("evaluate", &BoundModel::evaluate)
+      .def("log_prob", &BoundModel::log_prob)
+      .def("gradient_into", &BoundModel::gradient_into)
+      .def("batch", &BoundModel::batch)
       .def("unconstrain", &BoundModel::unconstrain)
       .def("unconstrain_array", &BoundModel::unconstrain_array)
       .def("constrain", &BoundModel::constrain);

@@ -18,12 +18,29 @@ class BoundModel:
         self.param_names = tuple(self._parameters.variables)
         self.constrained_param_names = self._parameters.flat
 
-    def log_density_gradient(self, theta, *, propto=True, jacobian=True):
-        """Return log density and reverse-mode gradient."""
+    def log_density_gradient(self, theta, *, propto=True, jacobian=True, out=None):
+        """Return (log density, gradient), or scalar density when writing into out.
+
+        ``out`` must be a writable contiguous float64 vector of length num_params.
+        """
+        if out is not None:
+            if not isinstance(out, np.ndarray):
+                raise TypeError("out must be a NumPy array")
+            return self._native.gradient_into(theta, propto, jacobian, out)
         return self._native.evaluate(theta, propto, jacobian, False)
 
     def log_prob(self, theta, *, propto=True, jacobian=True):
-        return self.log_density_gradient(theta, propto=propto, jacobian=jacobian)[0]
+        # For propto=False Stan can use plain double arithmetic. The
+        # proportional case retains parameter dependence with var values.
+        return self._native.log_prob(theta, propto, jacobian)
+
+    def log_prob_batch(self, theta, *, propto=True, jacobian=True):
+        """Evaluate a (points, num_params) array in one native call."""
+        return self._native.batch(theta, propto, jacobian, False)
+
+    def log_density_gradient_batch(self, theta, *, propto=True, jacobian=True):
+        """Return densities (points,) and gradients (points, num_params)."""
+        return self._native.batch(theta, propto, jacobian, True)
 
     def log_density_hessian(self, theta, *, propto=True, jacobian=True):
         """Return log density, gradient and finite-difference Hessian of the gradient."""

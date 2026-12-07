@@ -214,3 +214,21 @@ def test_thread_budget(fake_model):
         fake_model.sample(threads_per_chain=0)
     fit = fake_model.sample(chains=2, iter_warmup=0, iter_sampling=3, threads_per_chain=2)
     assert fit.draws().shape == (3, 2, 8)
+
+
+@pytest.mark.bridge
+def test_density_buffers_and_batch(fake_model):
+    b = fake_model.bind()
+    out = np.empty(1)
+    assert b.log_density_gradient([2.0], out=out) == -2
+    np.testing.assert_array_equal(out, [-2])
+    x = np.arange(6.0).reshape(-1, 1)
+    lp, gradients = b.log_density_gradient_batch(x)
+    np.testing.assert_array_equal(lp, -0.5 * x[:, 0] ** 2)
+    np.testing.assert_array_equal(gradients, -x)
+    np.testing.assert_array_equal(b.log_prob_batch(x), lp)
+    assert b.log_prob_batch(np.empty((0, 1))).shape == (0,)
+    with pytest.raises(ValueError, match="out must"):
+        b.log_density_gradient([2.0], out=np.empty(1, dtype=np.float32))
+    with pytest.raises(ValueError, match="points"):
+        b.log_prob_batch([1.0, 2.0])

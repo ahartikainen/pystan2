@@ -22,6 +22,8 @@ extern "C" int ps_run(void*, const char*, const ps_options* o, double* out, size
 
 extern "C" size_t ps_num_params(void*) noexcept { return 1; }
 extern "C" size_t ps_num_constrained(void*, int, int) noexcept { return 1; }
+extern "C" int ps_log_prob(void*, const double* x, size_t, int, int, double* lp,
+                          char*, size_t) noexcept { *lp = -0.5*x[0]*x[0]; return 0; }
 extern "C" int ps_evaluate(void*, const double* x, size_t, int, int, double* lp, double* g,
                           double* h, char*, size_t) noexcept {
   *lp = -0.5*x[0]*x[0]; g[0] = -x[0]; if(h) h[0] = -1; return 0;
