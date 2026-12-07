@@ -297,7 +297,8 @@ fit = model.sampling(
 )
 a = fit.extract(permuted=True)["mu"]
 b = fit.extract(permuted=False)  # legacy columns: model columns, then lp__
-c = fit["mu"]  # permuted extraction
+c = fit["mu"]  # ordered (draw, chain, ...), usually a read-only view
+d = fit.variable("mu", copy=True)  # independent writable copy
 params = model.optimizing(data=data, seed=123)  # LBFGS point estimate
 ```
 
@@ -307,7 +308,10 @@ Supported compatibility calls include `StanModel`, `stan`, `stanc`, `sampling`,
 Legacy `iter` includes warmup; modern `iter_sampling` does not. Legacy `sampling`
 saves warmup by default. `pars` selects complete variables for legacy extraction
 and default conversion; it does not reduce native output storage. Permuted
-extraction preserves alignment across variables, but its permutation is not
+extraction is now opt-in (`permuted=True`). The default `extract()` is the legacy
+non-permuted flat array, while `extract("mu")` and `fit["mu"]` preserve the
+separate draw and chain dimensions. `stan_variable()` still concatenates chains
+without permutation. Permuted extraction preserves alignment across variables, but its permutation is not
 bit-for-bit identical to PyStan 2. Old pickled Cython model/fit objects cannot be
 loaded by this implementation. New fit pickles contain NumPy data; new model
 pickles contain generated source and rebuild/load the library on restoration.

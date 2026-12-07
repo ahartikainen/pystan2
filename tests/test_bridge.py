@@ -113,7 +113,7 @@ def test_legacy_bridge(fake_model):
     fit = fake_model.sampling(chains=2, iter=20, warmup=8, thin=3, n_jobs=2, seed=1)
     assert fit.num_draws_warmup == 3
     assert fit.num_draws_sampling == 4
-    assert fit["x"].shape == (8,)
+    assert fit["x"].shape == (4, 2)
     assert fake_model.optimizing()["x"] == 10200
     with pytest.raises(NotImplementedError):
         fake_model.sampling(control={"metric": "dense_e"})
@@ -158,7 +158,7 @@ def test_approximation_interfaces(fake_model):
     assert len(fake_model.vb(output_samples=10)["sampler_params"][0]) == 10
     laplace = fake_model.laplace_sample(mode=result, draws=8)
     assert laplace.draws().shape == (8, 1, 3)
-    assert set(laplace.extract()) == {"x"}
+    assert set(laplace.extract(permuted=True)) == {"x"}
     assert laplace.to_datatree().posterior.attrs["inference_method"] == "laplace"
     pathfinder = fake_model.pathfinder(num_draws=10, num_elbo_draws=5)
     assert pathfinder.draws().shape == (10, 1, 4)

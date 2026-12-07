@@ -66,7 +66,7 @@ def test_non_affine_layout():
 
 
 def test_legacy_and_pickle(fit):
-    ex = fit.extract()
+    ex = fit.extract(permuted=True)
     assert ex["theta"].shape == (15,)
     assert ex["matrix"].shape == (15, 2, 3)
     np.testing.assert_array_equal(ex["matrix"][:, 0, 0] - ex["theta"], 100)
@@ -154,3 +154,14 @@ def test_arviz_netcdf_roundtrip(fit, tmp_path):
     # The current generic converter should also open an ArviZ file by path.
     with az.convert_to_datatree(str(path), engine="h5netcdf") as restored:
         xr.testing.assert_equal(restored.posterior.to_dataset(), tree.posterior.to_dataset())
+
+
+def test_ordered_default(fit):
+    assert fit.extract().shape == (5, 3, 18)
+    np.testing.assert_array_equal(fit["theta"], fit.draws()[:, :, fit._layout.lookup["theta"]])
+    np.testing.assert_array_equal(fit.extract("theta")["theta"], fit["theta"])
+    assert np.shares_memory(fit["theta"], fit.draws())
+    assert not fit["theta"].flags.writeable
+    assert fit.variable("theta", copy=True).flags.writeable
+    assert "_permutations" not in fit.__dict__
+    assert fit.extract("theta", permuted=True)["theta"].shape == (15,)

@@ -280,6 +280,15 @@ class StanFit:
             arr.setflags(write=False)
         return arr
 
+    def variable(self, name, *, inc_warmup=False, copy=False):
+        """Return a structured (draw, chain, ...) array in sampling order.
+
+        Contiguous/affine Stan layouts share the original buffer; non-affine
+        layouts require a gather. Use copy=True for a writable independent array.
+        """
+        arr = self._layout.variable(name, self._slice(inc_warmup))
+        return arr.copy() if copy else arr
+
     def stan_variable(self, var, *, inc_warmup=False):
         """Structured variable with leading axis (chain1 draws, chain2 draws, ...)."""
         arr = self._layout.variable(var, self._slice(inc_warmup))
@@ -297,7 +306,7 @@ class StanFit:
     def draws_pd(self, vars=None, *, inc_warmup=False):
         import pandas as pd
 
-        raw = self.draws(inc_warmup=inc_warmup, concat_chains=True)
+        raw = self._slice(inc_warmup)
         names = self.column_names
         if vars is not None:
             wanted = set(_names(vars))
@@ -306,7 +315,8 @@ class StanFit:
                 raise KeyError(f"Unknown variables: {wanted - valid}")
             indices = [i for i, n in enumerate(names) if n in wanted or n.split(".")[0] in wanted]
             names = tuple(names[i] for i in indices)
-            raw = raw[:, indices]
+            raw = raw[:, :, indices]
+        raw = raw.reshape((raw.shape[0] * raw.shape[1], raw.shape[2]), order="F")
         return pd.DataFrame(raw, columns=[_legacy_name(n) for n in names], copy=False)
 
     def draws_xr(self, vars=None, *, inc_warmup=False, coords=None, dims=None):
@@ -347,8 +357,8 @@ class StanFit:
         rng = np.random.default_rng(self.seed)
         return [rng.permutation(self.num_draws_sampling) for _ in range(self.chains)]
 
-    def extract(self, pars=None, permuted=True, inc_warmup=False, dtypes=None):
-        """Legacy PyStan 2 shape and within-chain permutation semantics."""
+    def extract(self, pars=None, permuted=False, inc_warmup=False, dtypes=None):
+        """Preserve chain and draw order by default; opt in to legacy permutation."""
         if permuted and inc_warmup:
             warnings.warn("inc_warmup is ignored for permuted extraction", stacklevel=2)
             inc_warmup = False
@@ -375,8 +385,7 @@ class StanFit:
         return result
 
     def __getitem__(self, key):
-        # The old shortcut performs permuted extraction, unlike stan_variable.
-        return self.extract(key)[key]
+        return self.variable(key)
 
     def _attach_library(self, library):
         self._native_library = library
