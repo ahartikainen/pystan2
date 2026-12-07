@@ -249,3 +249,16 @@ def test_hessian_capabilities(fake_model):
         b.log_density_hessian([2.0], method="autodiff")
     with pytest.raises(IndexError):
         b.hessian_columns([2.0], [1])
+
+
+@pytest.mark.bridge
+def test_generated_batch_matches_scalar(fake_model):
+    b = fake_model.bind()
+    points = np.arange(12.0).reshape(3, 4, 1)
+    seeds = np.ones((3, 4), dtype=np.uint32)
+    result = b._native.generated_batch(points, seeds)
+    assert result.flags.f_contiguous
+    assert result.shape == (4, 3, 1)
+    np.testing.assert_array_equal(result, points.transpose(1, 0, 2))
+    with pytest.raises(ValueError, match="matching seeds"):
+        b._native.generated_batch(points, seeds.T)

@@ -888,14 +888,13 @@ class StanModel:
         source = previous_fit.draws() if isinstance(previous_fit, StanFit) else previous_fit._output
         indices = [previous_fit._layout.lookup[n] for n in bound.constrained_param_names]
         rows, chains = source.shape[:2]
-        output = np.empty((rows, chains, len(bound._layout.columns)), dtype=np.float64, order="F")
-        rng = np.random.default_rng(seed)
-        for c in range(chains):
-            for i in range(rows):
-                theta = bound.unconstrain_array(source[i, c, indices])
-                output[i, c] = bound._native.constrain(
-                    theta, int(rng.integers(1, 2**32)), c + 1, True, True
-                )
+        points = np.ascontiguousarray(source[:, :, indices].transpose(1, 0, 2))
+        # Preserve the old chain-major seed order. Stan's RNG itself still
+        # executes inside the native constrain operation for each draw.
+        seeds = (
+            np.random.default_rng(seed).integers(1, 2**32, size=(chains, rows)).astype(np.uint32)
+        )
+        output = bound._native.generated_batch(points, seeds)
         return StanFit(
             output,
             bound._layout,

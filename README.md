@@ -658,3 +658,10 @@ Callbacks are kept alive for the process lifetime; use a different `external_key
 for incompatible callback tables. Save/load bundles contain sources, not memory
 addresses; `StanModel.load(path, external_functions=functions)` re-registers the
 same named functions. Pickling models with callbacks is intentionally rejected.
+
+`generate_quantities(previous_fit=fit)` now processes all draws in one native
+bridge call, with one lock/GIL release and reused unconstrained and output
+vectors. It retains the original chain-major seed generation and writes the
+result in Fortran order for direct use by `StanFit`. It still evaluates all
+transformed parameters and generated quantities; this is a bridge-overhead
+optimization, not a change to the model's computations.

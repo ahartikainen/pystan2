@@ -8,6 +8,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
@@ -159,6 +160,40 @@ class BoundModel {
     size_t n = num_constrained(false, false); check(x, n);
     Vector out(num_params); auto* p = out.mutable_data(); const auto* xp = x.data();
     call([&](char* e, size_t c) { return unconstrain_array_(model_.get(), xp, n, p, num_params, e, c); });
+    return out;
+  }
+  // Process all constrained draws under one native lock and GIL release.
+  // Input is (chain, draw, constrained parameter) in C order; output is
+  // (draw, chain, column) in Fortran order, directly usable by StanFit.
+  py::array_t<double> generated_batch(const Vector& x,
+      const py::array_t<uint32_t, py::array::c_style | py::array::forcecast>& seeds) {
+    auto nc = num_constrained(false, false);
+    auto ng = num_constrained(true, true);
+    if (x.ndim() != 3 || static_cast<size_t>(x.shape(2)) != nc ||
+        seeds.ndim() != 2 || seeds.shape(0) != x.shape(0) || seeds.shape(1) != x.shape(1))
+      throw py::value_error("Expected constrained draws (chain, draw, parameter) and matching seeds");
+    auto chains = x.shape(0), rows = x.shape(1);
+    py::array_t<double> out(py::array::ShapeContainer{rows, chains, static_cast<py::ssize_t>(ng)},
+      py::array::StridesContainer{static_cast<py::ssize_t>(sizeof(double)),
+        rows * static_cast<py::ssize_t>(sizeof(double)),
+        rows * chains * static_cast<py::ssize_t>(sizeof(double))});
+    const auto* xp = x.data(); const auto* sp = seeds.data(); auto* dst = out.mutable_data();
+    std::vector<double> theta(num_params), result(ng);
+    call([&](char* error, size_t cap) {
+      for (py::ssize_t c = 0; c < chains; ++c) {
+        for (py::ssize_t i = 0; i < rows; ++i) {
+          auto offset = c * rows + i;
+          int code = unconstrain_array_(model_.get(), xp + offset*nc, nc,
+              theta.data(), num_params, error, cap);
+          if (code) return code;
+          code = constrain_(model_.get(), theta.data(), num_params, sp[offset],
+              static_cast<uint32_t>(c+1), true, true, result.data(), ng, error, cap);
+          if (code) return code;
+          for (size_t j = 0; j < ng; ++j) dst[j*rows*chains + offset] = result[j];
+        }
+      }
+      return 0;
+    });
     return out;
   }
   Vector constrain(const Vector& x, uint32_t seed, uint32_t chain, bool tp, bool gq) {
@@ -324,7 +359,8 @@ PYBIND11_MODULE(_native, m) {
       .def("batch", &BoundModel::batch)
       .def("unconstrain", &BoundModel::unconstrain)
       .def("unconstrain_array", &BoundModel::unconstrain_array)
-      .def("constrain", &BoundModel::constrain);
+      .def("constrain", &BoundModel::constrain)
+      .def("generated_batch", &BoundModel::generated_batch);
   py::class_<Library>(m, "Library")
       .def(py::init<const py::str&>()).def("describe", &Library::describe).def("run", &Library::run, py::arg("data"), py::arg("init"), py::arg("settings"),
            py::arg("output"), py::arg("chain_index"), py::arg("cancel"),
