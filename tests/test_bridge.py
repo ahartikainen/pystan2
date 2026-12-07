@@ -202,3 +202,15 @@ def test_live_draws_and_progress(fake_model):
         assert parts[-1].stop == 8
         assert parts[0].warmup_rows == 3
         assert any(e.chain_id == chain and e.phase == "done" and e.completed == 20 for e in events)
+
+
+@pytest.mark.bridge
+def test_thread_budget(fake_model):
+    from pystan.model import _workers
+
+    assert _workers(2, 4, 3) == 2
+    assert _workers(None, 4, 2**30) == 1
+    with pytest.raises(ValueError, match="threads_per_chain"):
+        fake_model.sample(threads_per_chain=0)
+    fit = fake_model.sample(chains=2, iter_warmup=0, iter_sampling=3, threads_per_chain=2)
+    assert fit.draws().shape == (3, 2, 8)

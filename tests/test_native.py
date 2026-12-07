@@ -220,3 +220,40 @@ def test_external_header_bundle(tmp_path):
     loaded = StanModel.load(bundle, build_jobs=2)
     assert loaded.library_path == model.library_path
     assert loaded.bind().log_prob([0.5]) == lp
+
+
+def test_threaded_reduce_sum():
+    model = StanModel(
+        model_code="""
+functions {
+  real partial_sum(array[] real ys, int start, int end, real mu) {
+    return normal_lpdf(ys | mu, 1);
+  }
+}
+data { int<lower=1> N; array[N] real y; }
+parameters { real mu; }
+model { mu ~ normal(0, 1); target += reduce_sum(partial_sum, y, 1, mu); }
+""",
+        build_jobs=2,
+    )
+    data = {"N": 256, "y": np.linspace(-1, 1, 256)}
+    events, batches = [], []
+    fit = model.sample(
+        data,
+        chains=2,
+        parallel_chains=2,
+        threads_per_chain=2,
+        iter_warmup=20,
+        iter_sampling=15,
+        thin=3,
+        seed=3,
+        progress=events.append,
+        on_draws=batches.append,
+    )
+    assert np.isfinite(fit.draws()).all()
+    assert fit.draws().shape == (5, 2, 8)
+    for i, chain in enumerate(fit.chain_ids):
+        np.testing.assert_array_equal(
+            np.concatenate([b.values for b in batches if b.chain_id == chain]), fit.draws()[:, i, :]
+        )
+        assert any(e.chain_id == chain and e.completed == 35 for e in events)

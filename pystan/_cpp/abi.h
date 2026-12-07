@@ -12,14 +12,14 @@
 #endif
 
 // No C++ ownership, STL objects, exceptions, or Python objects cross this ABI.
-#define PS_ABI_VERSION 3
+#define PS_ABI_VERSION 4
 struct ps_options {
   uint32_t seed, chain;
   int32_t warmup, samples, thin, save_warmup, algorithm, adapt, max_depth;
   double init_radius, stepsize, jitter, delta, gamma, kappa, t0;
   uint32_t init_buffer, term_buffer, window;
   int32_t jacobian, history_size, grad_samples, elbo_samples, iterations;
-  int32_t adapt_iterations, eval_elbo, calculate_lp;
+  int32_t adapt_iterations, eval_elbo, calculate_lp, threads_per_chain;
   double init_alpha, tol_obj, tol_rel_obj, tol_grad, tol_rel_grad, tol_param, eta;
 };
 // 0 = NUTS, 1 = fixed parameter, 2 = LBFGS, 3 = BFGS, 4 = Newton,

@@ -214,6 +214,8 @@ class Library {
     PS_OPTION(eval_elbo); PS_OPTION(calculate_lp); PS_OPTION(init_alpha);
     PS_OPTION(tol_obj); PS_OPTION(tol_rel_obj); PS_OPTION(tol_grad);
     PS_OPTION(tol_rel_grad); PS_OPTION(tol_param); PS_OPTION(eta);
+    o.threads_per_chain = 1; PS_OPTION(threads_per_chain);
+    if (o.threads_per_chain < 1) throw py::value_error("threads_per_chain must be positive");
 #undef PS_OPTION
     if (output.ndim() != 3 || !output.dtype().is(py::dtype::of<double>()) ||
         !(output.flags() & py::array::f_style) || !output.writeable() ||

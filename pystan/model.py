@@ -192,9 +192,10 @@ def _native_module():
     return _native
 
 
-def _workers(n_jobs, chains):
+def _workers(n_jobs, chains, threads_per_chain=1):
     if n_jobs is None or n_jobs == -1:
-        return min(chains, os.cpu_count() or 1)
+        available = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+        return min(chains, max(1, available // threads_per_chain))
     return min(chains, _int(n_jobs, "parallel_chains", 1))
 
 
@@ -295,6 +296,7 @@ class StanModel:
         inits="random",
         save_warmup=False,
         parallel_chains=None,
+        threads_per_chain=1,
         chain_ids=None,
         control=None,
         fixed_param=False,
@@ -306,6 +308,8 @@ class StanModel:
     ):
         """Sample using diagonal-metric NUTS or the fixed-parameter service."""
         chains = _int(chains, "chains", 1)
+        threads_per_chain = _int(threads_per_chain, "threads_per_chain", 1)
+        workers = _workers(parallel_chains, chains, threads_per_chain)
         warmup = _int(iter_warmup, "iter_warmup")
         samples = _int(iter_sampling, "iter_sampling", 1)
         thin = _int(thin, "thin", 1)
@@ -354,6 +358,7 @@ class StanModel:
             "thin": thin,
             "save_warmup": int(bool(save_warmup)),
             "algorithm": int(bool(fixed_param)),
+            "threads_per_chain": threads_per_chain,
         }
         messages, adaptation = [""] * chains, [""] * chains
 
@@ -412,7 +417,7 @@ class StanModel:
                     emitted[c] = saved
 
         try:
-            with ThreadPoolExecutor(max_workers=_workers(parallel_chains, chains)) as pool:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = {pool.submit(run, c): c for c in range(chains)}
                 pending = set(futures)
                 try:
@@ -481,6 +486,7 @@ class StanModel:
         refresh = kwargs.pop("refresh", 1)
         progress = kwargs.pop("progress", False)
         on_draws = kwargs.pop("on_draws", None)
+        threads_per_chain = kwargs.pop("threads_per_chain", 1)
         kwargs.pop("check_hmc_diagnostics", None)
         if kwargs:
             raise NotImplementedError(f"Unsupported sampling arguments: {', '.join(kwargs)}")
@@ -494,6 +500,7 @@ class StanModel:
             inits=init,
             save_warmup=save_warmup,
             parallel_chains=n_jobs,
+            threads_per_chain=threads_per_chain,
             chain_ids=chain_ids,
             control=control,
             fixed_param=fixed,

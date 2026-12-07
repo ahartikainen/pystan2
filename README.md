@@ -318,7 +318,7 @@ pickles contain generated source and rebuild/load the library on restoration.
 As with all Python pickles, never unpickle untrusted data.
 
 NUTS with diagonal metric (adapted or not) and fixed-parameter sampling remain
-available. Legacy arguments not supported raise explicit errors. `refresh`,
+available. Legacy arguments not supported raise explicit errors.
 `check_hmc_diagnostics`, `verbose` and model-name obfuscation are compatibility
 placeholders. No automatic R-hat, ESS, plotting or other analysis is included.
 
@@ -541,3 +541,18 @@ one at a time; final successful draws are always delivered. Iteration progress
 counts warmup and sampling even when thinned or unsaved; Stan's interrupt is
 called before a transition so an in-flight iteration is not marked complete.
 `refresh=0` disables progress display, not the optional draw callback.
+
+### Stan threading
+
+`sample(chains=4, parallel_chains=2, threads_per_chain=4)` runs at most two
+chains at once, each in a TBB task arena of concurrency four (including the
+calling thread). `sampling(n_jobs=2, threads_per_chain=4)` is the legacy alias.
+With automatic chain scheduling, the chain count is capped by available CPUs
+divided by `threads_per_chain`. The explicit product is a nominal resource
+budget, not a process-wide guarantee across other concurrent calls or BLAS.
+`STAN_THREADS` is already enabled in both build systems. The Stan model must use
+`reduce_sum`, `reduce_sum_static` or another supported threaded operation; the
+setting does not automatically parallelize arbitrary Stan code. It does not
+change process-global `STAN_NUM_THREADS`; transformed-data construction and
+other inference methods are not yet covered by the per-chain setting.
+Use `reduce_sum_static` where reproducible partitioning is important.

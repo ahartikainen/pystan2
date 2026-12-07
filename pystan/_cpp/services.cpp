@@ -4,6 +4,7 @@
 #include <stan/math/rev/core/chainablestack.hpp>
 #include <stan/model/log_prob_grad.hpp>
 #include <stan/services/util/create_rng.hpp>
+#include <tbb/task_arena.h>
 #include <cmath>
 #include <limits>
 #include <algorithm>
@@ -183,42 +184,48 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
                        ps_cancel_fn cancel, void* cancel_arg, ps_progress_fn progress,
                        void* progress_arg, char* err, size_t cap) noexcept {
   try {
-    stan::math::ChainableStack stack;
-    auto& state = *static_cast<State*>(ptr);
-    auto& model = *state.model;
-    std::istringstream input(json);
-    stan::json::json_data init(input);
-    Interrupt interrupt(cancel, cancel_arg, progress, progress_arg);
-    Log logger;
-    stan::callbacks::writer init_writer, diagnostic_writer;
-    auto names = columns(state, o->algorithm);
-    if (names.size() != cols || stride < rows || !out || !rows)
-      throw std::runtime_error("Invalid output buffer dimensions");
-    ArrayWriter writer(out, rows, cols, stride, std::move(names), progress, progress_arg);
-    int code;
-    if (o->algorithm == 1) {
-      code = ps::fixed(model, init, *o, interrupt, logger, init_writer, writer,
-                       diagnostic_writer);
-    } else if (o->algorithm >= 2 && o->algorithm <= 4) {
-      code = ps::optimize(model, init, *o, interrupt, logger, init_writer, writer);
-    } else if (o->algorithm == 5 || o->algorithm == 6) {
-      code = ps::variational(model, init, *o, interrupt, logger, init_writer, writer,
-                             diagnostic_writer);
-    } else if (o->algorithm == 7) {
-      code = ps::laplace(model, init, *o, interrupt, logger, writer);
-    } else if (o->algorithm == 8) {
-      code = ps::pathfinder(model, init, *o, interrupt, logger, init_writer, writer);
-    } else if (o->algorithm == 0) {
-      code = ps::nuts(model, init, *o, interrupt, logger, init_writer, writer,
-                      diagnostic_writer);
-    } else {
-      throw std::runtime_error("Unsupported Stan algorithm");
-    }
-    message(err, cap, logger.text.c_str());
-    if (code != 0) return code;
-    state.adaptation = std::move(writer.adaptation);
-    if (writer.count != rows) throw std::runtime_error("Unexpected number of saved draws");
-    return 0;
+    if (o->threads_per_chain < 1) throw std::invalid_argument("Invalid thread count");
+    // Do not call init_threadpool_tbb: its static process-wide control is
+    // initialized once. Each independent Stan chain gets its own arena.
+    tbb::task_arena arena(o->threads_per_chain);
+    return arena.execute([&]() -> int {
+      stan::math::ChainableStack stack;
+      auto& state = *static_cast<State*>(ptr);
+      auto& model = *state.model;
+      std::istringstream input(json);
+      stan::json::json_data init(input);
+      Interrupt interrupt(cancel, cancel_arg, progress, progress_arg);
+      Log logger;
+      stan::callbacks::writer init_writer, diagnostic_writer;
+      auto names = columns(state, o->algorithm);
+      if (names.size() != cols || stride < rows || !out || !rows)
+        throw std::runtime_error("Invalid output buffer dimensions");
+      ArrayWriter writer(out, rows, cols, stride, std::move(names), progress, progress_arg);
+      int code;
+      if (o->algorithm == 1) {
+        code = ps::fixed(model, init, *o, interrupt, logger, init_writer, writer,
+                         diagnostic_writer);
+      } else if (o->algorithm >= 2 && o->algorithm <= 4) {
+        code = ps::optimize(model, init, *o, interrupt, logger, init_writer, writer);
+      } else if (o->algorithm == 5 || o->algorithm == 6) {
+        code = ps::variational(model, init, *o, interrupt, logger, init_writer, writer,
+                               diagnostic_writer);
+      } else if (o->algorithm == 7) {
+        code = ps::laplace(model, init, *o, interrupt, logger, writer);
+      } else if (o->algorithm == 8) {
+        code = ps::pathfinder(model, init, *o, interrupt, logger, init_writer, writer);
+      } else if (o->algorithm == 0) {
+        code = ps::nuts(model, init, *o, interrupt, logger, init_writer, writer,
+                        diagnostic_writer);
+      } else {
+        throw std::runtime_error("Unsupported Stan algorithm");
+      }
+      message(err, cap, logger.text.c_str());
+      if (code != 0) return code;
+      state.adaptation = std::move(writer.adaptation);
+      if (writer.count != rows) throw std::runtime_error("Unexpected number of saved draws");
+      return 0;
+    });
   } catch (const std::exception& e) { message(err, cap, e.what()); }
   catch (...) { message(err, cap, "Unknown Stan service error"); }
   return -1;
