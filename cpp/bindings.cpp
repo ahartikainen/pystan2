@@ -25,6 +25,20 @@ struct Cancel {
   }
 };
 
+// A release store publishes each complete row; Python acquires the count before
+// copying only those immutable rows. No Python callback is made by Stan.
+struct Progress {
+  std::atomic<size_t> started{0}, saved{0};
+  static void publish(void* p, int kind, size_t value) noexcept {
+    auto& self = *static_cast<Progress*>(p);
+    (kind == 0 ? self.started : self.saved).store(value, std::memory_order_release);
+  }
+  py::tuple snapshot() const {
+    return py::make_tuple(started.load(std::memory_order_acquire),
+                          saved.load(std::memory_order_acquire));
+  }
+};
+
 using Model = std::unique_ptr<void, decltype(&ps_destroy)>;
 using Vector = py::array_t<double, py::array::c_style | py::array::forcecast>;
 
@@ -185,7 +199,7 @@ class Library {
 
   py::tuple run(const std::string& data, const std::string& init,
                   const py::dict& settings, py::array output, py::ssize_t chain_index,
-                  Cancel& cancel) const {
+                  Cancel& cancel, Progress* progress) const {
     ps_options o{};
 #define PS_FIELD(x) o.x = settings[#x].cast<decltype(o.x)>()
     PS_FIELD(seed); PS_FIELD(chain); PS_FIELD(warmup); PS_FIELD(samples);
@@ -217,7 +231,8 @@ class Library {
       py::gil_scoped_release release;
       auto m = model(data, o.seed);
       code = run_(m.get(), init.c_str(), &o, ptr, rows, cols, stride,
-                  &Cancel::check, &cancel, error.data(), error.size());
+                  &Cancel::check, &cancel, progress ? &Progress::publish : nullptr,
+                  progress, error.data(), error.size());
       if (code == 0) adaptation = adaptation_(m.get());
     }
     if (code != 0) throw std::runtime_error("Stan service failed (" + std::to_string(code) + "): " + error.data());
@@ -228,6 +243,7 @@ class Library {
 PYBIND11_MODULE(_native, m) {
   m.doc() = "Private native Stan model loader and NumPy buffer bridge";
   py::class_<Cancel>(m, "Cancel").def(py::init<>()).def("request", &Cancel::request);
+  py::class_<Progress>(m, "Progress").def(py::init<>()).def("snapshot", &Progress::snapshot);
   py::class_<BoundModel>(m, "BoundModel")
       .def_readonly("metadata", &BoundModel::metadata)
       .def_readonly("num_params", &BoundModel::num_params)
@@ -237,5 +253,7 @@ PYBIND11_MODULE(_native, m) {
       .def("unconstrain_array", &BoundModel::unconstrain_array)
       .def("constrain", &BoundModel::constrain);
   py::class_<Library>(m, "Library")
-      .def(py::init<const py::str&>()).def("describe", &Library::describe).def("run", &Library::run).def("bind", &Library::bind);
+      .def(py::init<const py::str&>()).def("describe", &Library::describe).def("run", &Library::run, py::arg("data"), py::arg("init"), py::arg("settings"),
+           py::arg("output"), py::arg("chain_index"), py::arg("cancel"),
+           py::arg("progress") = nullptr).def("bind", &Library::bind);
 }

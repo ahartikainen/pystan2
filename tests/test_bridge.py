@@ -169,3 +169,36 @@ def test_approximation_interfaces(fake_model):
         fake_model.pathfinder(num_paths=2)
     with pytest.raises(ValueError, match="Jacobian"):
         fake_model.laplace_sample(mode=result, jacobian=False)
+
+
+@pytest.mark.bridge
+def test_live_draws_and_progress(fake_model):
+    import threading
+
+    thread = threading.get_ident()
+    events, batches = [], []
+
+    def on_draws(batch):
+        assert threading.get_ident() == thread
+        assert not batch.values.flags.writeable
+        batches.append(batch)
+
+    fit = fake_model.sample(
+        chains=3,
+        iter_warmup=7,
+        iter_sampling=13,
+        thin=3,
+        save_warmup=True,
+        progress=events.append,
+        on_draws=on_draws,
+    )
+    for c in range(3):
+        chain = c + 1
+        parts = [b for b in batches if b.chain_id == chain]
+        np.testing.assert_array_equal(
+            np.concatenate([b.values for b in parts]), fit.draws(inc_warmup=True)[:, c, :]
+        )
+        assert parts[0].start == 0
+        assert parts[-1].stop == 8
+        assert parts[0].warmup_rows == 3
+        assert any(e.chain_id == chain and e.phase == "done" and e.completed == 20 for e in events)

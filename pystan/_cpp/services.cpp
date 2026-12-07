@@ -89,9 +89,14 @@ struct Log final : stan::callbacks::logger {
 struct Interrupt final : stan::callbacks::interrupt {
   ps_cancel_fn fn;
   void* arg;
-  Interrupt(ps_cancel_fn f, void* a) : fn(f), arg(a) {}
+  ps_progress_fn progress;
+  void* progress_arg;
+  size_t started = 0;
+  Interrupt(ps_cancel_fn f, void* a, ps_progress_fn p, void* pa)
+      : fn(f), arg(a), progress(p), progress_arg(pa) {}
   void operator()() override {
     if (fn && fn(arg)) throw std::runtime_error("Sampling cancelled");
+    if (progress) progress(progress_arg, 0, ++started);
   }
 };
 
@@ -101,11 +106,13 @@ struct ArrayWriter final : stan::callbacks::writer {
   double* dst;
   size_t rows, cols, stride, count = 0;
   Names expected;
+  ps_progress_fn progress;
+  void* progress_arg;
   bool header = false;
   bool metric_line = false;
   std::string adaptation;
-  ArrayWriter(double* p, size_t r, size_t c, size_t s, Names e)
-      : dst(p), rows(r), cols(c), stride(s), expected(std::move(e)) {}
+  ArrayWriter(double* p, size_t r, size_t c, size_t s, Names e, ps_progress_fn f, void* a)
+      : dst(p), rows(r), cols(c), stride(s), expected(std::move(e)), progress(f), progress_arg(a) {}
   void operator()(const Names& names) override {
     if (names != expected) throw std::runtime_error("Stan output schema changed");
     header = true;
@@ -115,6 +122,7 @@ struct ArrayWriter final : stan::callbacks::writer {
       throw std::runtime_error("Stan output buffer size mismatch");
     for (size_t c = 0; c < cols; ++c) dst[c * stride + count] = values[c];
     ++count;
+    if (progress) progress(progress_arg, 1, count);
   }
   void operator()(const std::vector<double>& values) override { append(values.data(), values.size()); }
   void operator()(const Eigen::VectorXd& values) override { append(values.data(), values.size()); }
@@ -172,20 +180,21 @@ extern "C" const char* ps_adaptation(void* model) noexcept {
 }
 extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
                        double* out, size_t rows, size_t cols, size_t stride,
-                       ps_cancel_fn cancel, void* cancel_arg, char* err, size_t cap) noexcept {
+                       ps_cancel_fn cancel, void* cancel_arg, ps_progress_fn progress,
+                       void* progress_arg, char* err, size_t cap) noexcept {
   try {
     stan::math::ChainableStack stack;
     auto& state = *static_cast<State*>(ptr);
     auto& model = *state.model;
     std::istringstream input(json);
     stan::json::json_data init(input);
-    Interrupt interrupt(cancel, cancel_arg);
+    Interrupt interrupt(cancel, cancel_arg, progress, progress_arg);
     Log logger;
     stan::callbacks::writer init_writer, diagnostic_writer;
     auto names = columns(state, o->algorithm);
     if (names.size() != cols || stride < rows || !out || !rows)
       throw std::runtime_error("Invalid output buffer dimensions");
-    ArrayWriter writer(out, rows, cols, stride, std::move(names));
+    ArrayWriter writer(out, rows, cols, stride, std::move(names), progress, progress_arg);
     int code;
     if (o->algorithm == 1) {
       code = ps::fixed(model, init, *o, interrupt, logger, init_writer, writer,

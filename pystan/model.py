@@ -12,7 +12,7 @@ import os
 import secrets
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 import numpy as np
@@ -300,6 +300,9 @@ class StanModel:
         fixed_param=False,
         init_radius=2.0,
         pars=None,
+        progress=False,
+        on_draws=None,
+        refresh=1,
     ):
         """Sample using diagonal-metric NUTS or the fixed-parameter service."""
         chains = _int(chains, "chains", 1)
@@ -331,7 +334,18 @@ class StanModel:
         draws = np.empty(
             (saved_warmup + saved_samples, chains, len(layout.columns)), dtype=np.float64, order="F"
         )
-        cancel = _native_module().Cancel()
+        from ._progress import DrawBatch, ProgressEvent, ProgressReporter
+
+        refresh = _int(refresh, "refresh")
+        if refresh == 0:
+            progress = False
+        if on_draws is not None and not callable(on_draws):
+            raise TypeError("on_draws must be callable")
+        native = _native_module()
+        cancel = native.Cancel()
+        reporter = ProgressReporter(progress, ids, warmup + samples)
+        observe = reporter.enabled or on_draws is not None
+        counters = [native.Progress() if observe else None for _ in ids]
         settings = {
             **control_options,
             "seed": seed,
@@ -352,21 +366,72 @@ class StanModel:
                 draws,
                 index,
                 cancel,
+                counters[index],
             )
 
-        # All Python-side metadata and init callbacks are resolved before worker
-        # threads start. The pybind bridge releases the GIL for every native run.
-        with ThreadPoolExecutor(max_workers=_workers(parallel_chains, chains)) as pool:
-            futures = {pool.submit(run, c): c for c in range(chains)}
-            try:
-                for future in as_completed(futures):
-                    c = futures[future]
-                    messages[c], adaptation[c] = future.result()
-            except BaseException:
-                cancel.request()
-                for future in futures:
-                    future.cancel()
-                raise
+        # Stan publishes saved rows with release/acquire ordering. Only the
+        # calling Python thread runs display and user callbacks. Never expose
+        # the mutable shared buffer while native workers are writing it.
+        emitted = [0] * chains
+        last = [None] * chains
+        finished = set()
+
+        def poll():
+            if not observe:
+                return
+            for c, counter in enumerate(counters):
+                started, saved = counter.snapshot()
+                completed = (
+                    warmup + samples
+                    if c in finished
+                    else min(max(started - 1, 0), warmup + samples)
+                )
+                phase = (
+                    "done"
+                    if c in finished
+                    else "initializing"
+                    if not started
+                    else "warmup"
+                    if started <= warmup
+                    else "sampling"
+                )
+                event = ProgressEvent(ids[c], phase, completed, warmup + samples, saved)
+                previous = last[c]
+                if previous != event and (
+                    previous is None
+                    or phase != previous.phase
+                    or completed - previous.completed >= max(refresh, 1)
+                ):
+                    reporter.update(event)
+                    last[c] = event
+                if on_draws is not None and saved > emitted[c]:
+                    start = emitted[c]
+                    values = draws[start:saved, c, :].copy()
+                    values.setflags(write=False)
+                    on_draws(DrawBatch(ids[c], start, saved, saved_warmup, layout.columns, values))
+                    emitted[c] = saved
+
+        try:
+            with ThreadPoolExecutor(max_workers=_workers(parallel_chains, chains)) as pool:
+                futures = {pool.submit(run, c): c for c in range(chains)}
+                pending = set(futures)
+                try:
+                    while pending:
+                        done, pending = wait(
+                            pending, timeout=0.1 if observe else None, return_when=FIRST_COMPLETED
+                        )
+                        for future in done:
+                            c = futures[future]
+                            messages[c], adaptation[c] = future.result()
+                            finished.add(c)
+                        poll()
+                except BaseException:
+                    cancel.request()
+                    for future in futures:
+                        future.cancel()
+                    raise
+        finally:
+            reporter.close()
         return StanFit(
             draws,
             layout,
@@ -413,8 +478,9 @@ class StanModel:
         save_warmup = kwargs.pop("save_warmup", True)
         chain_ids = kwargs.pop("chain_id", None)
         init_radius = kwargs.pop("init_r", 2.0)
-        # Legacy progress and automatic diagnostics are intentionally not run.
-        kwargs.pop("refresh", None)
+        refresh = kwargs.pop("refresh", 1)
+        progress = kwargs.pop("progress", False)
+        on_draws = kwargs.pop("on_draws", None)
         kwargs.pop("check_hmc_diagnostics", None)
         if kwargs:
             raise NotImplementedError(f"Unsupported sampling arguments: {', '.join(kwargs)}")
@@ -433,6 +499,9 @@ class StanModel:
             fixed_param=fixed,
             init_radius=init_radius,
             pars=pars if pars is not None and len(pars) else None,
+            progress=progress,
+            on_draws=on_draws,
+            refresh=refresh,
         )
 
     def bind(self, data=None, *, seed=None):

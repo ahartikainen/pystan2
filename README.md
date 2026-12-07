@@ -524,3 +524,20 @@ measure compilation, sampler runtime, extraction and peak resident memory separa
 This branch is not affiliated with or supported by the upstream projects. The
 original GPL-3.0 license is retained; the external Stan distribution and its
 bundled third-party libraries retain their own licenses.
+
+### Live sampling and progress
+
+Stan publishes each completed saved row directly to the shared Fortran-order
+array. Native release/acquire counters publish completed rows; Python copies
+only published rows for callbacks, so concurrent writes cannot corrupt a batch.
+`sample(progress="auto" | "console" | "notebook" | "html" | "plain")`
+selects a display; `False` (default) disables it. Install `pystan[progress]` for
+optional tqdm; notebook/HTML displays require a suitable IPython environment.
+`progress=callback` receives a `ProgressEvent`; `on_draws=callback` receives
+read-only `DrawBatch.values` with shape `(new_saved_draws, scalar_columns)`.
+Callbacks run on the calling thread. `start`, `stop`, `warmup_rows`, `columns`
+and `chain_id` identify the batch. Polling batches are not guaranteed to arrive
+one at a time; final successful draws are always delivered. Iteration progress
+counts warmup and sampling even when thinned or unsaved; Stan's interrupt is
+called before a transition so an in-flight iteration is not marked complete.
+`refresh=0` disables progress display, not the optional draw callback.

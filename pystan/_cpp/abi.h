@@ -12,7 +12,7 @@
 #endif
 
 // No C++ ownership, STL objects, exceptions, or Python objects cross this ABI.
-#define PS_ABI_VERSION 2
+#define PS_ABI_VERSION 3
 struct ps_options {
   uint32_t seed, chain;
   int32_t warmup, samples, thin, save_warmup, algorithm, adapt, max_depth;
@@ -25,6 +25,8 @@ struct ps_options {
 // 0 = NUTS, 1 = fixed parameter, 2 = LBFGS, 3 = BFGS, 4 = Newton,
 // 5 = meanfield, 6 = fullrank, 7 = Laplace, 8 = single-path Pathfinder.
 using ps_cancel_fn = int (*)(void*);
+// kind 0: iteration started; kind 1: complete draw row published.
+using ps_progress_fn = void (*)(void*, int, size_t);
 extern "C" {
 PS_EXPORT int ps_abi_version() noexcept;
 PS_EXPORT void* ps_create(const char*, uint32_t, char*, size_t) noexcept;
@@ -43,5 +45,5 @@ PS_EXPORT int ps_unconstrain_array(void*, const double*, size_t, double*, size_t
 PS_EXPORT int ps_constrain(void*, const double*, size_t, uint32_t, uint32_t, int, int,
                            double*, size_t, char*, size_t) noexcept;
 PS_EXPORT int ps_run(void*, const char*, const ps_options*, double*, size_t,
-                     size_t, size_t, ps_cancel_fn, void*, char*, size_t) noexcept;
+                     size_t, size_t, ps_cancel_fn, void*, ps_progress_fn, void*, char*, size_t) noexcept;
 }
