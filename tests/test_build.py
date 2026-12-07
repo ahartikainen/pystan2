@@ -186,3 +186,24 @@ int pathfinder_lbfgs_single(M&, C&, unsigned, unsigned, double, int,
         ],
         check=True,
     )
+
+
+def test_job_budget_and_profiles(monkeypatch, tmp_path):
+    monkeypatch.delenv("PYSTAN_BUILD_JOBS", raising=False)
+    monkeypatch.setattr(_build, "_available_memory", lambda: 10 * 2**30)
+    assert 1 <= _build._jobs("auto") <= 2
+    assert _build._jobs(12) == 12
+    monkeypatch.setenv("PYSTAN_BUILD_JOBS", "3")
+    assert _build._jobs(None) == 3
+    with pytest.raises(ValueError):
+        _build._jobs(0)
+    assert _build._build_settings("balanced", "portable", "second") == (
+        "balanced",
+        "portable",
+        "second",
+    )
+    flags, _ = _build._model_flags(tmp_path, "unused", "balanced", "portable", "second")
+    assert any("STAN_MODEL_FVAR_VAR" in flag for flag in flags)
+    assert any(flag in {"-O2", "/O2"} for flag in flags)
+    with pytest.raises(ValueError):
+        _build._build_settings("fast", "portable", "first")

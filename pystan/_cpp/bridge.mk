@@ -1,6 +1,6 @@
 # Included AFTER CmdStan's makefile. Targets are relative to the CmdStan root.
 # Stan sources are not compiled using the Python extension compiler.
-PS_FLAGS = -DPS_BUILD_PLUGIN -fvisibility=hidden -fvisibility-inlines-hidden
+PS_FLAGS = -DPS_BUILD_PLUGIN -fvisibility=hidden -fvisibility-inlines-hidden $(PS_EXTRA_FLAGS)
 ifeq ($(OS),Windows_NT)
   PS_LINK = -shared
 else

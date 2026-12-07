@@ -295,7 +295,7 @@ def build(root, common, config, jobs, model=None):
     """Prepare/reuse native libraries and compile one generated model if supplied."""
     from functools import partial
 
-    cxx, opt, _, use_pch = config
+    cxx, opt, _, use_pch, extra, _, _ = config
     cxx = str(cxx)
     env = tc.toolchain_environment()
     family = tc.family(tc.profile())
@@ -305,6 +305,7 @@ def build(root, common, config, jobs, model=None):
     overlay = _patch_stan_math(includes[1], common)
     args = [
         *flags(opt, family),
+        *extra,
         *["/I" + str(p) for p in (overlay, *includes, include, sundials / "src/sundials", common)],
     ]
     # SUNDIALS C sources and the large C++ PCH are independent.

@@ -569,3 +569,19 @@ methods `log_prob_batch(points)` and `log_density_gradient_batch(points)` accept
 evaluation is serial within one persistent model; use separate bound models
 for concurrent evaluation. `model.log_prob(params, data, gradient=False)` is
 the scalar-only constrained-input shortcut (the old tuple default is retained).
+
+### Compilation profiles and diagnostics
+
+`StanModel(..., build_jobs="auto", build_profile="fast-build", cpu_target="portable")`
+selects a memory-aware build job limit (up to eight, heuristic 4 GiB/job), and
+lower model/service optimization. `balanced` selects O2; `fast-runtime` O3
+(MSVC uses /O2). The default retains the existing PYSTAN_OPT_LEVEL behavior.
+Explicit `build_jobs` or `PYSTAN_BUILD_JOBS` overrides the heuristic. On Unix
+`cpu_target="native"` uses the compiler's native architecture; Windows selects
+AVX2/FMA when supported, otherwise portable. `cpu_target="avx2"` rejects unsupported
+hosts. These flags apply consistently to all model, service and PCH objects and
+are part of their cache identity (native feature macros are hashed on Unix).
+Portable bundles recompile for the destination CPU. `model.build_info` reports
+translation, native build and total times, compiler flags, jobs and cache hits.
+Environment defaults: `PYSTAN_BUILD_PROFILE`, `PYSTAN_CPU_TARGET`,
+`PYSTAN_DERIVATIVES`. Build flags do not enable fast-math or disable checks.

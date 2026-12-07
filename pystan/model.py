@@ -10,6 +10,7 @@ import numbers
 import operator
 import os
 import secrets
+import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -213,12 +214,20 @@ class StanModel:
         *,
         stan_home=None,
         build_jobs=None,
+        build_profile=None,
+        cpu_target=None,
+        derivatives=None,
         stanc_options=None,
         user_header=None,
         cpp_include_paths=None,
         verbose=False,
         obfuscate_model_name=True,
     ):
+        started = time.perf_counter()
+        self._build_profile, self._cpu_target, self._derivatives = _build._build_settings(
+            build_profile, cpu_target, derivatives
+        )
+        build_jobs = _build._jobs(build_jobs)
         if stanc_ret is None:
             translated = _build.stanc(
                 file=file,
@@ -251,10 +260,23 @@ class StanModel:
         self._headers = {
             n: b for n, b in (self._source_files or {}).items() if n.startswith("cpp_")
         }
+        self.build_info = {
+            "translation_seconds": time.perf_counter() - started,
+            "build_profile": self._build_profile,
+            "cpu_target": self._cpu_target,
+        }
         self.library_path = _build.build_model(
-            self._cppcode, self._stan_home, jobs=build_jobs, headers=self._headers
+            self._cppcode,
+            self._stan_home,
+            jobs=build_jobs,
+            headers=self._headers,
+            build_profile=self._build_profile,
+            cpu_target=self._cpu_target,
+            derivatives=self._derivatives,
+            info=self.build_info,
         )
         self._library = _build.load_library(self.library_path, self._stan_home)
+        self.build_info["total_seconds"] = time.perf_counter() - started
 
     def save(self, path):
         """Save a portable source ZIP, including frozen Stan and C++ includes."""
@@ -263,11 +285,25 @@ class StanModel:
         if self._source_files is None:
             raise ValueError("This model has no frozen source snapshot")
         return write_bundle(
-            path, self._source_files, self._user_header, self._stanc_options, self.model_name
+            path,
+            self._source_files,
+            self._user_header,
+            self._stanc_options,
+            self.model_name,
+            derivatives=getattr(self, "_derivatives", "first"),
         )
 
     @classmethod
-    def load(cls, path, *, stan_home=None, build_jobs=None):
+    def load(
+        cls,
+        path,
+        *,
+        stan_home=None,
+        build_jobs=None,
+        build_profile=None,
+        cpu_target=None,
+        derivatives=None,
+    ):
         """Compile a trusted portable source bundle or reuse the local cache."""
         from ._bundle import read_bundle
 
@@ -276,7 +312,16 @@ class StanModel:
         result = _build._translated(
             files, info["user_header"], info["stanc_options"], info["model_name"], root, build_jobs
         )
-        return cls(stanc_ret=result, stan_home=root, build_jobs=build_jobs)
+        return cls(
+            stanc_ret=result,
+            stan_home=root,
+            build_jobs=build_jobs,
+            build_profile=build_profile,
+            cpu_target=cpu_target,
+            derivatives=derivatives
+            if derivatives is not None
+            else info.get("derivatives", "first"),
+        )
 
     def get_cppcode(self):
         return self._cppcode
@@ -845,7 +890,12 @@ class StanModel:
     def __setstate__(self, state):
         self.__dict__.update(state)
         self.library_path = _build.build_model(
-            self._cppcode, self._stan_home, headers=getattr(self, "_headers", {})
+            self._cppcode,
+            self._stan_home,
+            headers=getattr(self, "_headers", {}),
+            build_profile=getattr(self, "_build_profile", None),
+            cpu_target=getattr(self, "_cpu_target", None),
+            derivatives=getattr(self, "_derivatives", None),
         )
         self._library = _build.load_library(self.library_path, self._stan_home)
 
@@ -862,6 +912,9 @@ def stan(
     *,
     stan_home=None,
     build_jobs=None,
+    build_profile=None,
+    cpu_target=None,
+    derivatives=None,
     include_paths=None,
     stanc_options=None,
     user_header=None,
@@ -879,6 +932,9 @@ def stan(
         model_code=model_code,
         stan_home=stan_home,
         build_jobs=build_jobs,
+        build_profile=build_profile,
+        cpu_target=cpu_target,
+        derivatives=derivatives,
         include_paths=include_paths,
         stanc_options=stanc_options,
         user_header=user_header,

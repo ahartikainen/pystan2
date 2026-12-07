@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 
@@ -39,12 +40,106 @@ def _hash(*parts):
     return digest.hexdigest()
 
 
+def _available_memory():
+    """Best-effort available RAM, including Linux cgroup memory limits."""
+    try:
+        if sys.platform.startswith("linux"):
+            mem = Path("/proc/meminfo").read_text()
+            available = int(re.search(r"(?m)^MemAvailable:\s+(\d+)", mem)[1]) * 1024
+            limits = Path("/sys/fs/cgroup")
+            if (limits / "memory.max").is_file():
+                maximum = (limits / "memory.max").read_text().strip()
+                if maximum != "max":
+                    current = int((limits / "memory.current").read_text())
+                    available = min(available, max(0, int(maximum) - current))
+            return available
+        if os.name == "nt":
+            import ctypes
+
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32)] + [
+                    (n, ctypes.c_uint64)
+                    for n in (
+                        "total",
+                        "available",
+                        "page_total",
+                        "page_available",
+                        "virtual_total",
+                        "virtual_available",
+                        "extended",
+                    )
+                ]
+
+            status = MemoryStatus()
+            status.length = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return status.available
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return None
+
+
 def _jobs(value):
     if value is None:
-        return min(2, os.cpu_count() or 1)
+        value = os.environ.get("PYSTAN_BUILD_JOBS", "auto")
+        if value.isdecimal():
+            value = int(value)
+    if value == "auto":
+        cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+        memory = _available_memory()
+        # Large Stan C++ translation units can need several GiB each. This is
+        # a conservative heuristic, not a hard memory cap; explicit jobs wins.
+        memory_jobs = 2 if memory is None else max(1, (memory - 2 * 2**30) // (4 * 2**30))
+        return min(8, cpus, memory_jobs)
     if not isinstance(value, int) or isinstance(value, bool) or value < 1:
-        raise ValueError("Build jobs must be a positive integer")
+        raise ValueError("Build jobs must be a positive integer or 'auto'")
     return value
+
+
+def _build_settings(profile=None, cpu_target=None, derivatives=None):
+    profile = profile if profile is not None else os.environ.get("PYSTAN_BUILD_PROFILE", "default")
+    cpu_target = (
+        cpu_target if cpu_target is not None else os.environ.get("PYSTAN_CPU_TARGET", "portable")
+    )
+    derivatives = (
+        derivatives if derivatives is not None else os.environ.get("PYSTAN_DERIVATIVES", "first")
+    )
+    if profile not in {"default", "fast-build", "balanced", "fast-runtime"}:
+        raise ValueError("Unknown build_profile")
+    if cpu_target not in {"portable", "native", "avx2"}:
+        raise ValueError("cpu_target must be portable, native or avx2")
+    if derivatives not in {"first", "second"}:
+        raise ValueError("derivatives must be first or second")
+    return profile, cpu_target, derivatives
+
+
+def _model_flags(root, compiler, profile, cpu_target, derivatives):
+    """Flags affect all model/service/PCH objects, not upstream dependencies."""
+    level = {"default": None, "fast-build": "1", "balanced": "2", "fast-runtime": "3"}[profile]
+    flags = []
+    windows = os.name == "nt"
+    if level is not None:
+        flags.append(("/O" + ("1" if level == "1" else "2")) if windows else "-O" + level)
+    if cpu_target == "avx2" or (windows and cpu_target == "native"):
+        # NumPy's runtime detection accounts for OS support for vector state.
+        from numpy._core._multiarray_umath import __cpu_features__
+
+        supported = __cpu_features__.get("AVX2", False) and __cpu_features__.get("FMA3", False)
+        if cpu_target == "avx2" and not supported:
+            raise BuildError("AVX2/FMA is not supported by this CPU/OS")
+        if supported:
+            flags.extend(["/arch:AVX2"] if windows else ["-mavx2", "-mfma"])
+    elif cpu_target == "native":
+        machine = platform.machine().lower()
+        flags.append("-mcpu=native" if machine in {"arm64", "aarch64"} else "-march=native")
+    if derivatives == "second":
+        flags.append(("/D" if windows else "-D") + "STAN_MODEL_FVAR_VAR")
+    # Native builds can differ on two hosts with an otherwise identical cache.
+    # Fingerprint compiler-resolved feature macros, not just '-march=native'.
+    signature = ""
+    if cpu_target == "native" and not windows:
+        signature = _hash(_run([str(compiler), *flags, "-dM", "-E", "-x", "c++", os.devnull], root))
+    return tuple(flags), signature
 
 
 def _root_path(root=None):
@@ -155,8 +250,10 @@ def _make():
     return result
 
 
-def _config(root):
+def _config(root, *, build_profile=None, cpu_target=None, derivatives=None):
     compiler = _compiler()
+    profile, target, order = _build_settings(build_profile, cpu_target, derivatives)
+    extra, signature = _model_flags(root, compiler, profile, target, order)
     optimization = os.environ.get("PYSTAN_OPT_LEVEL", "3")
     if optimization not in ("0", "1", "2", "3", "s"):
         raise ValueError("PYSTAN_OPT_LEVEL must be 0, 1, 2, 3 or s")
@@ -173,6 +270,9 @@ def _config(root):
                 STAN_VERSION, MATH_VERSION, _windows_build.fingerprint(root, compiler, optimization)
             ),
             pch == "1",
+            extra,
+            signature,
+            order,
         )
     version = _run([str(compiler), "--version"], root)
     # Do not silently mix objects built with a user's CmdStan flags.
@@ -209,11 +309,11 @@ def _config(root):
     pch = os.environ.get("PYSTAN_PCH", "1")
     if pch not in ("0", "1"):
         raise ValueError("PYSTAN_PCH must be 0 or 1")
-    return compiler, optimization, fingerprint, pch == "1"
+    return compiler, optimization, fingerprint, pch == "1", extra, signature, order
 
 
 def _make_args(root, common, config, jobs):
-    compiler, opt, _, pch = config
+    compiler, opt, _, pch, extra, _, _ = config
     return [
         _make(),
         "-f",
@@ -228,6 +328,7 @@ def _make_args(root, common, config, jobs):
         f"STANC3_VERSION=v{STAN_VERSION}",
         f"PS_COMMON={common}",
         f"PS_PCH={str(pch).lower()}",
+        "PS_EXTRA_FLAGS=" + " ".join(extra),
     ]
 
 
@@ -236,7 +337,7 @@ def _common_source_files():
 
 
 def _common_directory(config, src):
-    key = _hash(config[2], config[3], *(x for item in src.items() for x in item))[:32]
+    key = _hash(config[2], config[3], config[4:], *(x for item in src.items() for x in item))[:32]
     return f"{_CACHE}/common-{key}"
 
 
@@ -522,12 +623,25 @@ def stanc(
     return result
 
 
-def build_model(cppcode, root=None, *, jobs=None, headers=None):
+def build_model(
+    cppcode,
+    root=None,
+    *,
+    jobs=None,
+    headers=None,
+    build_profile=None,
+    cpu_target=None,
+    derivatives=None,
+    info=None,
+):
     """Build one model with a bounded job pool and reuse shared compiled parts."""
     root = _source_check(_root_path(root))
     jobs = _jobs(jobs)
     headers = headers or {}
-    config = _config(root)
+    config = _config(
+        root, build_profile=build_profile, cpu_target=cpu_target, derivatives=derivatives
+    )
+    started = time.perf_counter()
     cache = root / _CACHE
     cache.mkdir(exist_ok=True)
     # One lock protects all shared upstream dependency files. A single Make DAG
@@ -538,12 +652,27 @@ def build_model(cppcode, root=None, *, jobs=None, headers=None):
         relative = f"{_CACHE}/model-{key}"
         folder = root / relative
         library = folder / _LIB
+        common_hit = _common_ready(root, common, config)
+        if info is not None:
+            info.update(
+                compiler=str(config[0]),
+                jobs=jobs,
+                common_cache_hit=common_hit,
+                compiler_flags=list(config[4]),
+                derivative_order=config[6],
+                common_directory=str(root / common),
+                library_path=str(library),
+            )
         if (
             library.is_file()
             and (folder / "ready").is_file()
-            and _common_ready(root, common, config)
+            and common_hit
             and (os.name != "nt" or (folder / "tbb.dll").is_file())
         ):
+            if info is not None:
+                info.update(
+                    model_cache_hit=True, native_build_seconds=time.perf_counter() - started
+                )
             return library
         folder.mkdir(exist_ok=True)
         _write(folder / "model.cpp", cppcode.encode("utf-8"))
@@ -571,6 +700,8 @@ def build_model(cppcode, root=None, *, jobs=None, headers=None):
             raise BuildError(f"Build did not create {library}")
         (root / common / "ready").touch()
         (folder / "ready").touch()
+    if info is not None:
+        info.update(model_cache_hit=False, native_build_seconds=time.perf_counter() - started)
     return library
 
 

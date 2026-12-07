@@ -124,10 +124,13 @@ def _metadata(files, header, options, name):
     }
 
 
-def write_bundle(path, files, header, options, name):
+def write_bundle(path, files, header, options, name, *, derivatives="first"):
     """Write atomically; no native executables, user data or absolute paths."""
     path = Path(path).expanduser()
     metadata = _metadata(files, header, options, name)
+    if derivatives not in {"first", "second"}:
+        raise ValueError("Invalid derivative build mode")
+    metadata["derivatives"] = derivatives
     with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".zip", delete=False) as handle:
         temp = Path(handle.name)
     try:
@@ -169,6 +172,8 @@ def read_bundle(path):
         options = metadata["stanc_options"]
         if not isinstance(options, list) or not all(isinstance(s, str) for s in options):
             raise ValueError("Invalid model bundle compiler options")
+        if metadata.get("derivatives", "first") not in {"first", "second"}:
+            raise ValueError("Invalid derivative build mode")
         if not isinstance(metadata["model_name"], str):
             raise ValueError("Invalid model name")
         return metadata, files
