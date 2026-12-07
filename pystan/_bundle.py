@@ -124,13 +124,14 @@ def _metadata(files, header, options, name):
     }
 
 
-def write_bundle(path, files, header, options, name, *, derivatives="first"):
+def write_bundle(path, files, header, options, name, *, derivatives="first", external_names=()):
     """Write atomically; no native executables, user data or absolute paths."""
     path = Path(path).expanduser()
     metadata = _metadata(files, header, options, name)
     if derivatives not in {"first", "second"}:
         raise ValueError("Invalid derivative build mode")
     metadata["derivatives"] = derivatives
+    metadata["external_names"] = list(external_names)
     with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".zip", delete=False) as handle:
         temp = Path(handle.name)
     try:
@@ -174,6 +175,16 @@ def read_bundle(path):
             raise ValueError("Invalid model bundle compiler options")
         if metadata.get("derivatives", "first") not in {"first", "second"}:
             raise ValueError("Invalid derivative build mode")
+        names = metadata.get("external_names", [])
+        if (
+            not isinstance(names, list)
+            or not all(
+                isinstance(n, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", n) for n in names
+            )
+            or names != sorted(set(names))
+            or (names and not metadata.get("user_header"))
+        ):
+            raise ValueError("Invalid external function requirements")
         if not isinstance(metadata["model_name"], str):
             raise ValueError("Invalid model name")
         return metadata, files

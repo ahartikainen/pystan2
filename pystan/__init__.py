@@ -1,12 +1,14 @@
 """Experimental PyStan 2-style, in-process interface to modern Stan."""
 
 from ._build import MATH_VERSION, STAN_VERSION, BuildError, install_stan, prepare_stan, stanc
+from ._external import ExternalFunction
 from .fit import StanFit, StanOptimization
 from .model import StanModel, stan
 
 __version__ = "2.2026.12.5"
 __all__ = [
     "StanModel",
+    "ExternalFunction",
     "StanFit",
     "StanOptimization",
     "load_model",

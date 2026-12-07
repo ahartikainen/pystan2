@@ -611,3 +611,50 @@ unconstrained-coordinate derivatives including the Jacobian by default.
 The portable bundle records the derivative mode, not host-specific CPU flags.
 Exact third derivatives require additional concrete-model support and are not
 implemented here.
+
+### Experimental native scalar external functions
+
+A Stan declaration `functions { real custom(real x); }` can be implemented by
+`ExternalFunction(value, gradient, hessian=None)`. The three callable objects
+must be native C ABI functions with the signature `double(double)`. For example:
+
+```python
+from numba import cfunc
+from pystan import ExternalFunction, StanModel
+
+
+@cfunc("float64(float64)")
+def value(x):
+    return -0.5 * x * x
+
+
+@cfunc("float64(float64)")
+def gradient(x):
+    return -x
+
+
+@cfunc("float64(float64)")
+def hessian(x):
+    return -1.0
+
+
+functions = {"custom": ExternalFunction(value, gradient, hessian)}
+model = StanModel(
+    model_code="functions { real custom(real x); } parameters { real x; } model { target += custom(x); }",
+    external_functions=functions,
+    derivatives="second",
+)
+```
+
+Rust can expose the same functions with `#[unsafe(no_mangle)] pub extern "C" fn`
+and `rustc --crate-type cdylib`, loaded through `ctypes.CDLL`. Set each export's
+`argtypes = [ctypes.c_double]` and `restype = ctypes.c_double`. Numba is not a
+required dependency; neither is Rust. The generated C++ wrapper supplies the
+reverse-mode gradient and mixed-mode second derivative. User-supplied derivatives
+must be correct, thread-safe and pure; callbacks must not unwind or invoke Python.
+This experimental interface is scalar-only and cannot be combined with a custom
+C++ header. It does not automatically differentiate Numba or Rust code.
+Callbacks are kept alive for the process lifetime; use a different `external_key`
+for incompatible callback tables. Save/load bundles contain sources, not memory
+addresses; `StanModel.load(path, external_functions=functions)` re-registers the
+same named functions. Pickling models with callbacks is intentionally rejected.

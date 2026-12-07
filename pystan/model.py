@@ -10,6 +10,7 @@ import numbers
 import operator
 import os
 import secrets
+import tempfile
 import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
@@ -220,6 +221,8 @@ class StanModel:
         stanc_options=None,
         user_header=None,
         cpp_include_paths=None,
+        external_functions=None,
+        external_key="",
         verbose=False,
         obfuscate_model_name=True,
     ):
@@ -228,27 +231,42 @@ class StanModel:
             build_profile, cpu_target, derivatives
         )
         build_jobs = _build._jobs(build_jobs)
+        from . import _external
+
+        external, addresses = _external.validate(external_functions, self._derivatives)
+        external_names = tuple(sorted(external))
+        if external and user_header is not None:
+            raise ValueError("Use either external_functions or user_header, not both")
         if stanc_ret is None:
-            translated = _build.stanc(
-                file=file,
-                charset=charset,
-                model_code=model_code,
-                model_name=model_name,
-                include_paths=include_paths,
-                stanc_options=stanc_options,
-                user_header=user_header,
-                cpp_include_paths=cpp_include_paths,
-                stan_home=stan_home,
-                verbose=verbose,
-                obfuscate_model_name=obfuscate_model_name,
-                build_jobs=build_jobs,
-            )
+            with tempfile.TemporaryDirectory(prefix="pystan-external-") as temp:
+                if external:
+                    user_header = Path(temp) / "external.hpp"
+                    user_header.write_text(
+                        _external.header(external_names, external_key), encoding="utf-8"
+                    )
+                translated = _build.stanc(
+                    file=file,
+                    charset=charset,
+                    model_code=model_code,
+                    model_name=model_name,
+                    include_paths=include_paths,
+                    stanc_options=stanc_options,
+                    user_header=user_header,
+                    cpp_include_paths=cpp_include_paths,
+                    stan_home=stan_home,
+                    verbose=verbose,
+                    obfuscate_model_name=obfuscate_model_name,
+                    build_jobs=build_jobs,
+                )
         else:
             if file is not None or model_code is not None:
                 raise ValueError("Do not supply source and stanc_ret together")
             if stanc_ret.get("stan_version") != _build.STAN_VERSION or stanc_ret.get("status") != 0:
                 raise ValueError("stanc_ret must come from this version of pystan.stanc")
             translated = stanc_ret
+            if tuple(translated.get("external_names", ())) != external_names:
+                raise ValueError("External callbacks must match the model bundle requirements")
+        self._external_names = external_names
         self.model_code = translated["model_code"]
         self.model_name = translated["model_name"]
         self._cppcode = translated["cppcode"]
@@ -276,6 +294,7 @@ class StanModel:
             info=self.build_info,
         )
         self._library = _build.load_library(self.library_path, self._stan_home)
+        _external.register(self.library_path, external, addresses)
         self.build_info["total_seconds"] = time.perf_counter() - started
 
     def save(self, path):
@@ -291,6 +310,7 @@ class StanModel:
             self._stanc_options,
             self.model_name,
             derivatives=getattr(self, "_derivatives", "first"),
+            external_names=getattr(self, "_external_names", ()),
         )
 
     @classmethod
@@ -303,15 +323,19 @@ class StanModel:
         build_profile=None,
         cpu_target=None,
         derivatives=None,
+        external_functions=None,
     ):
         """Compile a trusted portable source bundle or reuse the local cache."""
         from ._bundle import read_bundle
 
         info, files = read_bundle(path)
+        if set(info.get("external_names", ())) != set(external_functions or {}):
+            raise ValueError("External callbacks must match the model bundle requirements")
         root = _build._root_path(stan_home)
         result = _build._translated(
             files, info["user_header"], info["stanc_options"], info["model_name"], root, build_jobs
         )
+        result["external_names"] = info.get("external_names", ())
         return cls(
             stanc_ret=result,
             stan_home=root,
@@ -321,6 +345,7 @@ class StanModel:
             derivatives=derivatives
             if derivatives is not None
             else info.get("derivatives", "first"),
+            external_functions=external_functions,
         )
 
     def get_cppcode(self):
@@ -883,6 +908,10 @@ class StanModel:
         )._attach_library(self._library)
 
     def __getstate__(self):
+        if getattr(self, "_external_names", ()):
+            raise TypeError(
+                "External callbacks cannot be pickled; save a source bundle and register on load"
+            )
         state = self.__dict__.copy()
         state.pop("_library")
         return state
@@ -919,6 +948,8 @@ def stan(
     stanc_options=None,
     user_header=None,
     cpp_include_paths=None,
+    external_functions=None,
+    external_key="",
     **kwargs,
 ):
     """Legacy one-call compile-and-sample helper."""
@@ -939,5 +970,7 @@ def stan(
         stanc_options=stanc_options,
         user_header=user_header,
         cpp_include_paths=cpp_include_paths,
+        external_functions=external_functions,
+        external_key=external_key,
     )
     return model.sampling(data=data, **kwargs)
