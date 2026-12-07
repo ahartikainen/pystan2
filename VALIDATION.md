@@ -79,3 +79,39 @@ The local pybind11/ArviZ versions and NetCDF availability differ from CI;
 use the real CI results for version-specific integration. Portable Windows
 profiles, wheel creation and optional nutpie integration remain unverified.
 The source ZIP format is unchanged and remains for trusted model code only.
+
+## Stan-side performance series (2026-12-08)
+
+Based on the CI-fix source ZIP. This series deliberately changes the default
+legacy extraction to non-permuted, preserves chain/draw axes for `fit[name]`,
+and introduces private C ABI v7. Cached native model libraries are rebuilt by
+content fingerprint. Portable bundles are still source-only.
+
+Locally executed with Python 3.13, GCC, torch-provided pybind11 3.0.1 headers
+(the project pins 3.1.0), and the supplied Ruff 0.17.6 wheel:
+
+- Ruff formatting and linting.
+- Compiled the actual updated pybind11 bridge and independent fixture plugins.
+- 36 passed, 2 skipped, 19 deselected with `pytest -q -m "not native"`.
+- Fixture tests cover non-permuted results, storage views, live partial batches,
+  cancellation, column selection, thread option plumbing, density/gradient
+  buffers and batches, HVP shapes, native generated-quantity batching and
+  scalar native function registration (including rejection of incompatible
+  registrations). Build and Windows-target fixture tests continue to pass.
+- The skipped tests are the legacy ArviZ converter and NetCDF integration.
+- One warning is from ArviZ's small synthetic example.
+
+These are not real Stan performance or inference measurements. The pinned
+CmdStan/Stan Math source tree is unavailable locally. The added real native
+integration tests for reduce_sum, mixed autodiff, column filtering, and scalar
+external function derivatives must pass the Linux/macOS/Windows CI matrix
+before release. No claim is made about measured speedups. The benchmark script
+is provided for real Stan measurements. Native Rust and Numba external
+functions use the C ABI, but their complete Stan integration has not been run
+locally. Higher-order AD is opt-in and not compatible with every Stan model.
+
+Still deferred: lazily built inference services, LTO/PGO, exact third-order
+contractions, a vector/matrix external callback ABI, avoiding computation of
+omitted generated quantities, and thread budgeting for non-sampling services.
+The TBB arenas are a nominal per-chain budget, not a global process cap. No
+unsafe compiler fast-math or new sampler algorithm is enabled by this series.

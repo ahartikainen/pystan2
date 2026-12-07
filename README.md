@@ -673,3 +673,15 @@ are never copied to live batches. An empty list retains diagnostics only.
 This does **not** prevent Stan from computing omitted generated quantities;
 `pars` retains its existing extraction-only meaning. Retain all constrained
 parameters if you intend to run `generate_quantities` from the saved draws.
+
+### Reproducible inference benchmark
+
+Run `python benchmarks/inference.py --profile balanced --cpu-target native
+--derivatives first --jobs auto --output balanced-native.json` (one command).
+The JSON report records first, repeat and different-model compilation times and
+cache flags, density and gradient throughput at identical parameter vectors,
+HVP time, actual sampling time, retained leapfrog counts, draw storage and
+result-access time. Run each profile on the same host and Stan distribution.
+For a genuinely cold common build use a fresh Stan root; the harness never
+deletes caches. The example model does not use `reduce_sum`, so increasing
+threads-per-chain is not expected to accelerate its likelihood.
