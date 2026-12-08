@@ -287,3 +287,43 @@ real Stan integration test was not rerun locally; rerun the native CI matrix.
 The separately supplied derivative benchmark (`paired-Windows-derivatives (1).zip`)
 reports complete execution and passing analytical checks for both workloads,
 confirming the Windows Gaussian GLM compilation fix in that configuration.
+
+## Paired performance analysis and curvature experiments
+
+All eight completed paired Windows reports were inspected; see
+`benchmarks/paired-windows-2026-12-08.md` for source revisions, measured
+ratios, default-setting decisions, and the mathematical and numerical
+limitations. The earlier failed derivative artifact is excluded. No change
+to the established default compilation or sampling settings is warranted.
+
+This revision adds native HVP batches and selected curvature operations,
+parallel exact Hessian columns, and explicit Gaussian QR-compression and
+analytic mixed-mode user-header experiments. The model-library ABI remains
+unchanged. No automatic rewriting of models or derivative fallback is added.
+The new performance comparison is opt-in.
+
+Executed locally:
+
+- Ruff 0.17.6 format/check passed.
+- Compiled the modified native bridge with GCC and locally available
+  pybind11 3.0.1 headers; the project continues to pin 3.1.0.
+- `PYSTAN_TEST_EIGEN=... python -m pytest -q -m 'not native'`: 69 passed,
+  2 skipped, 31 deselected in 45.89 seconds. One existing ArviZ warning
+  concerns synthetic draw/chain dimensions.
+- Compiled ABI fixtures exercise native HVP batches and selected columns,
+  repeated/empty indices, zero directions, exact derivative capability checks,
+  parallel ordering and agreement with scalar paths.
+- Standalone C++ fixture using Eigen and an AD test double passes both
+  first-order and mixed-mode builds, including nonlinear tangent operands.
+  This is not a compilation or execution against real Stan Math.
+- Python benchmark fixtures independently validate QR decomposition,
+  rank-deficient/square/tall designs, nonconstant curvature and error checks.
+
+Pending: the 31 real-Stan native tests, including the specialized Stan models
+and higher-order external-function chain rule, require the pinned toolchain
+in CI. The new curvature performance comparison has not yet been run against
+real Stan; no speedup is claimed. The specialized header is experimental,
+limited to a fixed-unit-scale Gaussian likelihood with data-only X and y,
+and does not support third derivatives. The generic single-HVP path remains
+unchanged. Parallel contexts may consume substantially more memory. Numerical
+error checks are empirical and are not formal floating-point bounds.
