@@ -192,3 +192,55 @@ per-configuration upstream dependency cache. Separate service variants can
 consume additional disk/RAM if many methods are used. PGO, model-specialized
 services, lower-level gradient API optimizations and other deferred features
 remain outside this series.
+
+## Paired performance and default-build update (2026-12-08)
+
+Baseline: `pystan2-2.2026.12.5-lazy-lto.zip` with both commits from
+`pystan2-ci-lld-benchmark-branches.patch` applied. All ten previously supplied
+performance artifacts were reread; their selected cold-build and analytical
+checks passed. The new defaults are based on the observed eager versus NUTS
+build timings, not on a claim that LTO or native targeting is faster.
+
+This update changes the default initial service to NUTS (other services are
+loaded/built on demand), aligns CLI build-job defaults with the existing
+memory-aware Python auto setting, records actual compiler task durations,
+adds paired benchmarks with isolated build trees, and adds optional parallel
+density batches through independent native model contexts. The private
+native ABI and Stan sampling algorithm are unchanged. The Make recipe change
+changes the common source hash, so previously cached common/model artifacts
+will be rebuilt. No new runtime dependencies are introduced.
+
+Executed locally:
+
+- Ruff 0.17.6 from the supplied Linux wheel: formatting and linting passed.
+- Compiled the unchanged pybind11 bridge with GCC and locally available
+  pybind11 3.0.1 headers (the project continues to pin 3.1.0).
+- `python -m pytest -q -m 'not native'`: 56 passed, 2 skipped, 27 deselected
+  in 39.46 seconds. The skips are the optional analysis integration tests;
+  the one warning concerns synthetic draw/chain dimensions.
+- GCC/Clang Make fixtures cover actual command timings, PCH on/off, LTO,
+  lazy/eager/default variants, model reuse, and absence of stale timing data.
+- Windows-target native command/COFF fixtures and the compiled density bridge
+  passed; parallel batches preserve row order and match serial evaluation.
+- Paired-harness tests use independent source-directory copies and an
+  analytical Gaussian fixture, check repetition floors, matched results,
+  HVP and Hessian methods, parallel worker budgets, and detection of a wrong
+  gradient. Workflow YAML parsed, and the branch planner was exercised for
+  all comparisons, a single push-triggered comparison, and manual dispatch.
+
+Not yet verified: the pinned Stan source and actual Windows/macOS compiler
+runtimes are unavailable locally. All 27 real-Stan tests, including the new
+benchmark model sources, default NUTS/deferred optimizer test, and parallel
+native density batches, must run in CI. The eight paired benchmark comparisons
+have not been run on real Stan here, so no new throughput or speedup numbers
+are claimed. Same-runner comparisons still have scheduling noise. Native
+threading and parallel batch execution require thread-safe user functions;
+multiple bound contexts duplicate model data, and nested model-level
+parallelism may oversubscribe. Windows task timings include actual dependency
+commands; Unix times the PyStan Make recipes and not upstream dependency
+recipes individually. Optional portable Windows profiles remain unverified.
+
+Still deferred: suppress computation (rather than storage) of unwanted
+Stan generated quantities, contracted third derivatives, further native
+buffer optimizations, and persistent batch thread pools. Large benchmark
+workloads are opt-in.
