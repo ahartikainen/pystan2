@@ -98,6 +98,10 @@ class Result:
         """Scalar column order of history_array, or an empty tuple."""
         return ()
 
+    @property
+    def _history_width(self):
+        return len(self.history_columns)
+
     def _set_history(self, values):
         if values is None:
             return
@@ -105,8 +109,8 @@ class Result:
         if (
             raw.dtype != np.float64
             or raw.ndim != 2
-            or raw.shape[1] != len(self.history_columns)
-            or not self.history_columns
+            or raw.shape[1] != self._history_width
+            or not self._history_width
         ):
             raise ValueError("Invalid native inference history shape or dtype")
         if self.method == "optimize" and (
@@ -122,6 +126,18 @@ class Result:
                 or np.any(np.diff(iteration) <= 0)
             ):
                 raise ValueError("Invalid ADVI diagnostic iteration coordinates")
+        if self.method == "pathfinder":
+            iteration = raw[:, 0]
+            if (
+                not len(iteration)
+                or iteration[0] != 0
+                or not np.isfinite(iteration).all()
+                or np.any(iteration != np.floor(iteration))
+                or np.any(np.diff(iteration) < 0)
+            ):
+                raise ValueError("Invalid Pathfinder diagnostic iteration coordinates")
+        if self.method == "laplace" and len(raw) != 1:
+            raise ValueError("Laplace diagnostics require exactly one record")
         raw.setflags(write=False)
         self._history = raw
 

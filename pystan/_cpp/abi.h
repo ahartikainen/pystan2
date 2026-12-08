@@ -12,7 +12,7 @@
 #endif
 
 // No C++ ownership, STL objects, exceptions, or Python objects cross this ABI.
-#define PS_ABI_VERSION 11
+#define PS_ABI_VERSION 12
 // Optional per-chain profiling; owned by the caller for the duration of ps_run.
 struct ps_profile {
   double construction_seconds, service_seconds, initialization_seconds, warmup_seconds,
@@ -40,7 +40,7 @@ struct ps_options {
   int32_t metric; // 0 diagonal, 1 unit, 2 dense
   const char* inverse_metric_json; // optional Stan metric context
   ps_tuning* tuning; // optional structured adaptation output
-  ps_history_fn history; // optional optimizer rows or ADVI diagnostic rows
+  ps_history_fn history; // optional method-specific numerical rows
   void* history_arg;
 };
 // 0 = NUTS, 1 = fixed parameter, 2 = LBFGS, 3 = BFGS, 4 = Newton,

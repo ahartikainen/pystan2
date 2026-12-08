@@ -1,5 +1,6 @@
 // GPL-3.0-only. Small pybind11 bridge, intentionally independent of Stan headers.
 #include "abi.h"
+#include "history_layout.hpp"
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
 #include <atomic>
@@ -455,6 +456,10 @@ class Library {
         if (o.iterations < 1 || o.eval_elbo < 1)
           throw py::value_error("ADVI history requires positive iteration and ELBO evaluation limits");
         history.configure(3, static_cast<size_t>(o.iterations / o.eval_elbo));
+      } else if (o.algorithm == 7 || o.algorithm == 8) {
+        if (o.algorithm == 8 && o.iterations < 1)
+          throw py::value_error("Pathfinder history requires a positive iteration limit");
+        // Width is derived from the constructed native model below.
       } else {
         throw py::value_error("History capture is not supported by this service");
       }
@@ -481,6 +486,11 @@ class Library {
       auto start = profile ? Clock::now() : Clock::time_point{};
       auto m = model(data, o.seed);
       auto ready = profile ? Clock::now() : Clock::time_point{};
+      if (save_history && o.algorithm == 7)
+        history.configure(ps::laplace_history_width(num_params_(m.get())), 1);
+      if (save_history && o.algorithm == 8)
+        history.configure(ps::pathfinder_history_width(num_params_(m.get())),
+                          static_cast<size_t>(o.iterations) + 2);
       if (return_tuning && o.adapt) {
         const auto n = num_params_(m.get());
         if (o.metric == 2 && n && n > std::numeric_limits<size_t>::max() / n)

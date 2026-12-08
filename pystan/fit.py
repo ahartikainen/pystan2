@@ -796,9 +796,51 @@ class StanVariational(StanFit):
 class StanLaplace(StanFit):
     """Draws from the Gaussian Laplace approximation."""
 
+    _history_group = "laplace_diagnostics"
+
+    @property
+    def history_parameter_names(self):
+        """Native unconstrained coordinate names for the captured derivatives."""
+        return getattr(self, "_history_param_names", ())
+
+    @property
+    def _history_width(self):
+        return (len(self.history_parameter_names) + 1) ** 2 if self.history_parameter_names else 0
+
+    @property
+    def history_columns(self):
+        from ._history import laplace_columns
+
+        return (
+            laplace_columns(len(self.history_parameter_names))
+            if self.history_parameter_names
+            else ()
+        )
+
+    @property
+    def laplace_diagnostics(self):
+        """Mode, log density, gradient and Hessian computed by the native service."""
+        return self.history
+
 
 class StanPathfinder(StanFit):
     """Approximate draws from a single Pathfinder path."""
+
+    _history_group = "pathfinder_history"
+
+    @property
+    def history_parameter_names(self):
+        return getattr(self, "_history_param_names", ())
+
+    @property
+    def history_columns(self):
+        from ._history import pathfinder_columns
+
+        return (
+            pathfinder_columns(len(self.history_parameter_names))
+            if self.history_parameter_names
+            else ()
+        )
 
 
 class StanGeneratedQuantities(StanFit):

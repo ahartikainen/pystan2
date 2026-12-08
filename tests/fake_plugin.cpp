@@ -6,6 +6,7 @@
 #include <chrono>
 #include <thread>
 #include <vector>
+#include <limits>
 extern "C" int ps_abi_version() noexcept { return PS_ABI_VERSION; }
 extern "C" void* ps_create(const char*, uint32_t, char*, size_t) noexcept { return new int(0); }
 extern "C" void ps_destroy(void* p) noexcept { delete static_cast<int*>(p); }
@@ -32,6 +33,14 @@ extern "C" int ps_run(void*, const char*, const ps_options* o, double* out, size
         if (o->history(o->history_arg, row, 3)) return 1;
         if (o->seed == 991) std::this_thread::sleep_for(std::chrono::milliseconds(125));
       }
+    } else if (o->algorithm == 7) {
+      double row[] = {-1.25, 2.0, -0.5, -4.0};
+      if (o->history(o->history_arg, row, 4)) return 1;
+    } else if (o->algorithm == 8) {
+      const double nan = std::numeric_limits<double>::quiet_NaN();
+      double initial[] = {0, nan, nan, nan, nan, nan, 2.0, -0.5, nan, nan};
+      double step[] = {1, 1, 1, 1, 0.125, 1, 2.0, -0.5, 1.0, 0.25};
+      if (o->history(o->history_arg, initial, 10) || o->history(o->history_arg, step, 10)) return 1;
     }
   }
   if (o->tuning) {

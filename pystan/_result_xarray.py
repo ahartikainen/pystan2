@@ -107,6 +107,46 @@ def history_dataset(fit, *, coords=None, dims=None):
         ds.attrs["description"] = (
             "Native optimizer states, including initialization and the final point"
         )
+    elif fit.method == "pathfinder":
+        from ._history import PATHFINDER_SCALARS, PATHFINDER_VECTORS
+
+        names = fit.history_parameter_names
+        n = len(names)
+        values = {key: ("record", raw[:, j]) for j, key in enumerate(PATHFINDER_SCALARS) if j}
+        values.update(
+            {
+                key: (("record", "unconstrained_parameter"), raw[:, 6 + j * n : 6 + (j + 1) * n])
+                for j, key in enumerate(PATHFINDER_VECTORS)
+            }
+        )
+        ds = xr.Dataset(
+            values,
+            coords={
+                "record": np.arange(len(raw)),
+                "iteration": ("record", raw[:, 0].astype(np.int64)),
+                "unconstrained_parameter": list(names),
+            },
+            attrs={
+                "description": "Native Pathfinder records; missing fields are NaN. Gradients and positions are as emitted by Stan, not necessarily the accepted current state."
+            },
+        )
+    elif fit.method == "laplace":
+        names = list(fit.history_parameter_names)
+        n = len(names)
+        row = raw[0]
+        ds = xr.Dataset(
+            {
+                "lp_mode": row[0],
+                "mode": ("unconstrained_parameter", row[1 : 1 + n]),
+                "gradient": ("unconstrained_parameter", row[1 + n : 1 + 2 * n]),
+                "hessian": (
+                    ("unconstrained_parameter", "unconstrained_parameter2"),
+                    row[1 + 2 * n :].reshape(n, n),
+                ),
+            },
+            coords={"unconstrained_parameter": names, "unconstrained_parameter2": names},
+            attrs={"description": "Native Laplace derivatives on the unconstrained scale"},
+        )
     else:
         ds = xr.Dataset(
             {"elapsed_seconds": ("iteration", raw[:, 1]), "elbo": ("iteration", raw[:, 2])},

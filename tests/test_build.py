@@ -191,14 +191,22 @@ extern "C" __attribute__((visibility("default"))) int answer() {
     os.name == "nt", reason="POSIX compiler fixture; native Windows tests run in CI"
 )
 def test_pathfinder_diagnostic_overloads(tmp_path, compiler_name):
-    """Compile the actual adapter with a Darwin-like integer overload set."""
+    """Compile and execute the real adapters with small structured-writer stand-ins."""
     compiler = shutil.which(compiler_name)
     if compiler is None:
         pytest.skip(f"{compiler_name} is unavailable")
-    # The fixture deliberately models uint64_t as unsigned long long rather
-    # than unsigned long, so it reproduces the macOS ambiguity on Linux too.
     headers = {
-        "stan/model/model_header.hpp": "#pragma once\nnamespace stan::model {struct model_base {};}",
+        "stan/model/model_header.hpp": """
+#pragma once
+#include <cstddef>
+namespace Eigen { struct VectorXd; }
+namespace stan::model {
+struct model_base {
+  size_t num_params_r() { return 2; }
+  template<class C> void transform_inits(C&, Eigen::VectorXd&, void*) {}
+};
+}
+""",
         "stan/io/var_context.hpp": "#pragma once\nnamespace stan::io {struct var_context {};}",
         **{
             f"stan/callbacks/{name}.hpp": f"#pragma once\nnamespace stan::callbacks {{struct {name} {{}};}}"
@@ -207,15 +215,36 @@ def test_pathfinder_diagnostic_overloads(tmp_path, compiler_name):
         "stan/callbacks/structured_writer.hpp": """
 #pragma once
 #include <string>
+#include <vector>
+#include <cstdint>
+namespace Eigen {
+struct VectorXd {
+  std::vector<double> v;
+  explicit VectorXd(size_t n) : v(n, 2.) {}
+  size_t size() const { return v.size(); }
+  const double* data() const { return v.data(); }
+};
+struct MatrixXd {
+  size_t rows() const { return 2; }
+  size_t cols() const { return 2; }
+  double operator()(size_t i, size_t j) const { return 10*i+j; }
+};
+}
 namespace stan::callbacks {
 struct structured_writer {
   virtual ~structured_writer() = default;
+  virtual void begin_record() {}
+  virtual void begin_record(const std::string&) {}
+  virtual void end_record() {}
   virtual void write(const std::string&, bool) {}
   virtual void write(const std::string&, int) {}
-  virtual void write(const std::string&, unsigned int) {}
-  virtual void write(const std::string&, unsigned long long) {}
+  virtual void write(const std::string&, uint32_t) {}
+  virtual void write(const std::string&, uint64_t) {}
+  virtual void write(const std::string&, long long) {}
   virtual void write(const std::string&, double) {}
   virtual void write(const std::string&, const std::string&) {}
+  virtual void write(const std::string&, const Eigen::VectorXd&) {}
+  virtual void write(const std::string&, const Eigen::MatrixXd&) {}
 };
 }
 """,
@@ -226,12 +255,44 @@ namespace stan::services::pathfinder {
 template <class M, class C, class I, class L, class W, class D>
 int pathfinder_lbfgs_single(M&, C&, unsigned, unsigned, double, int,
     double, double, double, double, double, double, int, int, int,
-    bool, int, I&, L&, W&, W&, D& diagnostics, bool) {
-  diagnostics.write("iter", 1L);
+    bool save, int, I&, L&, W&, W&, D& diagnostics, bool) {
+  if (!save) return 0;
+  Eigen::VectorXd v(2);
+  diagnostics.begin_record();
+  diagnostics.begin_record("0");
+  diagnostics.write("iter", 0L);
+  diagnostics.write("unconstrained_parameters", v);
+  diagnostics.write("grads", v);
+  diagnostics.end_record();
+  diagnostics.begin_record("1");
+  diagnostics.write("iter", 1U);
   diagnostics.write("history_size", 5UL);
-  diagnostics.write("iter", 2U);
-  diagnostics.write("lp", 0.5);
+  diagnostics.write("lbfgs_success", true);
+  diagnostics.write("pathfinder_success", true);
+  diagnostics.write("logDetCholHk", 0.125);
+  diagnostics.write("full", false);
+  diagnostics.write("x_center", v);
+  diagnostics.write("alpha", v);
+  diagnostics.write("L_approx", Eigen::MatrixXd{});
   diagnostics.write("message", std::string("test"));
+  diagnostics.end_record();
+  diagnostics.end_record();
+  return 0;
+}
+}
+""",
+        "stan/services/optimize/laplace_sample.hpp": """
+#pragma once
+#include <stan/callbacks/structured_writer.hpp>
+namespace stan::services {
+template <bool J, class M, class I, class L, class W>
+int laplace_sample(M&, const Eigen::VectorXd& theta, int, bool, unsigned,
+  int, I&, L&, W&, stan::callbacks::structured_writer& d) {
+  d.begin_record();
+  d.write("lp_mode", -1.25);
+  d.write("gradient", theta);
+  d.write("Hessian", Eigen::MatrixXd{});
+  d.end_record();
   return 0;
 }
 }
@@ -241,17 +302,57 @@ int pathfinder_lbfgs_single(M&, C&, unsigned, unsigned, double, int,
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
+    main = tmp_path / "main.cpp"
+    main.write_text(
+        """
+#include "service_common.hpp"
+#include <cmath>
+#include <cassert>
+#include <vector>
+using Rows = std::vector<std::vector<double>>;
+int append(void* arg, const double* values, size_t n) {
+  static_cast<Rows*>(arg)->emplace_back(values, values+n);
+  return 0;
+}
+int main() {
+  ps::Model m; ps::Context ctx; ps::Interrupt i; ps::Logger l; ps::Writer w;
+  Rows rows; ps_options o{};
+  o.history = append; o.history_arg = &rows;
+  assert(ps::pathfinder(m, ctx, o, i, l, w, w) == 0);
+  assert(rows.size() == 2 && rows[0].size() == 14);
+  assert(rows[0][0] == 0 && std::isnan(rows[0][1]) && rows[0][6] == 2);
+  assert(rows[1][0] == 1 && rows[1][1] == 5 && rows[1][2] == 1 && rows[1][4] == 0.125);
+  assert(rows[1][5] == 0 && std::isnan(rows[1][6]) && rows[1][10] == 2);
+  rows.clear();
+  assert(ps::laplace(m, ctx, o, i, l, w) == 0);
+  assert(rows.size() == 1 && rows[0] == std::vector<double>({-1.25,2,2,2,2,0,1,10,11}));
+  o.history = nullptr;
+  rows.clear();
+  assert(ps::pathfinder(m, ctx, o, i, l, w, w) == 0);
+  assert(ps::laplace(m, ctx, o, i, l, w) == 0);
+  assert(rows.empty());
+}
+""",
+        encoding="utf-8",
+    )
+    executable = tmp_path / "diagnostics"
     subprocess.run(
         [
             compiler,
             "-std=c++17",
-            "-fsyntax-only",
             "-I",
             str(tmp_path),
+            "-I",
+            str(_build._CPP),
+            str(main),
             str(_build._CPP / "pathfinder.cpp"),
+            str(_build._CPP / "laplace.cpp"),
+            "-o",
+            str(executable),
         ],
         check=True,
     )
+    subprocess.run([str(executable)], check=True)
 
 
 def test_job_budget_and_profiles(monkeypatch, tmp_path):

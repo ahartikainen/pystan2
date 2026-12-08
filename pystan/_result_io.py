@@ -14,8 +14,8 @@ from uuid import uuid4
 
 import numpy as np
 
-_SCHEMA = 2
-_READABLE_SCHEMAS = {1, 2}
+_SCHEMA = 3
+_READABLE_SCHEMAS = {1, 2, 3}
 _ARCHIVE = "pystan_archive"
 _FIELDS = (
     "_coords",
@@ -27,6 +27,7 @@ _FIELDS = (
     "_initialization_info",
     "variational_mean",
     "_source_method",
+    "_history_param_names",
 )
 
 

@@ -746,3 +746,23 @@ def test_native_advi_history(models, algorithm):
     )
     assert np.isfinite(fit.history.elbo).all()
     np.testing.assert_array_equal(fit.draws(), plain.draws())
+
+
+@pytest.mark.native
+def test_native_structured_histories(models):
+    model, _ = models
+    data = {"N": 3, "y": [1.0, 1.0, 1.0]}
+    kwargs = dict(num_draws=60, num_elbo_draws=10, seed=31, inits={"mu": -1.5})
+    fit = model.pathfinder(data, save_history=True, **kwargs)
+    plain = model.pathfinder(data, save_history=False, **kwargs)
+    np.testing.assert_array_equal(fit.draws(), plain.draws())
+    assert fit.history.iteration[0] == 0
+    assert fit.history.sizes["record"] >= 2
+    assert np.isfinite(fit.history.center.values[1:]).any()
+    kwargs = dict(mode={"mu": 0.5}, draws=20, seed=42, jacobian=True)
+    laplace = model.laplace_sample(data, save_history=True, **kwargs)
+    plain = model.laplace_sample(data, save_history=False, **kwargs)
+    np.testing.assert_array_equal(laplace.draws(), plain.draws())
+    assert laplace.history.hessian.shape == (1, 1)
+    assert laplace.history.hessian.item() < 0
+    assert laplace.history.mode.item() == 0.5

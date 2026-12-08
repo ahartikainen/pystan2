@@ -111,6 +111,12 @@ def result(request):
             "empty": np.array([]),
             "hidden": 2.0,
         }
+    if cls is StanLaplace:
+        fit._history_param_names = ("x", "matrix.1.1")
+        fit._set_history(np.array([[-1.25, 2.0, 3.0, -0.1, 0.2, -2.0, 0.3, 0.3, -4.0]]))
+    if cls is StanPathfinder:
+        fit._history_param_names = ("x", "matrix.1.1")
+        fit._set_history(np.array([[0.0] + [np.nan] * 13, [1.0] + list(np.arange(13.0))]))
     if cls is StanGeneratedQuantities:
         fit._source_method = "laplace"
     fit._inference_settings = {"thin": 3, "setting": [1, 2]}

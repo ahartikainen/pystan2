@@ -1192,7 +1192,7 @@ A result archive contains both ordinary labeled analysis groups and a private
 and a versioned UTF-8 metadata manifest. This guarantees reconstruction of
 hidden legacy-selected variables, native diagnostic columns, parameter ordering,
 coordinates, messages, tuning, numerical histories and metadata without pickles or a compiled model.
-The archive schema is now 2; schema-1 result archives remain readable.
+The archive schema is now 3; schema-1 and schema-2 result archives remain readable.
 **Storage trade-off:** the archive duplicates model draw values in the analysis
 and native groups, so it can require roughly twice the uncompressed draw storage.
 For analysis-only output, use `fit.to_datatree().to_netcdf(...)` or
@@ -1229,8 +1229,8 @@ The MCMC metrics `last_saved_acceptance`, `last_saved_leapfrog` and
 are not all-iteration or posterior-only diagnostics when thinning is active.
 Non-MCMC services support a `threads` budget and indeterminate progress with
 native interrupt counts and saved row counts; they do not expose reliable
-optimizer iteration percentages or live ELBO traces yet. Completed histories
-are available through the result API described above. ADVI's saved row count
+optimizer iteration percentages. Optimization and ADVI history metrics and
+optional live traces are available through the history API. ADVI's saved row count
 includes the reported variational center. The synchronous Rich and tqdm
 renderers are monitors, not interactive sampler controls. The HTML renderer
 is tested using real Jupyter kernel display
@@ -1238,8 +1238,8 @@ messages; actual notebook frontend rendering and the optional widget frontend
 remain separate validation tasks.
 
 CmdStan CSV import/export, PyStan3 adapters, parallel restart collections,
-Pathfinder/Laplace internal histories, live optimizer/VI traces, disk-backed streaming, and native
-session/checkpoint restoration remain planned. The result interfaces in this
+full Pathfinder and ADVI internal-state instrumentation, disk-backed streaming,
+and native session/checkpoint restoration remain planned. The result interfaces in this
 revision are their shared foundation, not a claim that those features exist.
 
 
@@ -1388,3 +1388,38 @@ raise request cooperative cancellation and propagate the original error.
 The notebook retains only the configured tail of a scalar trace, but the
 returned result retains the entire history. Use scalar native column names
 such as `mu`, `beta.1`, `lp__` or `elbo`.
+
+### Native Pathfinder and Laplace diagnostics
+
+```python
+pf = model.pathfinder(data, save_history=True, seed=42)
+pf.history  # Dataset, with record and unconstrained_parameter coordinates
+pf.history.center.plot()
+model.notebook(data, method="pathfinder", trace="log_det_chol_hk")
+
+lap = model.laplace_sample(data, mode=opt, save_history=True, seed=42)
+lap.laplace_diagnostics  # same Dataset as lap.history
+lap.history.hessian
+lap.history.gradient
+```
+
+Both options are opt-in. Pathfinder retains the initial and subsequent native
+structured records: iteration, history size, LBFGS and approximation success,
+log determinant of the Cholesky factor, full/sparse flag, and four vectors
+(previous unconstrained position, Stan's raw `grads` vector, approximation
+center and diagonal alpha). A `record` axis preserves native record order;
+`iteration` may repeat if a failed attempt is recorded. Fields not emitted by
+Stan are NaN. Raw positions and gradients are not necessarily the accepted
+current iterate. Variable-sized `L_approx`/`Qk` matrices, messages and the
+per-iteration ELBO are **not** captured. Stan 2.40's structured callback does not
+publish the ELBO. We do not reconstruct it from rounded console output.
+Pathfinder supports `on_history` and live scalar traces, including e.g.
+`center.1` (one-based unconstrained coordinate index).
+
+Laplace retains the unconstrained mode, `lp_mode`, gradient and full Hessian
+already computed by Stan's Laplace service. No derivative is recomputed;
+the Hessian is of the log density using the service's Jacobian setting, not
+its negative inverse. It is a dense O(P^2) result and may be large. The
+structured capture does not add model evaluations or change inference RNG
+consumption. Histories are separate DataTree groups and are restored by
+`load_fit`. Archive schema 3 reads schema 1 and 2 as well.

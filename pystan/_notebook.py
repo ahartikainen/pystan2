@@ -25,7 +25,7 @@ _METHODS = {
     "pathfinder": (("max_lbfgs_iters", "Iterations", 1000, 1), ("num_draws", "Draws", 1000, 1)),
 }
 _ALIASES = {"mcmc": "sample", "vi": "variational", "laplace": "laplace_sample"}
-_HISTORY_METHODS = {"optimize", "variational"}
+_HISTORY_METHODS = {"optimize", "variational", "pathfinder"}
 _TRACE_METHODS = {"sample", *_HISTORY_METHODS}
 _COLORS = ("#0072b2", "#e69f00", "#009e73", "#cc79a7", "#56b4e9", "#d55e00")
 
@@ -57,7 +57,7 @@ def _normalize(method, options):
     if options.get("on_draws") is not None and not callable(options["on_draws"]):
         raise TypeError("on_draws must be callable")
     if method not in _HISTORY_METHODS and "on_history" in options:
-        raise ValueError("Live history batches are available for optimization and ADVI")
+        raise ValueError("Live history batches are available for optimization, ADVI and Pathfinder")
     if options.get("on_history") is not None and not callable(options["on_history"]):
         raise TypeError("on_history must be callable")
     return method, options
@@ -136,7 +136,7 @@ class _Job:
                 self._missing = True
             return
         rows = batch.values[-self.trace_points :]
-        if self.method == "variational":
+        if self.method in {"variational", "pathfinder"}:
             indices = rows[:, batch.columns.index("iteration")].astype(np.int64)
         else:
             indices = range(batch.stop - len(rows), batch.stop)
@@ -191,6 +191,8 @@ def _trace_html(name, tails, missing, *, method="sample"):
         if method == "optimize"
         else "ELBO evaluations"
         if method == "variational"
+        else "Pathfinder diagnostic records"
+        if method == "pathfinder"
         else "saved posterior rows"
     )
     axis = "Iteration" if is_history else "Saved draw"
@@ -291,7 +293,7 @@ class NotebookInference:
         if trace is not None and (not isinstance(trace, str) or not trace):
             raise ValueError("trace must be a nonempty scalar column name or None")
         if self.method not in _TRACE_METHODS and trace is not None:
-            raise ValueError("Live traces require sampling, optimization or ADVI")
+            raise ValueError("Live traces require sampling, optimization, ADVI or Pathfinder")
         self.result = None
         self.error = None
         self.state = "idle"
@@ -378,7 +380,7 @@ class NotebookInference:
             raise RuntimeError("Start the dashboard in a running Jupyter asyncio kernel") from exc
         trace = self.trace_field.value.strip() or None
         if self.method not in _TRACE_METHODS and trace:
-            raise ValueError("Live traces require sampling, optimization or ADVI")
+            raise ValueError("Live traces require sampling, optimization, ADVI or Pathfinder")
         job = _Job(
             loop,
             getattr(self._model, self.method),

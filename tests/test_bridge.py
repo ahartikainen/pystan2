@@ -643,3 +643,44 @@ def test_history_callback_exception(fake_model):
 
     with pytest.raises(ValueError, match="history consumer failed"):
         fake_model.vi(iter=21, eval_elbo=10, draws=2, on_history=fail, seed=991)
+
+
+@pytest.mark.bridge
+def test_pathfinder_history(fake_model):
+    from pystan._result_io import archive_tree, from_archive_tree
+
+    batches = []
+    fit = fake_model.pathfinder(num_draws=4, num_elbo_draws=2, seed=3, on_history=batches.append)
+    plain = fake_model.pathfinder(num_draws=4, num_elbo_draws=2, seed=3)
+    np.testing.assert_array_equal(fit.draws(), plain.draws())
+    assert plain.history is None
+    assert fit.history_parameter_names == ("x",)
+    assert fit.history_array.shape == (2, 10)
+    np.testing.assert_array_equal(np.concatenate([b.values for b in batches]), fit.history_array)
+    assert batches[0].columns == fit.history_columns
+    assert fit.history.iteration.values.tolist() == [0, 1]
+    assert np.isnan(fit.history.pathfinder_success[0])
+    assert fit.history.center[1, 0].item() == 1.0
+    assert "pathfinder_history" in fit.to_datatree().children
+    restored = from_archive_tree(archive_tree(fit))
+    np.testing.assert_array_equal(restored.history_array, fit.history_array)
+    assert restored.history_parameter_names == fit.history_parameter_names
+
+
+@pytest.mark.bridge
+def test_laplace_diagnostics(fake_model):
+    from pystan._result_io import archive_tree, from_archive_tree
+
+    fit = fake_model.laplace_sample(mode={"x": 2.0}, draws=4, seed=3, save_history=True)
+    plain = fake_model.laplace_sample(mode={"x": 2.0}, draws=4, seed=3)
+    np.testing.assert_array_equal(fit.draws(), plain.draws())
+    assert plain.history is None
+    assert fit.history_columns == ("lp_mode", "mode.1", "gradient.1", "hessian.1.1")
+    assert fit.laplace_diagnostics.hessian.values.tolist() == [[-4.0]]
+    assert fit.history.gradient.values.tolist() == [-0.5]
+    assert fit.history.lp_mode.item() == -1.25
+    assert fit.history.mode.values.tolist() == [2.0]
+    assert "laplace_diagnostics" in fit.to_datatree().children
+    restored = from_archive_tree(archive_tree(fit))
+    np.testing.assert_array_equal(restored.history_array, fit.history_array)
+    assert restored.history_parameter_names == fit.history_parameter_names

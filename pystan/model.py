@@ -1058,13 +1058,18 @@ class StanModel:
         counter = native.Progress() if reporter.enabled or on_history is not None else None
         offset = 0
         last_metrics = {}
-        history_columns = (
-            layout.columns if algorithm <= 4 else ("iteration", "elapsed_seconds", "elbo")
-        )
+        if algorithm == 8 and save_history:
+            from ._history import pathfinder_columns
+
+            history_columns = pathfinder_columns(nparams)
+        else:
+            history_columns = (
+                layout.columns if algorithm <= 4 else ("iteration", "elapsed_seconds", "elbo")
+            )
 
         def publish_history():
             nonlocal offset, last_metrics
-            if not save_history or counter is None:
+            if not save_history or counter is None or algorithm == 7:
                 return
             batch = counter.history_since(offset)
             if not len(batch):
@@ -1074,6 +1079,8 @@ class StanModel:
                 last_metrics = {"history_rows": stop, "lp": float(batch[-1, 0])}
             elif algorithm in {5, 6}:
                 last_metrics = {"iteration": int(batch[-1, 0]), "elbo": float(batch[-1, 2])}
+            elif algorithm == 8:
+                last_metrics = {"iteration": int(batch[-1, 0]), "history_rows": stop}
             if on_history is not None:
                 batch.setflags(write=False)
                 on_history(HistoryBatch(1, service, offset, stop, history_columns, batch))
@@ -1240,11 +1247,15 @@ class StanModel:
             messages=[messages],
             method=method,
         )
-        param_layout, _ = _Layout.from_metadata(metadata, (), parameters_only=True)
+        param_layout, nparams = _Layout.from_metadata(metadata, (), parameters_only=True)
         fit._parameter_names = tuple(param_layout.variables)
         if drop_first:
             fit.variational_mean = {n: layout.variable(n, raw)[0, 0] for n in layout.variables}
         if history is not None:
+            if method in {"laplace", "pathfinder"}:
+                from ._history import parameter_names
+
+                fit._history_param_names = parameter_names(metadata, nparams)
             fit._set_history(history)
         return fit._attach_library(self._library)
 
@@ -1365,6 +1376,7 @@ class StanModel:
         threads=1,
         progress=False,
         cancel_token=None,
+        save_history=False,
     ):
         """Native Gaussian Laplace approximation around a compatible mode."""
         check_cancel(cancel_token)
@@ -1396,12 +1408,14 @@ class StanModel:
             threads=threads,
             progress=progress,
             cancel_token=cancel_token,
+            save_history=save_history,
         )
         fit = self._service_fit(result, "laplace")
         fit._inference_settings = {
             "jacobian": bool(jacobian),
             "draws": draws,
             "calculate_lp": bool(calculate_lp),
+            "save_history": fit.history_array is not None,
         }
         fit._inference_settings["threads"] = _int(threads, "threads", 1)
         return self._record_result_provenance(fit.set_labels(coords=coords, dims=dims))
@@ -1429,6 +1443,8 @@ class StanModel:
         threads=1,
         progress=False,
         cancel_token=None,
+        save_history=False,
+        on_history=None,
     ):
         """Native single-path Pathfinder (multi-path/PSIS resampling not implemented)."""
         if num_paths != 1:
@@ -1453,6 +1469,8 @@ class StanModel:
             threads=threads,
             progress=progress,
             cancel_token=cancel_token,
+            save_history=save_history,
+            on_history=on_history,
         )
         fit = self._service_fit(result, "pathfinder")
         fit._inference_settings = {
@@ -1462,6 +1480,7 @@ class StanModel:
             "num_elbo_draws": num_elbo_draws,
             "max_lbfgs_iters": max_lbfgs_iters,
             "calculate_lp": bool(calculate_lp),
+            "save_history": fit.history_array is not None,
         }
         fit._inference_settings["threads"] = _int(threads, "threads", 1)
         return self._record_result_provenance(fit.set_labels(coords=coords, dims=dims))
