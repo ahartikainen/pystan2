@@ -40,6 +40,19 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
+      - name: Install matching LLD for Clang ThinLTO
+        if: matrix.os == 'ubuntu-latest' && matrix.compiler == 'clang++'
+        shell: bash
+        run: |
+          major="$(clang++ -dumpversion | cut -d. -f1)"
+          sudo apt-get update
+          sudo apt-get install -y "lld-${major}"
+          linker="$(command -v "ld.lld-${major}")"
+          mkdir -p "$RUNNER_TEMP/pystan-lld"
+          ln -sf "$linker" "$RUNNER_TEMP/pystan-lld/ld.lld"
+          echo "$RUNNER_TEMP/pystan-lld" >> "$GITHUB_PATH"
+          clang++ --version
+          "$linker" --version
       - shell: bash
         run: echo "PYSTAN_STAN_HOME=$RUNNER_TEMP/cmdstan-2.40.0" >> "$GITHUB_ENV"
       - run: python -m pip install -e ".[test,analysis]"
