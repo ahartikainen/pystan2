@@ -384,3 +384,12 @@ def test_default_nuts_and_deferred_optimization(monkeypatch):
     assert model.build_info["service_builds"]["optimize"]["model_object_reused"]
     assert bound.log_prob([0.0]) == lp
     assert result is not None
+
+
+@pytest.mark.parametrize("workload", ["scalar", "vector", "matrix", "threaded"])
+def test_paired_benchmark_models(workload):
+    from benchmarks import paired
+
+    model = StanModel(model_code=paired.model_code(workload), services="lazy", build_jobs=2)
+    data, theta, direction = paired.make_data(20, 3, 3, workload)
+    paired.check_density(model.bind(data, seed=42), data, theta, direction, curvature=False)
