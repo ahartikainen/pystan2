@@ -635,3 +635,23 @@ def test_reuse_native_tuning(metric, inv):
         repeated.draws()[:, :, repeated.column_names.index("stepsize__")],
         np.broadcast_to(fit.step_size[None, :], (5, 2)),
     )
+
+
+@pytest.mark.parametrize("method", ["hessian", "pathfinder"])
+def test_native_approximate_initialization(models, method):
+    model, _ = models
+    fit = model.sample(
+        {"N": 3, "y": [0.1, 0.2, 0.3]},
+        chains=2,
+        iter_warmup=60,
+        iter_sampling=20,
+        metric="diag_e",
+        seed=734,
+        initialization=method,
+        profile=True,
+    )
+    assert fit.initialization_info["method"] == method
+    assert fit.initialization_info["seconds"] >= 0
+    assert fit["mu"].shape == (20, 2)
+    assert np.isfinite(fit.draws()).all()
+    assert fit.tuning.inverse_metric.shape == (2, 1)

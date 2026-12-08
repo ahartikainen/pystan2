@@ -439,6 +439,8 @@ class StanModel:
         inverse_metric=None,
         step_size=None,
         tuning=None,
+        initialization=None,
+        initialization_options=None,
         fixed_param=False,
         init_radius=2.0,
         pars=None,
@@ -476,7 +478,7 @@ class StanModel:
         ids = _chain_ids(chains, chain_ids)
         input_data = _json_mapping(data)
         encoded = _encode(input_data)
-        initial = _inits(inits, ids, _real(init_radius, "init_radius"))
+        init_radius = _real(init_radius, "init_radius")
         if tuning is not None:
             if not isinstance(tuning, SamplingTuning):
                 raise TypeError("tuning must be a SamplingTuning record")
@@ -488,6 +490,22 @@ class StanModel:
         if step_size is not None and control and "stepsize" in control:
             raise ValueError("step_size conflicts with control['stepsize']")
         control_options = _control(control, warmup, metric)
+        initialization_info = None
+        if initialization is not None:
+            if initialization not in {"hessian", "pathfinder"}:
+                raise ValueError("initialization must be hessian or pathfinder")
+            if fixed_param or not control_options["adapt"]:
+                raise ValueError("Approximate initialization requires NUTS warmup and adaptation")
+            if (
+                tuning is not None
+                or inverse_metric is not None
+                or not (inits is None or (isinstance(inits, str) and inits == "random"))
+            ):
+                raise ValueError(
+                    "Approximate initialization cannot be combined with inits, tuning or inverse_metric"
+                )
+        elif initialization_options is not None:
+            raise ValueError("initialization_options requires initialization")
         diagnostics = FIXED_COLUMNS if fixed_param else NUTS_COLUMNS
         library = self._service_library(
             "fixed" if fixed_param else _METRIC_SERVICES[control_options["metric"]]
@@ -510,6 +528,21 @@ class StanModel:
         metric_name = next(
             name for name, code in _METRICS.items() if code == control_options["metric"]
         )
+        if initialization is not None:
+            from ._initialization import prepare_initialization
+
+            init_started = time.perf_counter()
+            inits, inverse_metric, initialization_info = prepare_initialization(
+                self,
+                input_data,
+                seed=seed,
+                chains=chains,
+                metric=metric_name,
+                method=initialization,
+                options=initialization_options,
+            )
+            initialization_info["seconds"] = time.perf_counter() - init_started
+        initial = _inits(inits, ids, init_radius)
         initial_metrics, initial_steps, metric_json = None, None, [None] * chains
         if not fixed_param:
             # Include C++ and user headers, not only the Stan source string.
@@ -693,6 +726,7 @@ class StanModel:
             adaptation=adaptation,
         )._attach_library(library)
         fit._parameter_names = tuple(param_layout.variables)
+        fit._initialization_info = initialization_info
         if not fixed_param:
             fit._tuning = SamplingTuning(
                 metric_name,
@@ -752,6 +786,8 @@ class StanModel:
         inverse_metric = kwargs.pop("inverse_metric", None)
         step_size = kwargs.pop("step_size", None)
         tuning = kwargs.pop("tuning", None)
+        initialization = kwargs.pop("initialization", None)
+        initialization_options = kwargs.pop("initialization_options", None)
         save_transformed = kwargs.pop("save_transformed", True)
         save_generated = kwargs.pop("save_generated", True)
         threads_per_chain = kwargs.pop("threads_per_chain", 1)
@@ -775,6 +811,8 @@ class StanModel:
             inverse_metric=inverse_metric,
             step_size=step_size,
             tuning=tuning,
+            initialization=initialization,
+            initialization_options=initialization_options,
             fixed_param=fixed,
             init_radius=init_radius,
             pars=pars if pars is not None and len(pars) else None,

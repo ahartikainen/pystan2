@@ -307,6 +307,11 @@ class StanFit:
         ]
 
     @property
+    def initialization_info(self):
+        """Approximate initialization diagnostics, or None for ordinary NUTS."""
+        return getattr(self, "_initialization_info", None)
+
+    @property
     def sampling_profile(self):
         """Native per-chain timing report, or None unless profiling was enabled."""
         return getattr(self, "_sampling_profile", None)

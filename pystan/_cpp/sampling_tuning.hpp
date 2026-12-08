@@ -22,14 +22,14 @@ class MetricWriter final : public stan::callbacks::structured_writer {
     }
   }
   void write(const std::string& key, const Eigen::VectorXd& value) override {
-    if (!out_ || key != "inv_metric") return;
+    if (!out_ || key != "inv_metric" || out_->has_metric) return;
     if (static_cast<size_t>(value.size()) != out_->length)
       throw std::runtime_error("Unexpected diagonal inverse metric length");
     for (Eigen::Index i = 0; i < value.size(); ++i) out_->values[i] = value(i);
     out_->has_metric = 1;
   }
   void write(const std::string& key, const Eigen::MatrixXd& value) override {
-    if (!out_ || key != "inv_metric") return;
+    if (!out_ || key != "inv_metric" || out_->has_metric) return;
     if (static_cast<size_t>(value.size()) != out_->length || value.rows() != value.cols())
       throw std::runtime_error("Unexpected dense inverse metric dimensions");
     for (Eigen::Index i = 0; i < value.rows(); ++i)
