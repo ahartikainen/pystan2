@@ -26,7 +26,7 @@ class Fit(Mapping):
         self.num_thin = settings.get("thin", 1)
         self.num_warmup = settings.get("iter_warmup", fit.num_draws_warmup)
         self.num_samples = settings.get("iter_sampling", fit.num_draws_sampling)
-        self.save_warmup = bool(fit.num_draws_warmup)
+        self.save_warmup = settings.get("save_warmup", bool(fit.num_draws_warmup))
 
     def __iter__(self):
         return iter(self.param_names)
@@ -68,6 +68,12 @@ class Fit(Mapping):
         frame.index.name = "draws"
         frame.columns.name = "parameters"
         return frame
+
+    def to_xarray(self, **kwargs):
+        return self.native_fit.to_xarray(**kwargs)
+
+    def to_csv(self, directory, **kwargs):
+        return self.native_fit.to_csv(directory, **kwargs)
 
     def to_datatree(self, **kwargs):
         return self.native_fit.to_datatree(**kwargs)
@@ -165,11 +171,54 @@ class Model:
     def fixed_param(self, *, num_chains=4, **kwargs):
         return self._sample(num_chains, True, kwargs)
 
+    def _inference(self, method, kwargs):
+        options = dict(kwargs)
+        for forbidden in ("data", "random_seed", "seed"):
+            if forbidden in options:
+                raise TypeError(f"{forbidden} is managed by the PyStan 3 model")
+        if "init" in options:
+            if "inits" in options:
+                raise TypeError("Specify init or inits, not both")
+            options["inits"] = options.pop("init")
+        return getattr(self.native_model, method)(self._data, seed=self.random_seed, **options)
+
+    # Extensions to the upstream PyStan 3-style interface return native results.
+    def optimize(self, **kwargs):
+        return self._inference("optimize", kwargs)
+
+    def variational(self, **kwargs):
+        return self._inference("vi", kwargs)
+
+    vi = variational
+
+    def pathfinder(self, **kwargs):
+        return self._inference("pathfinder", kwargs)
+
+    def laplace_sample(self, **kwargs):
+        return self._inference("laplace_sample", kwargs)
+
+    def generate_quantities(self, *, previous_fit, **kwargs):
+        if isinstance(previous_fit, Fit):
+            previous_fit = previous_fit.native_fit
+        return self._inference("generate_quantities", {**kwargs, "previous_fit": previous_fit})
+
+    def session(self, **kwargs):
+        return self._inference("session", kwargs)
+
+    def notebook(self, **kwargs):
+        return self._inference("notebook", kwargs)
+
+    def save(self, path):
+        """Save the portable source model; provide data again when loading."""
+        return self.native_model.save(path)
+
     def log_prob(self, unconstrained_parameters, adjust_transform=True):
         return self._bound.log_prob(unconstrained_parameters, jacobian=adjust_transform)
 
-    def grad_log_prob(self, unconstrained_parameters):
-        return self._bound.log_density_gradient(unconstrained_parameters)[1]
+    def grad_log_prob(self, unconstrained_parameters, adjust_transform=True):
+        return self._bound.log_density_gradient(
+            unconstrained_parameters, jacobian=adjust_transform
+        )[1]
 
     def unconstrain_pars(self, constrained_parameters):
         return self._bound.unconstrain_array(constrained_parameters)
@@ -187,3 +236,17 @@ class Model:
 def build(program_code, data=None, random_seed=None, **build_options):
     """Compile a model and bind its data, using the existing native cache."""
     return Model(StanModel(model_code=program_code, **build_options), data, random_seed)
+
+
+def load_model(path, data=None, random_seed=None, **build_options):
+    """Load a portable model bundle and bind data."""
+    return Model(StanModel.load(path, **build_options), data, random_seed)
+
+
+def load_fit(path, **kwargs):
+    """Restore sampling adapter results; leave other result types native."""
+    from ._result_io import load_fit as restore
+    from .fit import StanFixedParam, StanMCMC
+
+    fit = restore(path, **kwargs)
+    return Fit(fit) if isinstance(fit, (StanMCMC, StanFixedParam)) else fit

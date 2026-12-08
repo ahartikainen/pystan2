@@ -96,3 +96,17 @@ def test_external_cmdstan_csv(tmp_path):
     second.write_text(second.read_text().replace("-4,1,1,1,1,0,1,4,5\n", ""))
     with pytest.raises(ValueError, match="Draw count"):
         load_csv([first, second])
+
+
+def test_optimizer_missing_termination_code(tmp_path):
+    path = tmp_path / "old.csv"
+    path.write_text("# method = optimize\n# algorithm = lbfgs\nlp__,x\n-1,2\n")
+    fit = load_csv(path)
+    assert fit.termination_code is None
+    assert fit.converged is None
+    assert fit.parameter_names is None
+    with pytest.raises(ValueError, match="parameter block"):
+        fit.create_inits()
+    fit = load_csv(path, parameter_names=["x"])
+    assert fit.create_inits() == {"x": 2.0}
+    assert load_csv(fit.to_csv(tmp_path / "out")).converged is None

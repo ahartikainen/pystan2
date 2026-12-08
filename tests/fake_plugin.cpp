@@ -52,6 +52,13 @@ extern "C" int ps_run(void*, const char*, const ps_options* o, double* out, size
       if (o->history(o->history_arg, initial, 10) || o->history(o->history_arg, step, 10)) return 1;
     }
   }
+  if (o->initial) {
+    for (size_t j = 0; j < o->initial->unconstrained_size; ++j)
+      o->initial->unconstrained[j] = -static_cast<double>(o->chain);
+    for (size_t j = 0; j < o->initial->constrained_size; ++j)
+      o->initial->constrained[j] = -static_cast<double>(o->chain);
+    o->initial->seen = 1;
+  }
   if (o->tuning) {
     o->tuning->stepsize = 0.125;
     o->tuning->has_step = 1;

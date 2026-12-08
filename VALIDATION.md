@@ -574,3 +574,29 @@ Base: recovered `pystan2-2.2026.12.5-ipywidgets-dashboard.zip` (archive commit
 - Complete optimizer/ADVI/Pathfinder internal trajectories, multipath PSIS,
   cross-process exact checkpoints and out-of-core native history storage are
   not part of this update. No WebAssembly changes.
+
+## Public interface completion (2026-12-09)
+
+- Private plugin ABI 14 adds optional accepted initialization vectors. The
+  CPython 3.13/GCC bridge was compiled locally with available pybind11 3.0.1
+  headers, rather than the pinned 3.1.0, and the synthetic plugin was rebuilt.
+  The actual pinned Stan 2.40.0 / Math 5.4.0 sources are unavailable locally.
+  The added native initialization test compares explicit starting values and
+  saved draws with and without capture; it has not been run. In particular,
+  native callback and transform compilation needs CI verification.
+- Added mapping-style result access, NumPy summaries, optional diagnostic
+  backend, explicit historical PyStan 2 defaults, accepted initialization,
+  warm restart helper, model reattachment and bound-data PyStan 3 extensions.
+  No mandatory analysis dependencies. Archive schema remains 3 with additive
+  optional fields, and the current reader supports older archives.
+- CSV supports the listed numerical schemas and legacy sample-file output.
+  Unknown termination status is not inferred. CSV does not preserve all native
+  diagnostics, tuning or provenance; real CmdStanPy reader/writer exchange is
+  not validated.
+- Full non-native pytest run: **161 passed, 35 skipped, 60 deselected in
+  72.28 seconds**. After final data-fingerprint checking and archive assertions,
+  focused bridge and CSV tests: **6 passed, 1 skipped**. Ruff 0.17.6 formatting
+  and lint checks passed. In-memory DataTree archive restoration and pickle
+  round trips include the accepted initialization and legacy extraction flag.
+  Optional disk storage/diagnostic/plotting packages and actual native inference
+  remain validation gaps. See `API_COMPATIBILITY.md` for interface boundaries.

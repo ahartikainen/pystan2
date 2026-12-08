@@ -821,3 +821,21 @@ def test_native_service_session(models, method):
         np.testing.assert_array_equal(
             actual.history_array[:, [0, 2]], expected.history_array[:, [0, 2]]
         )
+
+
+def test_accepted_initialization(models):
+    model, _ = models
+    kw = dict(
+        data={"N": 2, "y": [0.1, 0.3]},
+        chains=2,
+        iter_warmup=20,
+        iter_sampling=10,
+        seed=32,
+        inits=[{"mu": -0.5}, {"mu": 0.75}],
+    )
+    fit = model.sample(**kw)
+    assert fit.get_inits() == [{"mu": -0.5}, {"mu": 0.75}]
+    np.testing.assert_array_equal(fit.initial_unconstrained, [[-0.5], [0.75]])
+    no_init = model.sample(**kw, save_initial=False)
+    np.testing.assert_array_equal(fit.draws(), no_init.draws())
+    assert no_init.initial_unconstrained is None

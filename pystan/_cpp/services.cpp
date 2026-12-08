@@ -103,6 +103,21 @@ struct Log final : stan::callbacks::logger {
   void fatal(const std::stringstream& s) override { append(s.str()); }
 };
 
+// Copy only the position accepted by Stan. Do not initialize a second RNG
+// stream or use the first saved transition as a substitute for this state.
+struct InitWriter final : stan::callbacks::writer {
+  ps_initial* target;
+  explicit InitWriter(ps_initial* t) : target(t) {}
+  void operator()(const std::vector<double>& values) override {
+    if (!target) return;
+    if (values.size() != target->unconstrained_size)
+      throw std::runtime_error("Unexpected initial parameter size");
+    if (!values.empty()) std::copy(values.begin(), values.end(), target->unconstrained);
+    target->seen = 1;
+  }
+  bool is_valid() const noexcept override { return target != nullptr; }
+};
+
 struct Interrupt final : stan::callbacks::interrupt {
   ps_cancel_fn fn;
   void* arg;
@@ -260,7 +275,8 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
       stan::json::json_data init(input);
       Interrupt interrupt(cancel, cancel_arg, progress, progress_arg, *o);
       Log logger;
-      stan::callbacks::writer init_writer, diagnostic_writer;
+      InitWriter init_writer(o->initial);
+      stan::callbacks::writer diagnostic_writer;
       auto names = columns(state, *o);
       ps::SamplingModel adapter(model, *o);
       Model& sampling_model = (o->profile || !o->save_transformed || !o->save_generated)
@@ -315,6 +331,22 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
         if (!writer.count) throw std::runtime_error("Missing optimizer history and final point");
         if (progress) progress(progress_arg, 1, 1);
       } else if (writer.count != rows) throw std::runtime_error("Unexpected number of saved draws");
+      if (o->initial && o->initial->seen) {
+        // Transform only declared parameters after the service has finished;
+        // use an independent RNG and never touch the service's RNG state.
+        auto& initial = *o->initial;
+        if (initial.constrained_size != state.parameters.size())
+          throw std::runtime_error("Unexpected constrained initialization size");
+        Eigen::VectorXd theta(initial.unconstrained_size), values(initial.constrained_size);
+        if (initial.unconstrained_size)
+          std::copy(initial.unconstrained, initial.unconstrained + initial.unconstrained_size, theta.data());
+        auto rng = stan::services::util::create_rng(o->seed, o->chain);
+        model.write_array(rng, theta, values, false, false, nullptr);
+        if (static_cast<size_t>(values.size()) != initial.constrained_size)
+          throw std::runtime_error("Wrong constrained initialization size");
+        if (initial.constrained_size)
+          std::copy(values.data(), values.data() + initial.constrained_size, initial.constrained);
+      }
       return 0;
     });
   } catch (const std::exception& e) { message(err, cap, e.what()); }

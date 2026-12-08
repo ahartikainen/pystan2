@@ -12,7 +12,7 @@
 #endif
 
 // No C++ ownership, STL objects, exceptions, or Python objects cross this ABI.
-#define PS_ABI_VERSION 13
+#define PS_ABI_VERSION 14
 // Optional per-chain profiling; owned by the caller for the duration of ps_run.
 struct ps_profile {
   double construction_seconds, service_seconds, initialization_seconds, warmup_seconds,
@@ -24,6 +24,14 @@ struct ps_tuning {
   double* values;
   size_t length;
   int32_t has_step, has_metric;
+};
+// Accepted initial position from Stan's init writer, before any transition.
+struct ps_initial {
+  double* unconstrained;
+  size_t unconstrained_size;
+  double* constrained;
+  size_t constrained_size;
+  int32_t seen;
 };
 // Native numerical history. The caller owns the sink; no exceptions cross it.
 using ps_history_fn = int (*)(void*, const double*, size_t);
@@ -44,6 +52,7 @@ struct ps_options {
   void* history_arg;
   int (*boundary)(void*); // optional cooperative in-process suspension
   void* boundary_arg;
+  ps_initial* initial; // optional actual accepted initialization
 };
 // 0 = NUTS, 1 = fixed parameter, 2 = LBFGS, 3 = BFGS, 4 = Newton,
 // 5 = meanfield, 6 = fullrank, 7 = Laplace, 8 = single-path Pathfinder.

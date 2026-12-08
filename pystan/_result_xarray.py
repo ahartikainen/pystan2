@@ -48,9 +48,9 @@ def _attrs(fit):
     metadata = fit.metadata
     return {
         "creation_library": "pystan",
-        "creation_library_version": metadata["pystan_version"],
+        "creation_library_version": metadata.get("pystan_version", "unknown"),
         "inference_library": "stan",
-        "inference_library_version": metadata["stan_version"],
+        "inference_library_version": metadata.get("stan_version", "unknown"),
         "inference_method": fit.method,
         **{
             key: metadata[key]
@@ -95,7 +95,8 @@ def history_dataset(fit, *, coords=None, dims=None):
         }
         # Diagnostic names ending in __ are reserved by Stan.
         values["lp__"] = raw[:, 0]
-        values["converged__"] = raw[:, 1].astype(np.int64)
+        codes = raw[:, 1]
+        values["converged__"] = codes.astype(np.int64) if np.isfinite(codes).all() else codes
         used = set(values) | set(coords) | {axis for axes in dims.values() for axis in axes}
         axis = "iteration" if "iteration" not in used else "iteration__"
         while axis in used:

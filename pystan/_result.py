@@ -1,12 +1,108 @@
 """Shared, dependency-light result access and portable persistence entry points."""
 
+from collections.abc import Mapping
 from copy import deepcopy
 
 import numpy as np
 
 
-class Result:
+class Result(Mapping):
     """Common result protocol; optional libraries are imported on demand."""
+
+    __eq__ = object.__eq__
+    __hash__ = object.__hash__
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        for name in ("_native_library", "_native_owner", "_bound"):
+            state.pop(name, None)
+        return state
+
+    @property
+    def bound_model(self):
+        """Live data-bound model, available after attaching a compatible model."""
+        try:
+            return self._bound
+        except AttributeError as exc:
+            raise RuntimeError(
+                "Attach a compiled model before requesting density operations"
+            ) from exc
+
+    def __iter__(self):
+        return iter(getattr(self, "_selected", self._layout.variables))
+
+    def __len__(self):
+        return len(getattr(self, "_selected", self._layout.variables))
+
+    def __contains__(self, name):
+        return name in getattr(self, "_selected", self._layout.variables)
+
+    @property
+    def variable_names(self):
+        """Model output variable names, excluding method diagnostics."""
+        return tuple(self)
+
+    @property
+    def variable_shapes(self):
+        return {name: self._layout.variables[name].dims for name in self}
+
+    @property
+    def parameter_names(self):
+        """Declared parameters, or None if the source did not identify them."""
+        if hasattr(self, "_parameter_layout"):
+            return (
+                tuple(self._parameter_layout.variables)
+                if getattr(self, "_parameter_layout_known", True)
+                else None
+            )
+        return getattr(self, "_parameter_names", None)
+
+    def attach_model(self, model, *, verify=True):
+        """Reattach a compiled model to a detached result for density access.
+
+        By default require a matching generated-source fingerprint. Imported CSV
+        files without provenance require an explicit verify=False opt-in.
+        """
+        import json
+
+        from ._build import _hash
+        from .model import StanModel
+
+        if not isinstance(model, StanModel):
+            raise TypeError("Expected a compiled StanModel")
+        if verify and self.metadata.get("model_fingerprint") != model.fingerprint:
+            raise ValueError("Model fingerprint unavailable or does not match the result")
+        if verify:
+            expected_data = self.metadata.get("data_fingerprint")
+            actual_data = _hash(json.dumps(self.data, sort_keys=True, allow_nan=False))
+            if expected_data is not None and expected_data != actual_data:
+                raise ValueError("Result data no longer matches the recorded fingerprint")
+        bound = model.bind(self.data, seed=self.seed)
+        if self.parameter_names is not None and self.parameter_names != bound.param_names:
+            raise ValueError("Model parameter names do not match the result")
+        for name in bound.param_names:
+            if (
+                name in self._layout.variables
+                and self._layout.variables[name].dims != bound._parameters.variables[name].dims
+            ):
+                raise ValueError(f"Model parameter dimensions do not match: {name}")
+        if hasattr(self, "_parameter_layout"):
+            if not set(bound.param_names) <= self._layout.variables.keys():
+                raise ValueError("Model parameters are missing from the result")
+            self._parameter_layout = bound._parameters
+            self._parameter_layout_known = True
+        else:
+            self._parameter_names = bound.param_names
+        self._native_library = model._library
+        self._native_owner = model
+        self._bound = bound
+        return self
+
+    def to_csv(self, directory, *, inc_warmup=True):
+        """Export scalar columns and method metadata; not a lossless archive."""
+        from ._csv import save_csv
+
+        return save_csv(self, directory, inc_warmup=inc_warmup)
 
     @property
     def metadata(self):

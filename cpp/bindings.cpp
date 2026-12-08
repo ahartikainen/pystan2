@@ -516,6 +516,9 @@ class Library {
     std::string adaptation;
     ps_profile timing{};
     ps_tuning tuning{};
+    ps_initial initial{};
+    std::vector<double> initial_u, initial_c;
+    const bool return_initial = settings.contains("return_initial") && settings["return_initial"].cast<bool>();
     std::vector<double> metric_values;
     std::string metric_json;
     if (settings.contains("inverse_metric_json") && !settings["inverse_metric_json"].is_none()) {
@@ -536,6 +539,15 @@ class Library {
       if (save_history && o.algorithm == 8)
         history.configure(ps::pathfinder_history_width(num_params_(m.get())),
                           static_cast<size_t>(o.iterations) + 2);
+      if (return_initial) {
+        initial_u.resize(num_params_(m.get()));
+        initial_c.resize(num_constrained_(m.get(), 0, 0));
+        initial.unconstrained = initial_u.data();
+        initial.unconstrained_size = initial_u.size();
+        initial.constrained = initial_c.data();
+        initial.constrained_size = initial_c.size();
+        o.initial = &initial;
+      }
       if (return_tuning && o.adapt) {
         const auto n = num_params_(m.get());
         if (o.metric == 2 && n && n > std::numeric_limits<size_t>::max() / n)
@@ -557,9 +569,16 @@ class Library {
       if (code == 0) adaptation = adaptation_(m.get());
     }
     if (code != 0) throw std::runtime_error("Stan service failed (" + std::to_string(code) + "): " + error.data());
-    if (profile || return_tuning || save_history) {
+    if (profile || return_tuning || save_history || return_initial) {
       py::dict result;
       if (save_history) result["history"] = history.since(0);
+      if (return_initial && initial.seen) {
+        py::array_t<double> unconstrained(initial_u.size()), constrained(initial_c.size());
+        std::copy(initial_u.begin(), initial_u.end(), unconstrained.mutable_data());
+        std::copy(initial_c.begin(), initial_c.end(), constrained.mutable_data());
+        result["initial_unconstrained"] = unconstrained;
+        result["initial_constrained"] = constrained;
+      }
       if (profile) {
 #define PS_TIME(x) result[#x] = timing.x
       PS_TIME(construction_seconds); PS_TIME(service_seconds); PS_TIME(initialization_seconds);

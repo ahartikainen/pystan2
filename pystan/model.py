@@ -430,6 +430,15 @@ class StanModel:
             external_functions=external_functions,
         )
 
+    @property
+    def fingerprint(self):
+        """Identity of the generated model and frozen C++ dependencies."""
+        return _build._hash(
+            self.model_code,
+            getattr(self, "_cppcode", ""),
+            *(item for pair in sorted(getattr(self, "_headers", {}).items()) for item in pair),
+        )
+
     def _record_result_provenance(self, fit):
         """Record native model/data identities independently of result type."""
         tuning = getattr(fit, "tuning", None)
@@ -442,6 +451,9 @@ class StanModel:
             data_fingerprint = _build._hash(json.dumps(fit.data, sort_keys=True, allow_nan=False))
         else:
             model_fingerprint, data_fingerprint = tuning.model_fingerprint, tuning.data_fingerprint
+        # Keep external callback addresses alive while a fit can evaluate a model.
+        if isinstance(fit, StanFit):
+            fit._native_owner = self
         fit._result_fingerprints = {
             "model_fingerprint": model_fingerprint,
             "data_fingerprint": data_fingerprint,
@@ -470,6 +482,7 @@ class StanModel:
         seed=None,
         inits="random",
         save_warmup=False,
+        save_initial=True,
         parallel_chains=None,
         threads_per_chain=1,
         chain_ids=None,
@@ -665,9 +678,11 @@ class StanModel:
             "threads_per_chain": threads_per_chain,
             "profile": bool(profile),
             "return_tuning": not fixed_param,
+            "return_initial": bool(save_initial),
         }
         messages, adaptation = [""] * chains, [""] * chains
         timings = [None] * chains
+        initial_positions, initial_unconstrained = [None] * chains, [None] * chains
         adapted_metrics, adapted_steps = [None] * chains, [None] * chains
 
         def run(index):
@@ -776,8 +791,22 @@ class StanModel:
                                 timings[c] = {
                                     key: value
                                     for key, value in result[2].items()
-                                    if key != "tuning"
+                                    if key
+                                    not in {
+                                        "tuning",
+                                        "initial_constrained",
+                                        "initial_unconstrained",
+                                    }
                                 }
+                            if save_initial and "initial_constrained" in result[2]:
+                                raw_initial = result[2]["initial_constrained"].reshape(1, 1, -1)
+                                initial_positions[c] = {
+                                    name: np.array(
+                                        param_layout.variable(name, raw_initial)[0, 0], copy=True
+                                    )
+                                    for name in param_layout.variables
+                                }
+                                initial_unconstrained[c] = result[2]["initial_unconstrained"]
                             if not fixed_param and control_options["adapt"]:
                                 tuned = result[2]["tuning"]
                                 adapted_metrics[c] = tuned["inverse_metric"].reshape(
@@ -815,6 +844,7 @@ class StanModel:
             "iter_sampling": samples,
             "thin": thin,
             "save_warmup": bool(save_warmup),
+            "save_initial": bool(save_initial),
             "parallel_chains": workers,
             "threads_per_chain": threads_per_chain,
             "init_radius": init_radius,
@@ -823,6 +853,9 @@ class StanModel:
             "metric": None if fixed_param else metric_name,
         }
         fit._parameter_names = tuple(param_layout.variables)
+        if save_initial and all(item is not None for item in initial_positions):
+            fit._initial_positions = initial_positions
+            fit._initial_unconstrained = np.stack(initial_unconstrained)
         fit._initialization_info = initialization_info
         if not fixed_param:
             fit._tuning = SamplingTuning(
@@ -897,8 +930,8 @@ class StanModel:
         **kwargs,
     ):
         """PyStan 2 compatibility entry point (iter includes warmup)."""
-        if sample_file is not None or diagnostic_file is not None:
-            raise NotImplementedError("CSV and diagnostic-file writing are not implemented")
+        if diagnostic_file is not None:
+            raise NotImplementedError("Raw HMC diagnostic-file writing is not implemented")
         total = _int(iter, "iter", 1)
         warmup = total // 2 if warmup is None else _int(warmup, "warmup")
         algorithm = (algorithm or "NUTS").lower()
@@ -908,6 +941,7 @@ class StanModel:
         if fixed:
             warmup = 0
         save_warmup = kwargs.pop("save_warmup", True)
+        save_initial = kwargs.pop("save_initial", True)
         chain_ids = kwargs.pop("chain_id", None)
         init_radius = kwargs.pop("init_r", 2.0)
         refresh = kwargs.pop("refresh", 1)
@@ -927,9 +961,13 @@ class StanModel:
         coords = kwargs.pop("coords", None)
         dims = kwargs.pop("dims", None)
         kwargs.pop("check_hmc_diagnostics", None)
+        draws_path = kwargs.pop("draws_path", None)
+        cancel_token = kwargs.pop("cancel_token", None)
+        if kwargs.pop("append_samples", False):
+            raise NotImplementedError("Appending to existing CSV files is not supported")
         if kwargs:
             raise NotImplementedError(f"Unsupported sampling arguments: {', '.join(kwargs)}")
-        return self.sample(
+        fit = self.sample(
             data,
             chains=chains,
             iter_warmup=warmup,
@@ -938,6 +976,7 @@ class StanModel:
             seed=seed,
             inits=init,
             save_warmup=save_warmup,
+            save_initial=save_initial,
             parallel_chains=n_jobs,
             threads_per_chain=threads_per_chain,
             chain_ids=chain_ids,
@@ -960,7 +999,14 @@ class StanModel:
             dims=dims,
             save_transformed=save_transformed,
             save_generated=save_generated,
+            draws_path=draws_path,
+            cancel_token=cancel_token,
         )
+        if sample_file is not None:
+            from ._csv import save_sample_file
+
+            save_sample_file(fit, sample_file)
+        return fit
 
     def bind(self, data=None, *, seed=None, batch_workers=1):
         """Bind data for native evaluation; optionally allocate parallel batch contexts.
@@ -1017,6 +1063,7 @@ class StanModel:
         options,
         *,
         threads=1,
+        init_radius=2.0,
         progress=False,
         cancel_token=None,
         save_history=False,
@@ -1029,7 +1076,7 @@ class StanModel:
         seed = _seed(seed)
         input_data = _json_mapping(data)
         encoded = _encode(input_data)
-        init_json, radius = _inits(inits, [1], 2.0)[0]
+        init_json, radius = _inits(inits, [1], _real(init_radius, "init_radius"))[0]
         service = {
             2: "optimize",
             3: "optimize",
@@ -1165,6 +1212,7 @@ class StanModel:
         coords=None,
         dims=None,
         threads=1,
+        init_radius=2.0,
         progress=False,
         cancel_token=None,
         save_history=False,
@@ -1187,6 +1235,7 @@ class StanModel:
             1,
             {**options, "samples": _int(iter, "iter", 1), "jacobian": int(bool(jacobian))},
             threads=threads,
+            init_radius=init_radius,
             progress=progress,
             cancel_token=cancel_token,
             save_history=save_history,
@@ -1238,12 +1287,22 @@ class StanModel:
         **kwargs,
     ):
         """Legacy PyStan 2 optimizer and return format."""
-        if sample_file is not None:
-            raise NotImplementedError("CSV writing is not implemented")
         kwargs.pop("refresh", None)
+        if "save_iterations" in kwargs:
+            if "save_history" in kwargs:
+                raise TypeError("Specify save_iterations or save_history, not both")
+            kwargs["save_history"] = kwargs.pop("save_iterations")
+        if "init_r" in kwargs:
+            if "init_radius" in kwargs:
+                raise TypeError("Specify init_r or init_radius, not both")
+            kwargs["init_radius"] = kwargs.pop("init_r")
         result = self.optimize(
             data, seed=seed, inits=init, algorithm=algorithm or "LBFGS", **kwargs
         )
+        if sample_file is not None:
+            from ._csv import save_sample_file
+
+            save_sample_file(result, sample_file)
         return (
             result.stan_variables()
             if as_vector
@@ -1272,6 +1331,7 @@ class StanModel:
         param_layout, nparams = _Layout.from_metadata(metadata, (), parameters_only=True)
         fit._parameter_names = tuple(param_layout.variables)
         if drop_first:
+            fit._variational_center_row = raw[0, 0, :].copy()
             fit.variational_mean = {n: layout.variable(n, raw)[0, 0] for n in layout.variables}
         if history is not None:
             if method in {"laplace", "pathfinder"}:
@@ -1300,6 +1360,7 @@ class StanModel:
         coords=None,
         dims=None,
         threads=1,
+        init_radius=2.0,
         progress=False,
         cancel_token=None,
         save_history=True,
@@ -1329,6 +1390,7 @@ class StanModel:
                 "eval_elbo": _int(eval_elbo, "eval_elbo", 1),
             },
             threads=threads,
+            init_radius=init_radius,
             progress=progress,
             cancel_token=cancel_token,
             save_history=save_history,
@@ -1366,14 +1428,25 @@ class StanModel:
         return run_restarts(self, "vi", data, **kwargs)
 
     def vb(self, data=None, *, seed=None, init="random", algorithm="meanfield", **kwargs):
-        """Core legacy ADVI mapping; no CSV or diagnostic files are generated."""
+        """Core legacy ADVI mapping with optional sample CSV output."""
         kwargs.pop("verbose", None)
-        for name in ("sample_file", "diagnostic_file"):
-            if kwargs.pop(name, None) is not None:
-                raise NotImplementedError("ADVI file output is not implemented")
+        sample_file = kwargs.pop("sample_file", None)
+        if kwargs.pop("diagnostic_file", None) is not None:
+            raise NotImplementedError(
+                "Legacy ADVI diagnostic files are not supported; use vi().history"
+            )
+        if "init_r" in kwargs:
+            if "init_radius" in kwargs:
+                raise TypeError("Specify init_r or init_radius, not both")
+            kwargs["init_radius"] = kwargs.pop("init_r")
         fit = self.variational(data, seed=seed, inits=init, algorithm=algorithm, **kwargs)
         from .fit import _legacy_name
 
+        paths = None
+        if sample_file is not None:
+            from ._csv import save_sample_file
+
+            paths = save_sample_file(fit, sample_file)
         names = fit._layout.flat
         mean = [
             np.asarray(fit.variational_mean[n.split(".")[0]])[
@@ -1382,7 +1455,11 @@ class StanModel:
             for n in names
         ]
         return {
-            "args": {"seed": fit.seed, "algorithm": algorithm},
+            "args": {
+                "seed": fit.seed,
+                "algorithm": algorithm,
+                "sample_file": str(paths[0]) if paths else None,
+            },
             "sampler_param_names": [_legacy_name(n) for n in names],
             "sampler_params": [fit.stan_variable(n) for n in names],
             "mean_par_names": [_legacy_name(n) for n in names],
@@ -1418,6 +1495,9 @@ class StanModel:
                 options["cancel_token"] = cancel_token
             mode = self.optimize(data, seed=seed, jacobian=jacobian, **options)
         if isinstance(mode, StanOptimization):
+            fingerprint = mode.metadata.get("model_fingerprint")
+            if fingerprint is not None and fingerprint != self.fingerprint:
+                raise ValueError("Mode was optimized with a different model")
             if mode.jacobian != bool(jacobian):
                 raise ValueError("Mode and Laplace Jacobian settings must match")
             if _json_mapping(data) != mode.data:
@@ -1469,6 +1549,7 @@ class StanModel:
         coords=None,
         dims=None,
         threads=1,
+        init_radius=2.0,
         progress=False,
         cancel_token=None,
         save_history=False,
@@ -1495,6 +1576,7 @@ class StanModel:
                 "calculate_lp": int(bool(calculate_lp)),
             },
             threads=threads,
+            init_radius=init_radius,
             progress=progress,
             cancel_token=cancel_token,
             save_history=save_history,
@@ -1516,7 +1598,9 @@ class StanModel:
     def generate_quantities(self, data=None, *, previous_fit, seed=None):
         """Evaluate transformed parameters and generated quantities on existing draws."""
         if not isinstance(previous_fit, (StanFit, StanOptimization)):
-            raise TypeError("previous_fit must be a StanFit or StanOptimization")
+            from ._csv import load_csv
+
+            previous_fit = load_csv(previous_fit, data=data)
         input_data = _json_mapping(previous_fit.data if data is None else data)
         seed = _seed(seed)
         bound = self.bind(input_data, seed=seed)

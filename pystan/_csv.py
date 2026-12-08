@@ -1,14 +1,30 @@
-"""CmdStan-style sampling CSV exchange, separate from lossless fit persistence."""
+"""CmdStan-style numerical CSV exchange, separate from lossless fit persistence."""
 
 import csv
 import json
 import math
 import re
+from glob import glob
 from pathlib import Path
 
 import numpy as np
 
-from .fit import FIXED_COLUMNS, NUTS_COLUMNS, StanFixedParam, StanMCMC, _Layout
+from .fit import (
+    FIXED_COLUMNS,
+    LAPLACE_COLUMNS,
+    NUTS_COLUMNS,
+    OPT_COLUMNS,
+    PATHFINDER_COLUMNS,
+    VI_COLUMNS,
+    StanFixedParam,
+    StanGeneratedQuantities,
+    StanLaplace,
+    StanMCMC,
+    StanOptimization,
+    StanPathfinder,
+    StanVariational,
+    _Layout,
+)
 
 
 def _layout(columns, diagnostics, variables=None):
@@ -31,7 +47,7 @@ def _layout(columns, diagnostics, variables=None):
     return _Layout(list(variables), list(variables.values()), flat, diagnostics)
 
 
-def _read_chain(path):
+def _read_table(path):
     config, rows, adaptation, comments = {}, [], [], []
     columns = None
     adaptation_offset = None
@@ -67,7 +83,32 @@ def _read_chain(path):
                 except ValueError as exc:
                     raise ValueError(f"Non-numeric CSV row at {path}:{number}") from exc
     if columns is None or not rows:
-        raise ValueError(f"No sampler draws in {path}")
+        raise ValueError(f"No numerical rows in {path}")
+    return (
+        config,
+        np.asarray(rows, dtype=np.float64),
+        columns,
+        comments,
+        adaptation,
+        adaptation_offset,
+    )
+
+
+def _variables(config):
+    if "pystan_variables" not in config:
+        return None
+    pairs = json.loads(config["pystan_variables"])
+    variables = dict(pairs)
+    if len(variables) != len(pairs) or any(
+        not isinstance(dims, list) or any(type(n) is not int or n < 0 for n in dims)
+        for dims in variables.values()
+    ):
+        raise ValueError("Invalid PyStan CSV shape metadata")
+    return variables
+
+
+def _read_chain(table, path):
+    config, rows, columns, comments, adaptation, adaptation_offset = table
     if config.get("method") != "sample":
         raise ValueError("Only CmdStan sample CSV files are supported")
     algorithm = config.get("algorithm")
@@ -93,14 +134,7 @@ def _read_chain(path):
         raise ValueError(f"Invalid or incomplete sampling configuration in {path}: {exc}") from exc
     # The standard CSV has no representation for zero-sized variables. Our
     # exporter includes optional shape metadata in a comment, ignored by CmdStan.
-    variables = None
-    if "pystan_variables" in config:
-        variables = dict(json.loads(config["pystan_variables"]))
-        if any(
-            not isinstance(dims, list) or any(type(n) is not int or n < 0 for n in dims)
-            for dims in variables.values()
-        ):
-            raise ValueError("Invalid PyStan CSV shape metadata")
+    variables = _variables(config)
     layout = _layout(columns, diagnostics, variables)
     return dict(
         rows=np.asarray(rows, dtype=np.float64),
@@ -116,20 +150,36 @@ def _read_chain(path):
     )
 
 
-def load_csv(paths, *, data=None, model_code=""):
-    """Import complete NUTS/fixed-param CSV chains, preserving saved rows.
+def load_csv(paths, *, data=None, model_code="", parameter_names=None):
+    """Import complete numerical results, without inventing native state.
 
-    CSV does not identify unconstrained coordinate order or the parameter
-    block. Imported adaptation comments are retained as text, not promoted to
-    a reusable SamplingTuning record. No compiled model is attached.
+    Supports sampling, optimization, ADVI, Laplace, single-path Pathfinder and
+    generated quantities in the supported column schemas. Standard Stan CSV
+    does not identify the parameter block; optionally supply parameter_names.
+    Paths may be a file, iterable, directory, or glob. No model is compiled.
     """
     from .model import _json_mapping
 
     if isinstance(paths, str | Path):
-        paths = [paths]
-    records = [_read_chain(p) for p in paths]
-    if not records:
+        path = Path(paths)
+        if path.is_dir():
+            paths = sorted(path.glob("*.csv"))
+        elif path.is_file():
+            paths = [path]
+        else:
+            paths = sorted(glob(str(paths)))
+    paths = list(paths)
+    if not paths:
         raise ValueError("At least one CSV path is required")
+    tables = [_read_table(p) for p in paths]
+    methods = {t[0].get("method") for t in tables}
+    if len(methods) != 1:
+        raise ValueError("CSV files describe different inference methods")
+    if methods != {"sample"}:
+        return _load_other(
+            tables, data=_json_mapping(data), model_code=model_code, parameter_names=parameter_names
+        )
+    records = [_read_chain(t, p) for t, p in zip(tables, paths, strict=True)]
     first = records[0]
     layout = first["layout"]
     for record in records[1:]:
@@ -176,18 +226,174 @@ def load_csv(paths, *, data=None, model_code=""):
     fit._inference_settings = first["settings"]
     if first["method"] == "sample" and "metric" in first["config"]:
         fit._inference_settings["metric"] = first["config"]["metric"]
+    _set_csv_metadata(fit, [r["config"] for r in records], ids, seeds, parameter_names)
+    return fit
+
+
+def _set_csv_metadata(fit, configs, ids, seeds, parameter_names):
+    from . import __version__
+
+    first = configs[0]
+    recorded = first.get("pystan_parameters")
+    if any(c.get("pystan_parameters") != recorded for c in configs):
+        raise ValueError("CSV parameter block metadata differs between chains")
+    if recorded is not None:
+        value = json.loads(recorded)
+        if not isinstance(value, list) or not all(isinstance(n, str) for n in value):
+            raise ValueError("Invalid CSV parameter block metadata")
+        known = tuple(value)
+        if parameter_names is not None and tuple(parameter_names) != known:
+            raise ValueError("parameter_names conflicts with CSV metadata")
+        parameter_names = known
+    if parameter_names is not None:
+        if isinstance(parameter_names, str):
+            raise TypeError("parameter_names must be a sequence of names")
+        names = tuple(parameter_names)
+        if len(set(names)) != len(names) or not all(isinstance(n, str) for n in names):
+            raise ValueError("Invalid parameter_names")
+        if isinstance(fit, StanOptimization):
+            if not set(names) <= fit._layout.variables.keys():
+                raise ValueError("Required optimization parameters are absent")
+            fit._parameter_layout = _parameter_layout(fit._layout, names)
+            fit._parameter_layout_known = True
+        else:
+            fit._parameter_names = names
     fit._provenance = {
         "method": fit.method,
         "model_name": fit.model_name,
-        "seed": common_seed,
+        "seed": fit.seed,
+        "pystan_version": __version__,
         "source": "stan_csv",
         "source_chain_seeds": dict(zip(ids, seeds, strict=True)),
-        "source_csv_config": [r["config"] for r in records],
+        "source_csv_config": configs,
         "settings": fit._inference_settings.copy(),
     }
-    version = [first["config"].get("stan_version_" + part) for part in ("major", "minor", "patch")]
+    version = [first.get("stan_version_" + part) for part in ("major", "minor", "patch")]
     if all(v is not None for v in version):
         fit._provenance["stan_version"] = ".".join(version)
+
+
+def _parameter_layout(layout, names):
+    return _Layout(
+        list(names),
+        [layout.variables[n].dims for n in names],
+        [col for col in layout.flat if col.split(".")[0] in names],
+        (),
+    )
+
+
+def _flag(config, name, default=False):
+    val = str(config.get(name, int(default))).lower()
+    if val not in {"true", "false", "0", "1"}:
+        raise ValueError(f"Invalid CSV flag: {name}")
+    return val in {"true", "1"}
+
+
+def _load_other(tables, *, data, model_code, parameter_names):
+    config, rows, columns, comments, _, _ = tables[0]
+    method = config.get("method")
+    diagnostics = {
+        "optimize": OPT_COLUMNS,
+        "variational": VI_COLUMNS,
+        "laplace": LAPLACE_COLUMNS,
+        "pathfinder": PATHFINDER_COLUMNS,
+        "generate_quantities": (),
+    }.get(method)
+    if diagnostics is None:
+        raise ValueError(f"Unsupported CSV method: {method}")
+    if method != "generate_quantities" and len(tables) != 1:
+        raise ValueError("Import independent approximation/optimization runs separately")
+    if method == "optimize" and columns[:1] == ("lp__",) and "converged__" not in columns:
+        # Older CmdStan did not report termination codes. Do not invent success.
+        rows = np.insert(rows, 1, np.nan, axis=1)
+        columns = (*OPT_COLUMNS, *columns[1:])
+    layout = _layout(columns, diagnostics, _variables(config))
+    ids = tuple(int(t[0].get("id", i + 1)) for i, t in enumerate(tables))
+    if len(set(ids)) != len(ids) or min(ids) < 0:
+        raise ValueError("CSV chain IDs must be unique and nonnegative")
+    seeds = [int(t[0]["seed"]) if "seed" in t[0] else None for t in tables]
+    seed = seeds[0] if all(s == seeds[0] for s in seeds) else None
+    common = dict(
+        layout=layout,
+        seed=seed,
+        data=data,
+        model_code=model_code,
+        model_name=config.get("model", "csv_model"),
+        messages=["\n".join(t[3]) for t in tables],
+    )
+    settings = {"thin": 1}
+    if method == "optimize":
+        algorithm = config.get("algorithm", "lbfgs").upper()
+        if algorithm not in {"LBFGS", "BFGS", "NEWTON"}:
+            raise ValueError("Unsupported optimizer CSV algorithm")
+        saved = _flag(config, "save_iterations")
+        if not saved and len(rows) != 1:
+            raise ValueError("Unexpected optimizer iteration rows")
+        fit = StanOptimization(
+            np.asfortranarray(rows[-1:, None, :]),
+            parameter_layout=_Layout([], [], [], ()),
+            jacobian=_flag(config, "jacobian"),
+            algorithm=algorithm,
+            **common,
+        )
+        fit._parameter_layout_known = False
+        if saved:
+            fit._set_history(rows)
+        settings.update(algorithm=algorithm, jacobian=fit.jacobian, save_history=saved)
+    else:
+        if method == "variational":
+            algorithm = config.get("algorithm", "meanfield").lower()
+            if algorithm not in {"meanfield", "fullrank"}:
+                raise ValueError("Unsupported ADVI CSV algorithm")
+            expected = int(config.get("output_samples", len(rows) - 1))
+            if expected < 1 or len(rows) != expected + 1:
+                raise ValueError("ADVI CSV needs a center followed by the configured draws")
+            center_row = rows[0].copy()
+            center = {
+                n: np.array(layout.variable(n, rows[:1, None, :])[0, 0], copy=True)
+                for n in layout.variables
+            }
+            rows = rows[1:]
+            cls, internal = StanVariational, "advi_" + algorithm
+            settings.update(algorithm=algorithm, output_samples=expected)
+        elif method == "laplace":
+            cls, internal = StanLaplace, "laplace"
+            if int(config.get("draws", len(rows))) != len(rows):
+                raise ValueError("Wrong Laplace CSV draw count")
+        elif method == "pathfinder":
+            if int(config.get("num_paths", "1")) != 1 or _flag(config, "psis_resample"):
+                raise ValueError("Only single-path, non-resampled Pathfinder CSV is supported")
+            cls, internal = StanPathfinder, "pathfinder"
+            if int(config.get("num_draws", len(rows))) != len(rows):
+                raise ValueError("Wrong Pathfinder CSV draw count")
+        else:
+            cls, internal = StanGeneratedQuantities, "generate_quantities"
+        if method == "generate_quantities":
+            for other, values, names, *_ in tables[1:]:
+                if (
+                    names != columns
+                    or values.shape != rows.shape
+                    or _variables(other) != _variables(config)
+                    or other.get("model") != config.get("model")
+                    or other.get("pystan_source_method") != config.get("pystan_source_method")
+                    or any(
+                        other.get("stan_version_" + p) != config.get("stan_version_" + p)
+                        for p in ("major", "minor", "patch")
+                    )
+                ):
+                    raise ValueError("Generated-quantities CSV chains are incompatible")
+            raw = np.asfortranarray(np.stack([t[1] for t in tables], axis=1))
+        else:
+            raw = np.asfortranarray(rows[:, None, :])
+        fit = cls(raw, chain_ids=ids, method=internal, **common)
+        if method == "variational":
+            fit.variational_mean = center
+            fit._variational_center_row = center_row
+        if method == "generate_quantities" and "pystan_source_method" in config:
+            fit._source_method = config["pystan_source_method"]
+            settings["thin"] = int(config.get("thin", "1"))
+    fit._inference_settings = settings
+    _set_csv_metadata(fit, [t[0] for t in tables], ids, seeds, parameter_names)
     return fit
 
 
@@ -244,11 +450,7 @@ def _write_chain(fit, stream, c, inc_warmup):
         if "\n" in str(value) or "\r" in str(value):
             raise ValueError(f"Invalid multiline CSV setting: {key}")
         _comment(stream, f"{key} = {value}")
-    _comment(
-        stream,
-        "pystan_variables = "
-        + json.dumps([(n, list(v.dims)) for n, v in fit._layout.variables.items()]),
-    )
+    _write_layout(fit, stream)
     writer = csv.writer(stream, lineterminator="\n")
     writer.writerow(fit.column_names)
     raw = fit.draws(inc_warmup=True)
@@ -283,22 +485,121 @@ def _write_chain(fit, stream, c, inc_warmup):
     _comment(stream, "End of PyStan export")
 
 
-def save_csv(fit, directory, *, inc_warmup=True):
-    """Export one CmdStan-style CSV per chain, without overwriting files."""
-    if fit.method not in {"sample", "fixed_param"}:
-        raise NotImplementedError("CSV exchange currently supports NUTS and fixed-param results")
-    directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=False)
-    paths = []
+def _write_layout(fit, stream):
+    _comment(
+        stream,
+        "pystan_variables = "
+        + json.dumps([(n, list(v.dims)) for n, v in fit._layout.variables.items()]),
+    )
+    if fit.parameter_names is not None:
+        _comment(stream, "pystan_parameters = " + json.dumps(list(fit.parameter_names)))
+
+
+def _write_other(fit, stream, c):
+    method = "variational" if isinstance(fit, StanVariational) else fit.method
+    settings = fit.metadata["settings"]
+    config = dict(
+        model=fit.model_name or "csv_model",
+        method=method,
+        sig_figs=17,
+        id=1 if isinstance(fit, StanOptimization) else fit.chain_ids[c],
+    )
+    if fit.seed is not None:
+        config["seed"] = fit.seed
+    if isinstance(fit, StanOptimization):
+        config.update(
+            algorithm=fit.algorithm.lower(),
+            jacobian=int(fit.jacobian),
+            save_iterations=int(fit.history_array is not None),
+        )
+        rows = fit.history_array if fit.history_array is not None else fit._output[:, 0]
+    else:
+        rows = fit.draws()[:, c]
+        if isinstance(fit, StanVariational):
+            config.update(algorithm=fit.method.removeprefix("advi_"), output_samples=len(rows))
+            # Stan's ADVI center row has no posterior-draw interpretation.
+            # Retain exact center diagnostics when known; otherwise use NaN.
+            center = getattr(fit, "_variational_center_row", None)
+            if center is None:
+                center = np.full(len(fit.column_names), np.nan)
+                for name in fit._layout.flat:
+                    base, *indices = name.split(".")
+                    center[fit._layout.lookup[name]] = np.asarray(fit.variational_mean[base])[
+                        tuple(int(i) - 1 for i in indices)
+                    ]
+            rows = np.vstack((center, rows))
+        elif isinstance(fit, StanLaplace):
+            config.update(draws=len(rows))
+        elif isinstance(fit, StanPathfinder):
+            config.update(num_paths=1, psis_resample=0, num_draws=len(rows))
+        elif isinstance(fit, StanGeneratedQuantities):
+            config.update(
+                pystan_source_method=getattr(fit, "_source_method", fit.method),
+                thin=settings.get("thin", 1),
+            )
+        else:
+            raise NotImplementedError(f"Unsupported CSV method: {fit.method}")
+    _comment(stream, "Exported by PyStan; not a CmdStan executable log")
+    version = fit.metadata.get("stan_version")
+    if version:
+        for name, value in zip(("major", "minor", "patch"), version.split("."), strict=True):
+            _comment(stream, f"stan_version_{name} = {value}")
+    for key, value in config.items():
+        if "\n" in str(value) or "\r" in str(value):
+            raise ValueError(f"Invalid multiline CSV setting: {key}")
+        _comment(stream, f"{key} = {value}")
+    _write_layout(fit, stream)
+    writer = csv.writer(stream, lineterminator="\n")
+    writer.writerow(fit.column_names)
+    writer.writerows(rows)
+    _comment(stream, "End of PyStan export")
+
+
+def _save_paths(fit, paths, *, inc_warmup=True):
+    if len(set(paths)) != len(paths):
+        raise ValueError("Duplicate output paths")
+    for path in paths:
+        if path.exists():
+            raise FileExistsError(path)
+        if not path.parent.is_dir():
+            raise FileNotFoundError(path.parent)
+    created = []
     try:
-        for c, chain in enumerate(fit.chain_ids):
-            path = directory / f"chain-{chain}.csv"
-            paths.append(path)
+        for c, path in enumerate(paths):
             with path.open("x", encoding="utf-8", newline="") as stream:
-                _write_chain(fit, stream, c, inc_warmup)
+                created.append(path)
+                if fit.method in {"sample", "fixed_param"}:
+                    _write_chain(fit, stream, c, inc_warmup)
+                else:
+                    _write_other(fit, stream, c)
     except BaseException:
-        for path in paths:
+        for path in created:
             path.unlink(missing_ok=True)
-        directory.rmdir()
         raise
     return tuple(paths)
+
+
+def save_csv(fit, directory, *, inc_warmup=True):
+    """Export one numerical CSV per chain/run, without overwriting files."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=False)
+    ids = (1,) if isinstance(fit, StanOptimization) else fit.chain_ids
+    try:
+        return _save_paths(
+            fit, [directory / f"chain-{chain}.csv" for chain in ids], inc_warmup=inc_warmup
+        )
+    except BaseException:
+        directory.rmdir()
+        raise
+
+
+def save_sample_file(fit, filename):
+    """Legacy sample_file names; never silently redirect or overwrite."""
+    path = Path(filename)
+    ids = (1,) if isinstance(fit, StanOptimization) else fit.chain_ids
+    paths = (
+        [path]
+        if len(ids) == 1
+        else [path.with_name(f"{path.stem}_{chain}{path.suffix}") for chain in ids]
+    )
+    return _save_paths(fit, paths)

@@ -310,6 +310,35 @@ class StanFit(Result):
             for c in range(self.chains)
         ]
 
+    def create_inits(self, seed=None, chains=4):
+        """Select saved constrained draws for warm restarts, excluding warmup.
+
+        Prefer distinct source chains if possible. Return independent copies
+        containing only declared parameters, not transformed outputs.
+        """
+        from .model import _int, _seed
+
+        names = self.parameter_names
+        if names is None or any(name not in self._layout.variables for name in names):
+            raise ValueError("Fit does not retain every required parameter")
+        if self.method in {"fixed_param", "generate_quantities"}:
+            raise ValueError(
+                "Simulation and generated-quantity results are not initialization sources"
+            )
+        count = _int(chains, "chains", 1)
+        rng = np.random.default_rng(_seed(seed))
+        selected = rng.permutation(self.chains)[:count]
+        if count > self.chains:
+            selected = np.concatenate(
+                (selected, rng.integers(self.chains, size=count - self.chains))
+            )
+        draws = rng.integers(self.num_draws_sampling, size=count)
+        arrays = {name: self.variable(name) for name in names}
+        return [
+            {name: np.array(values[d, c], copy=True) for name, values in arrays.items()}
+            for d, c in zip(draws, selected, strict=True)
+        ]
+
     @property
     def initialization_info(self):
         """Approximate initialization diagnostics, or None for ordinary NUTS."""
@@ -338,12 +367,6 @@ class StanFit(Result):
 
     def _slice(self, inc_warmup=False):
         return self._draws if inc_warmup else self._draws[self._warmup :]
-
-    def to_csv(self, directory, *, inc_warmup=True):
-        """Export NUTS/fixed-param draws in CmdStan-style per-chain files."""
-        from ._csv import save_csv
-
-        return save_csv(self, directory, inc_warmup=inc_warmup)
 
     def draws(self, *, inc_warmup=False, concat_chains=False):
         """CmdStanPy-style array including method and model columns."""
@@ -433,8 +456,10 @@ class StanFit(Result):
         rng = np.random.default_rng(self.seed)
         return [rng.permutation(self.num_draws_sampling) for _ in range(self.chains)]
 
-    def extract(self, pars=None, permuted=False, inc_warmup=False, dtypes=None):
+    def extract(self, pars=None, permuted=None, inc_warmup=False, dtypes=None):
         """Preserve chain and draw order by default; opt in to legacy permutation."""
+        if permuted is None:
+            permuted = getattr(self, "_legacy_defaults", False)
         if permuted and inc_warmup:
             warnings.warn("inc_warmup is ignored for permuted extraction", stacklevel=2)
             inc_warmup = False
@@ -461,7 +486,102 @@ class StanFit(Result):
         return result
 
     def __getitem__(self, key):
+        if getattr(self, "_legacy_defaults", False):
+            arr = self.variable(key)
+            return np.concatenate(
+                [arr[p, chain, ...] for chain, p in enumerate(self._permutations)]
+            )
         return self.variable(key)
+
+    def get_inits(self):
+        """Accepted constrained initialization, one independent mapping per chain."""
+        from copy import deepcopy
+
+        if not hasattr(self, "_initial_positions"):
+            raise ValueError("Accepted initial positions were not retained")
+        return deepcopy(self._initial_positions)
+
+    @property
+    def initial_unconstrained(self):
+        """Actual accepted initial unconstrained vector for each chain, or None."""
+        values = getattr(self, "_initial_unconstrained", None)
+        if values is None:
+            return None
+        result = values.view()
+        result.setflags(write=False)
+        return result
+
+    def get_posterior_mean(self):
+        """Per-chain means in flatnames order (including lp__ when present)."""
+        columns = [self._layout.lookup[name] for name in self._legacy_cols]
+        return self.draws()[:, :, columns].mean(axis=0).T
+
+    def summary(self, pars=None, probs=None, *, diagnostics="auto"):
+        """Legacy-shaped summary with optional ArviZ(-stats) MCMC diagnostics."""
+        from ._summary import summarize
+
+        return summarize(self, pars, probs, diagnostics=diagnostics)
+
+    def stansummary(self, pars=None, probs=None, digits_summary=2, *, diagnostics="auto"):
+        from ._summary import summary_string
+
+        return summary_string(self, pars, probs, digits_summary, diagnostics=diagnostics)
+
+    def to_dataframe(
+        self, pars=None, permuted=False, dtypes=None, inc_warmup=False, diagnostics=True
+    ):
+        """Legacy tabular export with bracket names and chain/draw identifiers."""
+        import pandas as pd
+
+        from ._summary import _columns
+
+        if permuted:
+            names = _columns(self, pars)
+            columns = {
+                _legacy_name(name): self.extract(name, permuted=True)[name] for name in names
+            }
+            frame = pd.DataFrame(columns, index=range(self.num_draws_sampling * self.chains))
+        else:
+            names = list(self._legacy_cols) if pars is None else _columns(self, pars)
+            raw = self._slice(inc_warmup)
+            if inc_warmup:
+                warmup = self._warmup
+            else:
+                warmup = 0
+            n, chains = raw.shape[:2]
+            frame = pd.DataFrame(
+                {
+                    "chain": np.repeat(self.chain_ids, n),
+                    "draw": np.tile(np.arange(1 - warmup, n + 1 - warmup), chains),
+                    "warmup": np.tile(np.arange(n) < warmup, chains).astype(np.int64),
+                }
+            )
+            if diagnostics:
+                names += [name for name in self._layout.diagnostics if name not in names]
+            for name in names:
+                label = _legacy_name(name)
+                if label in frame.columns:
+                    raise ValueError(
+                        f"Variable conflicts with a reserved dataframe column: {label}"
+                    )
+                frame[label] = raw[:, :, self._layout.lookup[name]].ravel(order="F")
+        if dtypes:
+            for name, dtype in dtypes.items():
+                for column in frame.columns:
+                    if column == name or column.startswith(name + "["):
+                        frame[column] = frame[column].astype(dtype)
+        return frame
+
+    def plot(self, pars=None, **kwargs):
+        """Optional trace plotting; inference itself does not depend on ArviZ."""
+        import arviz as az
+
+        if not hasattr(az, "plot_trace"):
+            raise RuntimeError("The installed ArviZ does not provide plot_trace")
+        data = self.to_inference_data() if hasattr(az, "InferenceData") else self.to_datatree()
+        return az.plot_trace(data, var_names=_names(pars) if pars is not None else None, **kwargs)
+
+    traceplot = plot
 
     def _attach_library(self, library):
         self._native_library = library
@@ -476,7 +596,12 @@ class StanFit(Result):
             raise RuntimeError(
                 "Density operations require a live compiled model; use model.bind(fit.data)"
             )
-        return BoundModel(self._native_library.bind(_encode(self.data), self.seed))
+        from .model import _seed
+
+        return BoundModel(
+            self._native_library.bind(_encode(self.data), _seed(self.seed)),
+            owner=getattr(self, "_native_owner", None),
+        )
 
     def log_prob(self, upar, adjust_transform=True, gradient=False):
         """Legacy unnormalized log density; gradient flag retains scalar return."""
@@ -631,6 +756,7 @@ class StanFit(Result):
         state.pop("sim", None)
         state.pop("_permutations", None)
         state.pop("_native_library", None)
+        state.pop("_native_owner", None)
         state.pop("_bound", None)
         return state
 
@@ -705,11 +831,13 @@ class StanOptimization(Result):
 
     @property
     def termination_code(self):
-        return int(self._output[0, 0, 1])
+        value = self._output[0, 0, 1]
+        return int(value) if np.isfinite(value) else None
 
     @property
     def converged(self):
-        return self.termination_code in {10, 20, 21, 30, 31}
+        code = self.termination_code
+        return None if code is None else code in {10, 20, 21, 30, 31}
 
     def stan_variable(self, name):
         return self._layout.variable(name, self._output)[0, 0]
@@ -717,13 +845,19 @@ class StanOptimization(Result):
     def stan_variables(self):
         return OrderedDict((n, self.stan_variable(n)) for n in self._layout.variables)
 
-    def create_inits(self):
-        return OrderedDict((n, self.stan_variable(n)) for n in self._parameter_layout.variables)
+    def create_inits(self, seed=None, chains=None):
+        """One constrained optimum, suitable for initialization of any chain."""
+        if self.parameter_names is None:
+            raise ValueError("The optimization result does not identify its parameter block")
+        return OrderedDict(
+            (n, np.array(self.stan_variable(n), copy=True))
+            for n in self._parameter_layout.variables
+        )
 
     def __getitem__(self, name):
-        if name == "par":
+        if name == "par" and name not in self._layout.variables:
             return self.stan_variables()
-        if name == "value":
+        if name == "value" and name not in self._layout.variables:
             return self.lp
         return self.stan_variable(name)
 
@@ -747,8 +881,10 @@ class StanOptimization(Result):
         """Native termination status and objective."""
         return {
             "lp": self.lp,
-            "termination_code": self.termination_code,
-            "converged": self.converged,
+            "termination_code": self.termination_code
+            if self.termination_code is not None
+            else np.nan,
+            "converged": self.converged if self.converged is not None else np.nan,
         }
 
     @property

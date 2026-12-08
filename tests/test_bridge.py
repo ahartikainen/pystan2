@@ -944,3 +944,83 @@ def test_pystan3_bound_api(fake_model, monkeypatch):
     assert model.fixed_param(num_chains=1, num_samples=2)["x"].shape == (1, 2)
     with pytest.raises(TypeError, match="managed"):
         model.sample(seed=12)
+
+
+def test_interface_completion(fake_model, tmp_path):
+    import pickle
+
+    from pystan import load_csv, pystan2api, pystan3api
+
+    fit = fake_model.sampling(
+        chains=2, iter=10, warmup=4, seed=4, sample_file=tmp_path / "sampling.csv"
+    )
+    assert tuple(fit) == ("x",)
+    assert fit.variable_shapes == {"x": ()}
+    np.testing.assert_array_equal(fit.initial_unconstrained, [[-1.0], [-2.0]])
+    assert fit.get_inits() == [{"x": -1.0}, {"x": -2.0}]
+    result = fit.get_inits()
+    result[0]["x"][...] = 50
+    assert fit.get_inits()[0]["x"] == -1.0
+    np.testing.assert_array_equal(fit.get_posterior_mean()[0], fit.variable("x").mean(axis=0))
+    summary = fit.summary(diagnostics=False)
+    assert summary["summary_rownames"] == ["x", "lp__"]
+    assert summary["summary"][0, 0] == fit.variable("x").mean()
+    assert np.isnan(summary["summary"][0, -1])
+    assert "x" in fit.stansummary(diagnostics=False)
+    np.testing.assert_array_equal(load_csv(str(tmp_path / "sampling_*.csv")).draws(), fit.draws())
+    assert len(fit.create_inits(chains=3, seed=5)) == 3
+    restored = pickle.loads(pickle.dumps(fit))
+    restored.attach_model(fake_model)
+    assert restored.bound_model.log_prob([2.0]) == -2.0
+    assert restored.get_inits() == fit.get_inits()
+    restored.data["changed"] = 1
+    with pytest.raises(ValueError, match="data no longer matches"):
+        restored.attach_model(fake_model)
+    assert (
+        fake_model.sample(
+            chains=1, iter_warmup=2, iter_sampling=3, save_initial=False
+        ).initial_unconstrained
+        is None
+    )
+    legacy = object.__new__(pystan2api.StanModel)
+    legacy.__dict__.update(fake_model.__dict__)
+    f2 = legacy.sampling(chains=2, iter=8, warmup=4, seed=2)
+    assert f2["x"].shape == (8,)
+    np.testing.assert_array_equal(f2.extract()["x"], f2["x"])
+    assert f2.extract(permuted=False).shape == (4, 2, 2)
+    assert pickle.loads(pickle.dumps(f2))["x"].shape == (8,)
+    from pystan._result_io import archive_tree, from_archive_tree
+
+    f2_restored = from_archive_tree(archive_tree(f2))
+    assert f2_restored["x"].shape == (8,)
+    assert f2_restored.get_inits() == f2.get_inits()
+    np.testing.assert_array_equal(f2_restored.initial_unconstrained, f2.initial_unconstrained)
+    f3 = pystan3api.Model(fake_model, random_seed=42)
+    assert f3.optimize(save_history=True).history_array is not None
+    assert f3.vi(draws=3).draws().shape[0] == 3
+    assert f3.pathfinder(num_draws=3, num_elbo_draws=2).draws().shape[0] == 3
+    opt = fake_model.optimize(save_history=True)
+    assert f3.laplace_sample(mode=opt.create_inits(), draws=3).draws().shape[0] == 3
+    gq = f3.generate_quantities(previous_fit=pystan3api.Fit(fit))
+    assert gq.chains == 2
+    for run in (
+        opt,
+        f3.vi(draws=3),
+        f3.pathfinder(num_draws=3, num_elbo_draws=2),
+        f3.laplace_sample(mode=opt.create_inits(), draws=3),
+        gq,
+    ):
+        paths = run.to_csv(tmp_path / run.method)
+        back = load_csv(paths)
+        assert type(back) is type(run)
+        np.testing.assert_array_equal(back.to_numpy(), run.to_numpy())
+        assert back.parameter_names == run.parameter_names
+        if run.method == "optimize":
+            np.testing.assert_array_equal(back.history_array, run.history_array)
+        if run.method.startswith("advi"):
+            assert back.variational_mean == run.variational_mean
+    fake_model.optimizing(sample_file=tmp_path / "opt.csv", save_iterations=True)
+    assert load_csv(tmp_path / "opt.csv").history_array is not None
+    vb = fake_model.vb(output_samples=3, sample_file=tmp_path / "vb.csv")
+    assert vb["args"]["sample_file"] == str(tmp_path / "vb.csv")
+    assert load_csv(tmp_path / "vb.csv").num_draws_sampling == 3

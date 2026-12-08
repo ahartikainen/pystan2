@@ -322,7 +322,20 @@ As with all Python pickles, never unpickle untrusted data.
 NUTS with diagonal, unit or dense metric (adapted or not) and fixed-parameter sampling remain
 available. Legacy arguments not supported raise explicit errors.
 `check_hmc_diagnostics`, `verbose` and model-name obfuscation are compatibility
-placeholders. No automatic R-hat, ESS, plotting or other analysis is included.
+placeholders. Diagnostics and plotting are opt-in, not performed during sampling.
+
+For historical default extraction, use `from pystan import pystan2api as pystan`
+when constructing the model. That namespace returns permuted dictionaries from
+`fit.extract()` and concatenated, permuted variables from `fit[name]`. The
+modern top-level API remains ordered. Both support explicit `permuted=`.
+
+`fit.summary(diagnostics=False)` returns legacy-shaped numerical and chain
+summary tables using NumPy. With the optional ArviZ Stats or compatible older
+ArviZ installed, `diagnostics=True` adds mean MCSE, mean ESS and rank R-hat
+(not the exact old PyStan diagnostic estimators); `diagnostics="auto"` warns
+and leaves unavailable diagnostics as NaN. `fit.stansummary()`,
+`fit.to_dataframe()` and `fit.get_posterior_mean()` are available. Plotting
+requires a compatible optional ArviZ plotting API.
 
 ## Portable model bundles and caches
 
@@ -1372,13 +1385,22 @@ imported.to_datatree()
 The adapter reads complete NUTS and fixed-parameter CmdStan-style CSV chains.
 It preserves chain IDs, saved warmup, thinning, scalar column order, array
 shapes, float64 values, source versions and adaptation comments. Export writes
-one file per chain at full precision; it does not invent timing logs. CSV lacks
-unconstrained coordinate order and complete parameter-block metadata, so a
-CSV-imported fit has no compiled model or reusable `SamplingTuning`. Use native
-fit persistence for exact round trips. Optimize, ADVI, Pathfinder, Laplace and
-CmdStan diagnostic CSV files are not supported here. Compatibility with actual
-CmdStanPy readers must still be validated; this is not a complete reproduction
-of a CmdStan executable's output.
+one file per chain at full precision; it does not invent timing logs. CSV lacks unconstrained coordinate order and complete parameter-block metadata,
+so a CSV-imported fit has no compiled model or reusable `SamplingTuning`.
+Import may also take a file, directory or glob. If the file does not identify
+the parameter block, supply `parameter_names=[...]` explicitly before using
+it as an initialization source.
+
+The supported numerical CSV schemas also cover optimization (including saved
+iterations), ADVI (center row and draws), Laplace, single-path non-resampled
+Pathfinder and generated quantities. An optimizer CSV with no termination
+code has `converged is None`. Independent approximation runs are imported
+separately, not combined as MCMC chains. Legacy `sample_file` writes after
+inference, with `_CHAIN_ID` inserted before the extension for multiple chains;
+existing files are never overwritten. Raw diagnostic files, appending, multipath
+PSIS output and arbitrary CmdStan CSV variants are not supported. CSV is not
+a lossless fit archive: use NetCDF/Zarr for full histories, labels, tuning and
+provenance. Actual CmdStanPy readers/writers still need interoperability tests.
 
 ### Selected PyStan 3-style interface
 
@@ -1399,7 +1421,41 @@ The wrapper uses PyStan 3-style variable dimensions followed by interleaved
 saved draws (scalar shape `(1, total_draws)`), including warmup if saved. Use
 `fit.native_fit` for the modern PyStan 2 result methods. This is a deliberately
 limited compatibility layer, not a drop-in implementation of all httpstan or
-PyStan 3 options.
+PyStan 3 options. Extensions `posterior.optimize()`, `posterior.vi()`,
+`posterior.pathfinder()`, `posterior.laplace_sample()`, `posterior.generate_quantities()`,
+`posterior.session()` and `posterior.notebook()` reuse the bound data and seed and
+return the native modern result/session/dashboard. They are PyStan extensions,
+not upstream PyStan 3 APIs. Source bundles can be saved and loaded with data
+supplied again; `pystan3api.load_fit()` wraps restored sampling fits.
+
+### Shared result access and initialization
+
+```python
+fit.variable_names
+fit.variable_shapes
+fit.parameter_names  # None when the parameter block is unknown
+fit.to_dict()  # structured, ordered values
+fit.get_inits()  # accepted initial values, not the first saved draws
+fit.initial_unconstrained
+fit.create_inits(seed=42, chains=4)  # select saved parameter draws for warm restarts
+restored = pystan.load_fit("fit.nc")
+restored.attach_model(model)  # check source fingerprint and parameter layout
+restored.bound_model.log_prob(theta)
+```
+
+Sampling retains accepted initialization by default when the native service
+publishes it. `save_initial=False` disables capture. The constrained transform
+is performed once per chain after inference, with a separate RNG, excluding
+transformed parameters and generated quantities. If the native service does not
+publish an accepted initial position, `get_inits()` raises rather than guessing.
+`create_inits()` is a warm restart, not an exact continuation. A result restored
+from CSV without a model fingerprint requires explicit `verify=False` to attach
+an appropriate compiled model; the caller must supply matching data and source.
+The check verifies source identity and available parameter dimensions, not
+numerical equivalence of different compiler builds.
+
+`API_COMPATIBILITY.md` summarizes the supported public interfaces and remaining
+limits.
 
 Remaining work includes complete optimizer gradient/line-search histories,
 ADVI variational states, Pathfinder ELBO/internal matrices and multipath PSIS,
