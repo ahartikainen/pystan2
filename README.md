@@ -714,3 +714,24 @@ python -m pystan install --services density --jobs 2
 This defers service compilation, not the initial Stan dependency preparation.
 If you use every inference service, eager mode can be preferable because lazy
 mode may perform several links and load multiple copies of the model library.
+
+### Optional link-time optimization (LTO)
+
+`StanModel(..., lto=True, build_profile="fast-runtime", services="nuts")`
+requests cross-translation-unit optimization of the Stan model and selected
+service objects. Set `PYSTAN_LTO=1` to opt in globally. LTO is **off by default**
+and does not enable fast math. The flags and linker identity participate in
+model/PCH/service cache keys; ordinary and LTO model objects are never mixed.
+
+- GCC: `-flto=1` at compile and link time.
+- Clang on Linux: ThinLTO with `ld.lld` (required only when LTO is enabled).
+- Apple Clang: ThinLTO with the system linker.
+- MSVC: `/GL` and `/LTCG`.
+- clang-cl: ThinLTO with LLVM's `lld-link.exe` rather than Microsoft `link.exe`.
+
+The compile-job pool remains bounded, and ThinLTO/GCC LTO backend work is
+limited to one job. This is intentionally conservative about linker memory.
+LTO can increase total compilation time and does not guarantee faster inference.
+Stan integration tests compare densities and gradients, and exercise NUTS for
+an LTO build. The Python bridge itself and upstream Stan dependencies are not
+rebuilt with LTO flags.

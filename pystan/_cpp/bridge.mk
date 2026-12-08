@@ -50,7 +50,7 @@ $(PS_MODEL)/model.o: $(PS_MODEL)/model.cpp $(PS_HEADER)
 # The cold path shares a single dependency graph with ps_prepare, so model.o
 # and all independent service objects can compile in the same Make invocation.
 $(PS_MODEL)/$(PS_LIB): $(PS_MODEL)/model.o $(PS_OBJECTS) $(SUNDIALS_TARGETS) $(TBB_TARGETS)
-	$(LINK.cpp) $(PS_LINK) -o $@ $(PS_MODEL)/model.o $(PS_OBJECTS) $(SUNDIALS_TARGETS) $(TBB_TARGETS) $(LDLIBS)
+	$(LINK.cpp) $(PS_LINK) $(PS_LINK_FLAGS) -o $@ $(PS_MODEL)/model.o $(PS_OBJECTS) $(SUNDIALS_TARGETS) $(TBB_TARGETS) $(LDLIBS)
 
 ps_model: bin/stanc$(EXE) $(PS_MODEL)/$(PS_LIB)
 endif

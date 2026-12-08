@@ -349,3 +349,21 @@ def test_lazy_native_services():
     assert np.isfinite(result.lp)
     assert set(model.build_info["service_builds"]) == {"nuts", "optimize"}
     assert obj.stat().st_mtime_ns == stamp
+
+
+def test_lto_native_density_and_sampling():
+    code = "parameters { real x; } model { x ~ normal(0, 1.7); }"
+    standard = StanModel(model_code=code, services="nuts", build_jobs=2, lto=False)
+    optimized = StanModel(model_code=code, services="nuts", build_jobs=2, lto=True)
+    assert standard.library_path != optimized.library_path
+    assert optimized.build_info["lto"]
+    a, b = standard.bind(seed=2), optimized.bind(seed=2)
+    for q in (-2.0, 0.0, 0.3, 5.0):
+        for propto in (True, False):
+            lp, grad = a.log_density_gradient([q], propto=propto)
+            actual_lp, actual_grad = b.log_density_gradient([q], propto=propto)
+            assert actual_lp == pytest.approx(lp, rel=1e-12, abs=1e-12)
+            np.testing.assert_allclose(actual_grad, grad, rtol=1e-12, atol=1e-12)
+    fit = optimized.sample(chains=1, iter_warmup=20, iter_sampling=20, seed=3)
+    assert np.isfinite(fit.draws()).all()
+    assert optimized.build_info["service_builds"] == {}

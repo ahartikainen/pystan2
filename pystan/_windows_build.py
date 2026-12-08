@@ -332,7 +332,7 @@ def build(root, common, config, jobs, model=None, *, variant="all"):
     """Prepare/reuse native libraries and compile one generated model if supplied."""
     from functools import partial
 
-    cxx, opt, _, use_pch, extra, _, _ = config
+    cxx, opt, _, use_pch, extra, _, _, link_flags, linker = config
     cxx = str(cxx)
     env = tc.toolchain_environment()
     family = tc.family(tc.profile())
@@ -435,11 +435,12 @@ def build(root, common, config, jobs, model=None, *, variant="all"):
                 clang_args.append(str(builtins))
     _target(
         [
-            tc.tool("link", env),
+            linker or tc.tool("link", env),
             "/NOLOGO",
             "/DLL",
             "/MACHINE:X64",
             "/INCREMENTAL:NO",
+            *link_flags,
             "/OUT:" + str(target),
             *(str(p) for p in (*service_objects, *pch_objects, *libraries)),
             str(common / "tbb.lib"),

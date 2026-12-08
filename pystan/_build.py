@@ -190,6 +190,58 @@ def _model_flags(root, compiler, profile, cpu_target, derivatives):
     return tuple(flags), signature
 
 
+def _lto_setting(value=None):
+    """Explicit opt-in; an invalid environment value must not silently enable LTO."""
+    if value is None:
+        raw = os.environ.get("PYSTAN_LTO", "0")
+        if raw not in {"0", "1"}:
+            raise ValueError("PYSTAN_LTO must be 0 or 1")
+        return raw == "1"
+    if not isinstance(value, bool):
+        raise ValueError("lto must be a boolean")
+    return value
+
+
+def _lto_options(root, compiler, enabled):
+    """Return compile flags, link flags, optional Windows linker and its identity.
+
+    Limit LTO backend parallelism independently of the compile job pool. Large
+    Stan instantiations can otherwise cause link-time memory exhaustion.
+    """
+    if not enabled:
+        return (), (), None, ""
+    if os.name == "nt":
+        from . import _toolchain as tc
+
+        if tc.family(tc.profile()) == "cl":
+            return ("/GL",), ("/LTCG",), None, ""
+        env = tc.toolchain_environment()
+        sibling = Path(compiler).with_name("lld-link.exe")
+        try:
+            linker = str(sibling) if sibling.is_file() else tc.tool("lld-link", env)
+        except RuntimeError as exc:
+            raise BuildError("clang-cl LTO requires lld-link.exe in the LLVM toolchain") from exc
+        signature = _hash(linker, _run([linker, "--version"], root, env=env))
+        return ("-flto=thin",), ("/OPT:lldltojobs=1",), linker, signature
+    if "clang" in Path(compiler).name:
+        if sys.platform == "darwin":
+            return ("-flto=thin",), ("-flto=thin", "-Wl,-mllvm,-threads=1"), None, ""
+        sibling = Path(compiler).with_name("ld.lld")
+        linker = str(sibling) if sibling.is_file() else shutil.which("ld.lld")
+        if linker is None:
+            raise BuildError("Clang LTO requires ld.lld; install LLD or disable lto")
+        linker = str(Path(linker).absolute())
+        _check_path(Path(linker))
+        signature = _hash(linker, _run([linker, "--version"], root))
+        return (
+            ("-flto=thin",),
+            ("-flto=thin", "--ld-path=" + linker, "-Wl,--thinlto-jobs=1"),
+            None,
+            signature,
+        )
+    return ("-flto=1",), ("-flto=1",), None, ""
+
+
 def _root_path(root=None):
     return (
         Path(
@@ -298,10 +350,19 @@ def _make():
     return result
 
 
-def _config(root, *, build_profile=None, cpu_target=None, derivatives=None):
+def _config(root, *, build_profile=None, cpu_target=None, derivatives=None, lto=None):
     compiler = _compiler()
     profile, target, order = _build_settings(build_profile, cpu_target, derivatives)
     extra, signature = _model_flags(root, compiler, profile, target, order)
+    lto = _lto_setting(lto)
+    compile_lto, link_flags, linker, linker_signature = _lto_options(root, compiler, lto)
+    if lto and os.name != "nt":
+        # GCC and Clang need consistent optimization and target flags at link
+        # time as well as when emitting their intermediate representation.
+        link_flags = (*[flag for flag in extra if flag.startswith(("-O", "-m"))], *link_flags)
+    extra = (*extra, *compile_lto)
+    if linker_signature:
+        signature = _hash(signature, linker_signature)
     optimization = os.environ.get("PYSTAN_OPT_LEVEL", "3")
     if optimization not in ("0", "1", "2", "3", "s"):
         raise ValueError("PYSTAN_OPT_LEVEL must be 0, 1, 2, 3 or s")
@@ -321,6 +382,8 @@ def _config(root, *, build_profile=None, cpu_target=None, derivatives=None):
             extra,
             signature,
             order,
+            link_flags,
+            linker,
         )
     version = _run([str(compiler), "--version"], root)
     # Do not silently mix objects built with a user's CmdStan flags.
@@ -357,11 +420,21 @@ def _config(root, *, build_profile=None, cpu_target=None, derivatives=None):
     pch = os.environ.get("PYSTAN_PCH", "1")
     if pch not in ("0", "1"):
         raise ValueError("PYSTAN_PCH must be 0 or 1")
-    return compiler, optimization, fingerprint, pch == "1", extra, signature, order
+    return (
+        compiler,
+        optimization,
+        fingerprint,
+        pch == "1",
+        extra,
+        signature,
+        order,
+        link_flags,
+        linker,
+    )
 
 
 def _make_args(root, common, config, jobs, variant="all"):
-    compiler, opt, _, pch, extra, _, _ = config
+    compiler, opt, _, pch, extra, _, _, link_flags, _ = config
     return [
         _make(),
         "-f",
@@ -377,6 +450,7 @@ def _make_args(root, common, config, jobs, variant="all"):
         f"PS_COMMON={common}",
         f"PS_PCH={str(pch).lower()}",
         "PS_EXTRA_FLAGS=" + " ".join(extra),
+        "PS_LINK_FLAGS=" + " ".join(link_flags),
         "PS_SERVICE_OBJECTS=" + " ".join(name + ".o" for name in _service_objects(variant)),
     ]
 
@@ -482,11 +556,11 @@ def _ensure_stanc(root, jobs):
         return _check_stanc(root)
 
 
-def prepare_stan(root=None, *, jobs=None, services=None):
+def prepare_stan(root=None, *, jobs=None, services=None, lto=None):
     """Precompile the common header, Stan libraries and selected service objects."""
     root = _source_check(_root_path(root))
     jobs = _jobs(jobs)
-    config = _config(root)
+    config = _config(root, lto=lto)
     variant = _service_variant(services)
     cache = root / _CACHE
     cache.mkdir(exist_ok=True)
@@ -517,7 +591,7 @@ def prepare_stan(root=None, *, jobs=None, services=None):
     return root, common, config
 
 
-def install_stan(root=None, *, jobs=None, prepare=True, services=None):
+def install_stan(root=None, *, jobs=None, prepare=True, services=None, lto=None):
     """Fetch the official, complete source tarball; never overwrite an existing tree."""
     root = _root_path(root)
     _check_path(root)
@@ -543,7 +617,7 @@ def install_stan(root=None, *, jobs=None, prepare=True, services=None):
                 source.rename(root)
         _source_check(root)
     if prepare:
-        prepare_stan(root, jobs=jobs, services=services)
+        prepare_stan(root, jobs=jobs, services=services, lto=lto)
     return root
 
 
@@ -680,6 +754,7 @@ def build_model(
     cpu_target=None,
     derivatives=None,
     services="all",
+    lto=None,
     info=None,
 ):
     """Build one model with a bounded job pool and reuse shared compiled parts."""
@@ -687,7 +762,7 @@ def build_model(
     jobs = _jobs(jobs)
     headers = headers or {}
     config = _config(
-        root, build_profile=build_profile, cpu_target=cpu_target, derivatives=derivatives
+        root, build_profile=build_profile, cpu_target=cpu_target, derivatives=derivatives, lto=lto
     )
     started = time.perf_counter()
     variant = _service_variant(services)
@@ -710,6 +785,9 @@ def build_model(
                 jobs=jobs,
                 common_cache_hit=common_hit,
                 compiler_flags=list(config[4]),
+                link_flags=list(config[7]),
+                lto=bool(config[7]),
+                linker=config[8],
                 derivative_order=config[6],
                 common_directory=str(root / common),
                 library_path=str(library),

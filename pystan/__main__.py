@@ -25,11 +25,12 @@ def main():
         ),
         default=None,
     )
+    parser.add_argument("--lto", action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args()
     if args.command == "install":
-        print(install_stan(args.stan_home, jobs=args.jobs, services=args.services))
+        print(install_stan(args.stan_home, jobs=args.jobs, services=args.services, lto=args.lto))
     else:
-        print(prepare_stan(args.stan_home, jobs=args.jobs, services=args.services)[0])
+        print(prepare_stan(args.stan_home, jobs=args.jobs, services=args.services, lto=args.lto)[0])
 
 
 if __name__ == "__main__":

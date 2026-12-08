@@ -220,6 +220,7 @@ class StanModel:
         cpu_target=None,
         derivatives=None,
         services=None,
+        lto=None,
         stanc_options=None,
         user_header=None,
         cpp_include_paths=None,
@@ -235,6 +236,7 @@ class StanModel:
         build_jobs = _build._jobs(build_jobs)
         self._build_jobs = build_jobs
         self._services = _build._service_mode(services)
+        self._lto = _build._lto_setting(lto)
         from . import _external
 
         external, addresses = _external.validate(external_functions, self._derivatives)
@@ -299,6 +301,7 @@ class StanModel:
             cpu_target=self._cpu_target,
             derivatives=self._derivatives,
             services=self._services,
+            lto=self._lto,
             info=self.build_info,
         )
         self._library = _build.load_library(self.library_path, self._stan_home)
@@ -331,6 +334,7 @@ class StanModel:
                     cpu_target=self._cpu_target,
                     derivatives=self._derivatives,
                     services=service,
+                    lto=self._lto,
                     info=info,
                 )
                 library = _build.load_library(path, self._stan_home)
@@ -366,6 +370,7 @@ class StanModel:
         cpu_target=None,
         derivatives=None,
         services=None,
+        lto=None,
         external_functions=None,
     ):
         """Compile a trusted portable source bundle or reuse the local cache."""
@@ -389,6 +394,7 @@ class StanModel:
             if derivatives is not None
             else info.get("derivatives", "first"),
             services=services,
+            lto=lto,
             external_functions=external_functions,
         )
 
@@ -990,6 +996,7 @@ class StanModel:
     def __setstate__(self, state):
         self.__dict__.update(state)
         self._services = getattr(self, "_services", "all")
+        self._lto = getattr(self, "_lto", False)
         self._build_jobs = getattr(self, "_build_jobs", None)
         self._external_functions, self._external_addresses = {}, ()
         self.library_path = _build.build_model(
@@ -1001,6 +1008,7 @@ class StanModel:
             cpu_target=getattr(self, "_cpu_target", None),
             derivatives=getattr(self, "_derivatives", None),
             services=self._services,
+            lto=self._lto,
         )
         self._library = _build.load_library(self.library_path, self._stan_home)
         self._initialize_services()
@@ -1022,6 +1030,7 @@ def stan(
     cpu_target=None,
     derivatives=None,
     services=None,
+    lto=None,
     include_paths=None,
     stanc_options=None,
     user_header=None,
@@ -1045,6 +1054,7 @@ def stan(
         cpu_target=cpu_target,
         derivatives=derivatives,
         services=services,
+        lto=lto,
         include_paths=include_paths,
         stanc_options=stanc_options,
         user_header=user_header,

@@ -308,6 +308,7 @@ def test_lazy_service_routing(fake_model, monkeypatch, tmp_path):
     model._build_profile = "default"
     model._cpu_target = "portable"
     model._derivatives = "first"
+    model._lto = False
     model._external_functions = {}
     model._external_addresses = ()
     model.build_info = {}

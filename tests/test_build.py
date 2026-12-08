@@ -4,6 +4,7 @@ import ctypes
 import os
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -12,10 +13,11 @@ from pystan import _build
 
 @pytest.mark.parametrize("compiler_name", ["g++", "clang++"])
 @pytest.mark.parametrize("use_pch", [True, False])
+@pytest.mark.parametrize("lto", [False, True])
 @pytest.mark.skipif(
     os.name == "nt", reason="POSIX fixture; real Windows build is covered by native CI"
 )
-def test_single_model_make_graph(tmp_path, monkeypatch, compiler_name, use_pch):
+def test_single_model_make_graph(tmp_path, monkeypatch, compiler_name, use_pch, lto):
     compiler = shutil.which(compiler_name)
     make = shutil.which("make")
     if not compiler or not make:
@@ -23,6 +25,14 @@ def test_single_model_make_graph(tmp_path, monkeypatch, compiler_name, use_pch):
     version = subprocess.check_output([compiler, "--version"], text=True)
     if compiler_name == "g++" and "clang" in version.lower():
         pytest.skip("g++ is a Clang alias; the clang++ case tests this compiler")
+    if (
+        lto
+        and compiler_name == "clang++"
+        and sys.platform != "darwin"
+        and not shutil.which("ld.lld")
+    ):
+        pytest.skip("Clang LTO requires LLD")
+    monkeypatch.setenv("PYSTAN_LTO", str(int(lto)))
     root = tmp_path / "stan"
     root.mkdir()
     sources = tmp_path / "bridge"
@@ -102,6 +112,10 @@ extern "C" __attribute__((visibility("default"))) int answer() {
     density = _build.build_model(cpp, root, jobs=3, services="lazy", info=info)
     assert ctypes.CDLL(str(density)).answer() == -264
     assert info["service_variant"] == "density" and not info["model_object_present"]
+    assert info["lto"] == lto
+    if lto:
+        assert any("-flto" in flag for flag in info["compiler_flags"])
+        assert any("-flto" in flag for flag in info["link_flags"])
     common = next((root / _build._CACHE).glob("common-*"))
     assert {p.stem for p in common.glob("*.o")} == {"services", "unavailable_density"}
     model_object = density.parent / "model.o"
@@ -231,3 +245,14 @@ def test_job_budget_and_profiles(monkeypatch, tmp_path):
     assert any(flag in {"-O2", "/O2"} for flag in flags)
     with pytest.raises(ValueError):
         _build._build_settings("fast", "portable", "first")
+
+
+def test_lto_setting(monkeypatch):
+    monkeypatch.setenv("PYSTAN_LTO", "1")
+    assert _build._lto_setting() is True
+    assert _build._lto_setting(False) is False
+    monkeypatch.setenv("PYSTAN_LTO", "bad")
+    with pytest.raises(ValueError, match="PYSTAN_LTO"):
+        _build._lto_setting()
+    with pytest.raises(ValueError, match="boolean"):
+        _build._lto_setting("false")
