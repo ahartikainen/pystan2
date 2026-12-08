@@ -541,3 +541,43 @@ def test_sampling_profile(models):
     assert all(value >= 0 for value in chain.values())
     assert chain["service_seconds"] >= chain["storage_seconds"]
     assert chain["warmup_seconds"] > 0 and chain["sampling_seconds"] > 0
+
+
+@pytest.mark.parametrize("tp,gq", [(False, False), (True, False), (False, True), (True, True)])
+def test_skip_output_blocks(tp, gq):
+    model = StanModel(
+        model_code="""
+parameters { real x; }
+transformed parameters { real twice = 2*x; }
+model { x ~ normal(0, 1); }
+generated quantities { real triple = 3*x; }
+"""
+    )
+    kw = dict(chains=1, iter_warmup=20, iter_sampling=20, seed=92, inits=0)
+    full = model.sample(**kw)
+    fit = model.sample(**kw, save_transformed=tp, save_generated=gq, profile=True)
+    assert set(fit.model_pars) == {"x"} | ({"twice"} if tp else set()) | (
+        {"triple"} if gq else set()
+    )
+    np.testing.assert_array_equal(fit["x"], full["x"])
+    for name in fit.model_pars:
+        np.testing.assert_array_equal(fit[name], full[name])
+    assert fit.sampling_profile["chains"][1]["forward_calls"] > 0
+    assert fit.sampling_profile["chains"][1]["output_calls"] > 0
+    restored = model.generate_quantities(previous_fit=fit, seed=1)
+    np.testing.assert_allclose(restored["triple"], 3 * fit["x"])
+
+
+def test_skip_generated_execution():
+    model = StanModel(
+        model_code="""
+parameters { real x; }
+model { x ~ normal(0, 1); }
+generated quantities { real y = 0; reject("must not run"); }
+"""
+    )
+    fit = model.sample(
+        chains=1, iter_warmup=0, iter_sampling=3, inits=0, seed=2, save_generated=False
+    )
+    assert set(fit.model_pars) == {"x"}
+    assert "must not run" not in " ".join(fit.messages)

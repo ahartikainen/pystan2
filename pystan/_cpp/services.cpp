@@ -1,5 +1,6 @@
 // GPL-3.0-only. Common model lifecycle, output callbacks and dispatch.
 #include "service_common.hpp"
+#include "sampling_model.hpp"
 #include <stan/io/json/json_data.hpp>
 #include <stan/math/rev/core/chainablestack.hpp>
 #include <stan/model/log_prob_grad.hpp>
@@ -77,6 +78,11 @@ struct State {
     }
     for (const auto& name : parameters) out << "B\t" << name << '\n';
     for (const auto& name : unconstrained_names) out << "U\t" << name << '\n';
+    Names tp_names, gq_names;
+    model->get_param_names(tp_names, true, false);
+    model->get_param_names(gq_names, false, true);
+    for (const auto& name : tp_names) out << "T\t" << name << '\n';
+    for (const auto& name : gq_names) out << "G\t" << name << '\n';
     metadata = out.str();
   }
 };
@@ -180,7 +186,8 @@ struct ArrayWriter final : stan::callbacks::writer {
   bool is_valid() const noexcept override { return true; }
 };
 
-Names columns(const State& state, int algorithm) {
+Names columns(const State& state, const ps_options& options) {
+  const int algorithm = options.algorithm;
   Names result{"lp__", "accept_stat__"};
   if (algorithm == 0) {
     result.insert(result.end(), {"stepsize__", "treedepth__", "n_leapfrog__", "divergent__", "energy__"});
@@ -193,7 +200,10 @@ Names columns(const State& state, int algorithm) {
   } else if (algorithm == 8) {
     result = {"lp_approx__", "lp__", "path__"};
   }
-  result.insert(result.end(), state.flat.begin(), state.flat.end());
+  const auto& flat = algorithm > 1 ? state.flat
+      : options.save_transformed ? (options.save_generated ? state.flat : state.with_tp)
+      : options.save_generated ? state.with_gq : state.parameters;
+  result.insert(result.end(), flat.begin(), flat.end());
   return result;
 }
 }
@@ -232,7 +242,10 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
       Interrupt interrupt(cancel, cancel_arg, progress, progress_arg, *o);
       Log logger;
       stan::callbacks::writer init_writer, diagnostic_writer;
-      auto names = columns(state, o->algorithm);
+      auto names = columns(state, *o);
+      ps::SamplingModel adapter(model, *o);
+      Model& sampling_model = (o->profile || !o->save_transformed || !o->save_generated)
+                                 ? static_cast<Model&>(adapter) : model;
       if ((!selected && names.size() != cols) || cols > names.size() || stride < rows || !out || !rows)
         throw std::runtime_error("Invalid output buffer dimensions");
       if (selected) {
@@ -243,7 +256,7 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
       ArrayWriter writer(out, rows, cols, stride, std::move(names), selected, progress, progress_arg, o->profile);
       int code;
       if (o->algorithm == 1) {
-        code = ps::fixed(model, init, *o, interrupt, logger, init_writer, writer,
+        code = ps::fixed(sampling_model, init, *o, interrupt, logger, init_writer, writer,
                          diagnostic_writer);
       } else if (o->algorithm >= 2 && o->algorithm <= 4) {
         code = ps::optimize(model, init, *o, interrupt, logger, init_writer, writer);
@@ -255,7 +268,7 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
       } else if (o->algorithm == 8) {
         code = ps::pathfinder(model, init, *o, interrupt, logger, init_writer, writer);
       } else if (o->algorithm == 0) {
-        code = ps::nuts(model, init, *o, interrupt, logger, init_writer, writer,
+        code = ps::nuts(sampling_model, init, *o, interrupt, logger, init_writer, writer,
                         diagnostic_writer);
       } else {
         throw std::runtime_error("Unsupported Stan algorithm");

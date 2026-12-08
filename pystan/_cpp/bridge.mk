@@ -42,7 +42,7 @@ PS_OBJECTS = $(addprefix $(PS_COMMON)/,$(PS_SERVICE_OBJECTS))
 ps_prepare: bin/stanc$(EXE) $(SUNDIALS_TARGETS) $(TBB_TARGETS) $(PS_HEADER) $(PS_OBJECTS)
 
 # Independent service translation units; Make schedules them after the PCH.
-$(PS_OBJECTS): $(PS_COMMON)/%.o: $(PS_COMMON)/%.cpp $(PS_COMMON)/service_common.hpp $(PS_COMMON)/abi.h $(wildcard $(PS_COMMON)/unavailable.hpp) $(PS_HEADER)
+$(PS_OBJECTS): $(PS_COMMON)/%.o: $(PS_COMMON)/%.cpp $(PS_COMMON)/service_common.hpp $(PS_COMMON)/abi.h $(wildcard $(PS_COMMON)/*.hpp) $(PS_HEADER)
 	$(PS_RUN) $(COMPILE.cpp) $(PS_FLAGS) $(PS_USE_PCH) -o $@ $<
 
 ifneq ($(PS_MODEL),)

@@ -384,6 +384,8 @@ class Library {
     PS_OPTION(tol_obj); PS_OPTION(tol_rel_obj); PS_OPTION(tol_grad);
     PS_OPTION(tol_rel_grad); PS_OPTION(tol_param); PS_OPTION(eta);
     o.threads_per_chain = 1; PS_OPTION(threads_per_chain);
+    o.save_transformed = 1; PS_OPTION(save_transformed);
+    o.save_generated = 1; PS_OPTION(save_generated);
     if (o.threads_per_chain < 1) throw py::value_error("threads_per_chain must be positive");
 #undef PS_OPTION
     if (output.ndim() != 3 || !output.dtype().is(py::dtype::of<double>()) ||
@@ -427,6 +429,7 @@ class Library {
 #define PS_TIME(x) result[#x] = timing.x
       PS_TIME(construction_seconds); PS_TIME(service_seconds); PS_TIME(initialization_seconds);
       PS_TIME(warmup_seconds); PS_TIME(sampling_seconds); PS_TIME(storage_seconds);
+      PS_TIME(forward_seconds); PS_TIME(output_seconds); PS_TIME(forward_calls); PS_TIME(output_calls);
 #undef PS_TIME
       return py::make_tuple(std::string(error.data()), adaptation, result);
     }

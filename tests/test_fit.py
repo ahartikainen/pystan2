@@ -165,3 +165,19 @@ def test_ordered_default(fit):
     assert fit.variable("theta", copy=True).flags.writeable
     assert "_permutations" not in fit.__dict__
     assert fit.extract("theta", permuted=True)["theta"].shape == (15,)
+
+
+def test_output_block_metadata():
+    from pystan.fit import _Layout
+
+    metadata = "P\t1\nV\tx\nV\ttp\nV\tgq\nV\tempty\t0\nC\tx\nC\ttp\nC\tgq\nA\tx\nB\tx\nU\tx\nT\tx\nT\ttp\nT\tempty\nG\tx\nG\tgq\n"
+    for tp, gq, expected in (
+        (False, False, ["x"]),
+        (True, False, ["x", "tp", "empty"]),
+        (False, True, ["x", "gq"]),
+        (True, True, ["x", "tp", "gq", "empty"]),
+    ):
+        layout, n = _Layout.from_metadata(metadata, (), save_transformed=tp, save_generated=gq)
+        assert n == 1
+        assert list(layout.variables) == expected
+        assert list(layout.flat) == [name for name in expected if name != "empty"]

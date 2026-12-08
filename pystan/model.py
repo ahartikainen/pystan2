@@ -429,6 +429,8 @@ class StanModel:
         init_radius=2.0,
         pars=None,
         output_vars=None,
+        save_transformed=True,
+        save_generated=True,
         progress=False,
         on_draws=None,
         refresh=1,
@@ -463,7 +465,13 @@ class StanModel:
         diagnostics = FIXED_COLUMNS if fixed_param else NUTS_COLUMNS
         library = self._service_library("fixed" if fixed_param else "nuts")
         metadata_start = time.perf_counter() if profile else None
-        layout, nparams = _Layout.from_metadata(library.describe(encoded, seed), diagnostics)
+        metadata = library.describe(encoded, seed)
+        layout, nparams = _Layout.from_metadata(
+            metadata,
+            diagnostics,
+            save_transformed=bool(save_transformed),
+            save_generated=bool(save_generated),
+        )
         metadata_seconds = time.perf_counter() - metadata_start if profile else None
         if nparams == 0 and not fixed_param:
             raise ValueError("Model has no unconstrained parameters; use fixed_param=True")
@@ -498,6 +506,8 @@ class StanModel:
             "samples": samples,
             "thin": thin,
             "save_warmup": int(bool(save_warmup)),
+            "save_transformed": int(bool(save_transformed)),
+            "save_generated": int(bool(save_generated)),
             "algorithm": int(bool(fixed_param)),
             "threads_per_chain": threads_per_chain,
             "profile": bool(profile),
@@ -642,6 +652,8 @@ class StanModel:
         on_draws = kwargs.pop("on_draws", None)
         output_vars = kwargs.pop("output_vars", None)
         profile = kwargs.pop("profile", False)
+        save_transformed = kwargs.pop("save_transformed", True)
+        save_generated = kwargs.pop("save_generated", True)
         threads_per_chain = kwargs.pop("threads_per_chain", 1)
         kwargs.pop("check_hmc_diagnostics", None)
         if kwargs:
@@ -667,6 +679,8 @@ class StanModel:
             on_draws=on_draws,
             refresh=refresh,
             profile=profile,
+            save_transformed=save_transformed,
+            save_generated=save_generated,
         )
 
     def bind(self, data=None, *, seed=None, batch_workers=1):

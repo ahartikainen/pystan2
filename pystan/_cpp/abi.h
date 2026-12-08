@@ -16,7 +16,8 @@
 // Optional per-chain profiling; owned by the caller for the duration of ps_run.
 struct ps_profile {
   double construction_seconds, service_seconds, initialization_seconds, warmup_seconds,
-         sampling_seconds, storage_seconds;
+         sampling_seconds, storage_seconds, forward_seconds, output_seconds;
+  uint64_t forward_calls, output_calls;
 };
 struct ps_options {
   uint32_t seed, chain;
@@ -27,6 +28,7 @@ struct ps_options {
   int32_t adapt_iterations, eval_elbo, calculate_lp, threads_per_chain;
   double init_alpha, tol_obj, tol_rel_obj, tol_grad, tol_rel_grad, tol_param, eta;
   ps_profile* profile;
+  int32_t save_transformed, save_generated;
 };
 // 0 = NUTS, 1 = fixed parameter, 2 = LBFGS, 3 = BFGS, 4 = Newton,
 // 5 = meanfield, 6 = fullrank, 7 = Laplace, 8 = single-path Pathfinder.

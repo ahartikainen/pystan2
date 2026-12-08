@@ -146,9 +146,13 @@ class _Layout:
         self.lookup = dict(zip(self.columns, range(len(self.columns)), strict=True))
 
     @classmethod
-    def from_metadata(cls, text, diagnostics, *, parameters_only=False):
+    def from_metadata(
+        cls, text, diagnostics, *, parameters_only=False, save_transformed=True, save_generated=True
+    ):
         names, dims, flat = [], [], []
         nparams = None
+        blocks = {"T": set(), "G": set()}
+        parameters_only = parameters_only or not (save_transformed or save_generated)
         for line in text.splitlines():
             kind, *items = line.split("\t")
             if kind == "P":
@@ -158,10 +162,17 @@ class _Layout:
                 dims.append(tuple(map(int, items[1:])))
             elif kind == ("B" if parameters_only else "C"):
                 flat.append(items[0])
+            elif kind in blocks:
+                blocks[kind].add(items[0])
             elif kind not in {"A", "B", "U", "V", "C"}:
                 raise ValueError(f"Unknown model metadata record: {kind}")
         if nparams is None:
             raise ValueError("Stan metadata has no unconstrained parameter count")
+        if not parameters_only and not (save_transformed and save_generated):
+            allowed = blocks["T" if save_transformed else "G"]
+            keep = [(name, dim) for name, dim in zip(names, dims, strict=True) if name in allowed]
+            names, dims = [item[0] for item in keep], [item[1] for item in keep]
+            flat = [name for name in flat if name.split(".")[0] in allowed]
         return cls(names, dims, flat, diagnostics), nparams
 
     def select(self, names):
