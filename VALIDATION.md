@@ -268,3 +268,22 @@ source and Windows compiler unavailable). Rerun Windows CI and the derivative
 benchmark to verify the actual fix. The seven successful benchmark JSON
 artifacts are not part of the supplied CI log ZIP; timings are not inferred
 from job durations.
+
+## External function service-cache regression
+
+The supplied CI logs (`logs_129820697368.zip`) contain five failed jobs, each
+with 27 passed native tests and one failed assertion in the scalar external
+function integration test. The default NUTS build had already populated the
+complete service-library cache, so `model_object_reused=None` was correct.
+The test now explicitly starts with the density-only service, distinguishes
+new links from complete library cache hits, checks model-object timestamps,
+and exercises a second lazy model loading the cached NUTS variant. The
+build-graph fixture independently asserts both cache outcomes, including the
+absence of native build tasks on a complete hit. Production code is unchanged.
+
+Ruff 0.17.6 formatting and linting passed. Targeted external-function and
+build-graph fixture tests passed (17 passed, 1 native test deselected). The
+real Stan integration test was not rerun locally; rerun the native CI matrix.
+The separately supplied derivative benchmark (`paired-Windows-derivatives (1).zip`)
+reports complete execution and passing analytical checks for both workloads,
+confirming the Windows Gaussian GLM compilation fix in that configuration.

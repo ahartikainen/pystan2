@@ -142,9 +142,18 @@ extern "C" __attribute__((visibility("default"))) int answer() {
     assert info["model_cache_hit"]
     assert info["native_tasks"] == []
     assert info["native_task_seconds_by_kind"] == {}
-    # The public default now selects NUTS; retain coverage of eager builds.
+    # The public default now selects NUTS. A complete library cache hit is
+    # different from a fresh link that reuses the existing model object.
     monkeypatch.delenv("PYSTAN_SERVICES", raising=False)
-    assert _build.build_model(cpp, root, jobs=3) == nuts
+    calls.clear()
+    assert _build.build_model(cpp, root, jobs=3, info=info) == nuts
+    assert info["model_cache_hit"] is True
+    assert info["model_object_present"]
+    assert info["model_object_reused"] is None
+    assert info["native_tasks"] == []
+    assert info["native_command_seconds"] == 0.0
+    assert model_object.stat().st_mtime_ns == object_time
+    assert not any("ps_model" in call for call in calls)
     library = _build.build_model(cpp, root, jobs=3, services="all")
     assert ctypes.CDLL(str(library)).answer() == 42
     assert any("-j3" in call and "ps_model" in call for call in calls)

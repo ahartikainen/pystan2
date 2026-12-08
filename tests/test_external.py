@@ -142,6 +142,7 @@ def test_stan_external_scalar(tmp_path, callbacks):
         model_code="functions { real custom(real x); } parameters { real x; } model { target += custom(x); }",
         external_functions=entries,
         derivatives="second",
+        services="lazy",
     )
     bound = model.bind()
     assert bound.log_prob([3.0], propto=False) == -4.5
@@ -152,12 +153,38 @@ def test_stan_external_scalar(tmp_path, callbacks):
     path = model.save(tmp_path / "model.zip")
     with pytest.raises(ValueError, match="callbacks"):
         StanModel.load(path)
-    reloaded = StanModel.load(path, external_functions=entries)
-    assert reloaded.bind().log_prob([3.0]) == -4.5
+    reloaded = StanModel.load(path, external_functions=entries, services="lazy")
+    reloaded_bound = reloaded.bind()
+    assert reloaded_bound.log_prob([3.0]) == -4.5
+    assert reloaded.library_path == model.library_path
 
-    lazy = StanModel.load(path, external_functions=entries, services="lazy")
-    lazy_bound = lazy.bind()
-    fit = lazy.sample(chains=1, iter_warmup=20, iter_sampling=10, seed=3)
+    # Start with density only so a fresh CI cache exercises registration in a
+    # newly linked NUTS variant. A repeated local run may already have it.
+    obj = model.library_path.parent / ("model.obj" if os.name == "nt" else "model.o")
+    stamp = obj.stat().st_mtime_ns
+    kwargs = dict(chains=1, iter_warmup=20, iter_sampling=10, seed=3)
+    fit = model.sample(**kwargs)
     assert np.isfinite(fit.draws()).all()
-    assert lazy_bound.log_prob([3.0]) == -4.5
-    assert lazy.build_info["service_builds"]["nuts"]["model_object_reused"]
+    info = model.build_info["service_builds"]["nuts"]
+    assert info["model_object_present"]
+    if info["model_cache_hit"]:
+        assert info["model_object_reused"] is None
+        assert info["native_tasks"] == []
+    else:
+        assert info["model_object_reused"] is True
+    assert obj.stat().st_mtime_ns == stamp
+    assert bound.log_prob([3.0]) == -4.5
+
+    # Loading a service in another lazy model must hit the complete library
+    # cache, not relink the model object. Both density handles remain usable.
+    cached_fit = reloaded.sample(**kwargs)
+    cached = reloaded.build_info["service_builds"]["nuts"]
+    assert cached["library_path"] == info["library_path"]
+    assert cached["model_cache_hit"] is True
+    assert cached["model_object_present"]
+    assert cached["model_object_reused"] is None
+    assert cached["native_tasks"] == []
+    assert cached["native_command_seconds"] == 0.0
+    assert obj.stat().st_mtime_ns == stamp
+    np.testing.assert_array_equal(cached_fit.draws(), fit.draws())
+    assert reloaded_bound.log_prob([3.0]) == -4.5

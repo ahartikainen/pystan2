@@ -718,7 +718,11 @@ Previously bound models and fit objects keep their original native handles;
 no loaded DLL is replaced when another service is requested. Unsupported
 inference entry points in a restricted library report an error rather than
 silently falling back. Native external callbacks are registered in every
-loaded variant. `model.build_info["service_builds"]` records additional builds.
+loaded variant. `model.build_info["service_builds"]` records additional service
+loads. A complete library cache hit reports `model_cache_hit=True`,
+`model_object_reused=None` (not applicable) and no native build tasks. A new
+link that reuses the existing model object reports `model_cache_hit=False`
+and `model_object_reused=True`.
 
 To prepare only the density path on installation:
 
