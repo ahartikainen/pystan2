@@ -770,5 +770,20 @@ repetitions); the report includes all timings and median throughput, along
 with independent analytical checks of the Gaussian regression density,
 gradient and HVP. The optional GitHub Actions **Stan performance benchmarks**
 workflow runs these four modes in separate fresh runner jobs and saves JSON
-reports. For precise speedup estimates, rerun on the same local machine;
-different hosted runners can have different hardware and load.
+reports. Manual dispatch requires the workflow to exist on the repository's
+default branch. Before merging it, launch the same benchmark matrix from the
+current commit by pushing to a new benchmark branch (choose one):
+
+```console
+git push origin HEAD:refs/heads/benchmark/windows/run-01
+git push origin HEAD:refs/heads/benchmark/linux/run-01
+git push origin HEAD:refs/heads/benchmark/macos/run-01
+```
+
+These commands leave the local branch and default branch unchanged. Windows
+push-triggered runs use official clang-cl. For another run of the same commit,
+use a new branch name such as `run-02`. Normal CI also runs on these pushes.
+Manual dispatch retains its runner and Windows compiler choices.
+
+For precise speedup estimates, rerun on the same local machine; different
+hosted runners can have different hardware and load.

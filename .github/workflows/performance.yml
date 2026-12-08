@@ -1,5 +1,10 @@
 name: Stan performance benchmarks
 on:
+  push:
+    branches:
+      - 'benchmark/linux/**'
+      - 'benchmark/windows/**'
+      - 'benchmark/macos/**'
   workflow_dispatch:
     inputs:
       runner:
@@ -18,7 +23,8 @@ permissions:
 
 jobs:
   performance:
-    runs-on: ${{ inputs.runner }}
+    # Push events have no workflow_dispatch inputs.
+    runs-on: ${{ inputs.runner || (startsWith(github.ref_name, 'benchmark/windows/') && 'windows-2022') || (startsWith(github.ref_name, 'benchmark/macos/') && 'macos-15') || 'ubuntu-latest' }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -29,7 +35,7 @@ jobs:
           - {name: nuts, services: nuts, lto: '--no-lto'}
           - {name: nuts-lto, services: nuts, lto: '--lto'}
     env:
-      PYSTAN_WINDOWS_PROFILE: ${{ inputs.windows_profile }}
+      PYSTAN_WINDOWS_PROFILE: ${{ inputs.windows_profile || 'official-clang-cl' }}
       PYSTAN_OPT_LEVEL: '2'
       PYTHONUTF8: '1'
     steps:
@@ -52,11 +58,11 @@ jobs:
       - run: python -m benchmarks.inference --install-source --require-cold --jobs 2 --services ${{ matrix.services }} ${{ matrix.lto }} --output reports/${{ matrix.name }}.json
       - uses: actions/upload-artifact@v4
         with:
-          name: performance-${{ inputs.runner }}-${{ matrix.name }}
+          name: performance-${{ runner.os }}-${{ matrix.name }}
           path: reports/*.json
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: performance-logs-${{ inputs.runner }}-${{ matrix.name }}
+          name: performance-logs-${{ runner.os }}-${{ matrix.name }}
           path: ${{ env.PYSTAN_STAN_HOME }}/pystan-poc/**/*.log
           if-no-files-found: ignore
