@@ -1,0 +1,189 @@
+"""Selected PyStan 3-style interfaces backed by this in-process StanModel.
+
+Use ``from pystan import pystan3api as stan``. This does not install or
+replace the top-level ``stan`` package, start httpstan, or emulate its HTTP API.
+"""
+
+from collections.abc import Mapping
+from copy import deepcopy
+
+import numpy as np
+
+from .model import StanModel, _json_mapping, _seed
+
+
+class Fit(Mapping):
+    """PyStan 3 draw access over a native fit, with the original fit retained."""
+
+    def __init__(self, fit):
+        self.native_fit = fit
+        self.param_names = tuple(fit._layout.variables)
+        self.constrained_param_names = fit._layout.flat
+        self.dims = tuple(v.dims for v in fit._layout.variables.values())
+        self.sample_and_sampler_param_names = fit._layout.diagnostics
+        self.num_chains = fit.chains
+        settings = getattr(fit, "_inference_settings", {})
+        self.num_thin = settings.get("thin", 1)
+        self.num_warmup = settings.get("iter_warmup", fit.num_draws_warmup)
+        self.num_samples = settings.get("iter_sampling", fit.num_draws_sampling)
+        self.save_warmup = bool(fit.num_draws_warmup)
+
+    def __iter__(self):
+        return iter(self.param_names)
+
+    def __len__(self):
+        return len(self.param_names)
+
+    def __contains__(self, key):
+        return key in self.param_names
+
+    def __getitem__(self, key):
+        fit = self.native_fit
+        if key in fit._layout.lookup:
+            # Scalar names (including individual indexed columns and sampler
+            # diagnostics) always have a leading dimension of size one.
+            value = fit.draws(inc_warmup=True)[:, :, fit._layout.lookup[key]]
+        elif key in fit._layout.variables:
+            value = fit.variable(key, inc_warmup=True)
+        else:
+            raise KeyError(key)
+        total = value.shape[0] * value.shape[1]
+        if value.ndim == 2:
+            result = value.reshape(1, total, order="C")
+        else:
+            result = np.moveaxis(value, (0, 1), (-2, -1)).reshape(
+                (*value.shape[2:], total), order="C"
+            )
+        result.setflags(write=False)
+        return result
+
+    def to_frame(self):
+        """Pandas columns in Stan order; rows interleave chains at each draw."""
+        import pandas as pd
+
+        raw = self.native_fit.draws(inc_warmup=True)
+        frame = pd.DataFrame(
+            raw.reshape(-1, raw.shape[-1], order="C"), columns=self.native_fit.column_names
+        )
+        frame.index.name = "draws"
+        frame.columns.name = "parameters"
+        return frame
+
+    def to_datatree(self, **kwargs):
+        return self.native_fit.to_datatree(**kwargs)
+
+    def to_netcdf(self, path, **kwargs):
+        return self.native_fit.to_netcdf(path, **kwargs)
+
+    def to_zarr(self, path, **kwargs):
+        return self.native_fit.to_zarr(path, **kwargs)
+
+    def __repr__(self):
+        return f"<pystan3api.Fit {len(self)} variables, {self.num_chains} chains>"
+
+
+_CONTROL = {
+    "delta": "adapt_delta",
+    "gamma": "adapt_gamma",
+    "kappa": "adapt_kappa",
+    "t0": "adapt_t0",
+    "init_buffer": "adapt_init_buffer",
+    "term_buffer": "adapt_term_buffer",
+    "window": "adapt_window",
+    "max_depth": "max_treedepth",
+    "stepsize": "stepsize",
+    "stepsize_jitter": "stepsize_jitter",
+    "adapt_engaged": "adapt_engaged",
+}
+
+
+class Model:
+    """Compiled Stan model with data and seed bound at build time."""
+
+    def __init__(self, native_model, data=None, random_seed=None):
+        self.native_model = native_model
+        self.program_code = native_model.model_code
+        self.model_name = native_model.model_name
+        self._data = _json_mapping(data)
+        self.random_seed = None if random_seed is None else _seed(random_seed)
+        self._bound = native_model.bind(self._data, seed=self.random_seed)
+        layout = self._bound._layout
+        self.param_names = tuple(layout.variables)
+        self.constrained_param_names = layout.flat
+        self.dims = tuple(v.dims for v in layout.variables.values())
+
+    @property
+    def data(self):
+        return deepcopy(self._data)
+
+    def _sample(self, num_chains, fixed, kwargs):
+        options = dict(kwargs)
+        for forbidden in ("data", "chain", "random_seed", "seed", "chains", "fixed_param"):
+            if forbidden in options:
+                raise TypeError(f"{forbidden} is managed by the PyStan 3 model")
+        for old, new in (
+            ("num_warmup", "iter_warmup"),
+            ("num_samples", "iter_sampling"),
+            ("num_thin", "thin"),
+            ("init", "inits"),
+        ):
+            if old in options:
+                if new in options:
+                    raise TypeError(f"Specify only one spelling of {old}")
+                options[new] = options.pop(old)
+        options.setdefault("iter_warmup", 0 if fixed else 1000)
+        options.setdefault("iter_sampling", 1000)
+        if fixed and options["iter_warmup"] != 0:
+            raise ValueError("Fixed parameter sampling requires zero warmup")
+        control = dict(options.pop("control", {}))
+        for old, new in _CONTROL.items():
+            if old in options:
+                if new in control:
+                    raise TypeError(f"Duplicate sampler control {old}")
+                control[new] = options.pop(old)
+        if fixed and control:
+            raise ValueError("NUTS controls do not apply to fixed parameters")
+        if not fixed:
+            options["control"] = control
+        fit = self.native_model.sample(
+            self._data, chains=num_chains, seed=self.random_seed, fixed_param=fixed, **options
+        )
+        return Fit(fit)
+
+    def sample(self, *, num_chains=4, **kwargs):
+        return self._sample(num_chains, False, kwargs)
+
+    def hmc_nuts_diag_e_adapt(self, *, num_chains=4, **kwargs):
+        if "metric" in kwargs and kwargs["metric"] != "diag_e":
+            raise ValueError("This service requires a diagonal metric")
+        if kwargs.get("adapt_engaged", True) is not True:
+            raise ValueError("This service requires adaptation")
+        kwargs["metric"] = "diag_e"
+        kwargs["adapt_engaged"] = True
+        return self.sample(num_chains=num_chains, **kwargs)
+
+    def fixed_param(self, *, num_chains=4, **kwargs):
+        return self._sample(num_chains, True, kwargs)
+
+    def log_prob(self, unconstrained_parameters, adjust_transform=True):
+        return self._bound.log_prob(unconstrained_parameters, jacobian=adjust_transform)
+
+    def grad_log_prob(self, unconstrained_parameters):
+        return self._bound.log_density_gradient(unconstrained_parameters)[1]
+
+    def unconstrain_pars(self, constrained_parameters):
+        return self._bound.unconstrain_array(constrained_parameters)
+
+    def constrain_pars(self, unconstrained_parameters, include_tparams=True, include_gqs=True):
+        return self._bound._native.constrain(
+            unconstrained_parameters,
+            _seed(self.random_seed),
+            1,
+            bool(include_tparams),
+            bool(include_gqs),
+        )
+
+
+def build(program_code, data=None, random_seed=None, **build_options):
+    """Compile a model and bind its data, using the existing native cache."""
+    return Model(StanModel(model_code=program_code, **build_options), data, random_seed)

@@ -919,3 +919,28 @@ def test_cancelled_disk_session(fake_model, tmp_path):
     assert sum(len(b.values) for b in read_batches(journal)) == 3
     assert sum(len(b.values) for b in session.iter_batches()) == 3
     assert not session._batches
+
+
+@pytest.mark.bridge
+def test_pystan3_bound_api(fake_model, monkeypatch):
+    from pystan import pystan3api as stan
+
+    monkeypatch.setattr(stan, "StanModel", lambda **kw: fake_model)
+    data = {"x": [1, 2]}
+    model = stan.build("fixture", data=data, random_seed=42)
+    data["x"][0] = 100
+    assert model.data == {"x": [1, 2]}
+    fit = model.sample(
+        num_chains=2, num_warmup=2, num_samples=4, num_thin=2, save_warmup=True, delta=0.9
+    )
+    assert fit["x"].shape == (1, 6)
+    assert fit.native_fit.seed == 42
+    assert fit.num_samples == 4
+    assert fit.native_fit._inference_settings["delta"] == 0.9
+    assert model.log_prob([2.0]) == -2.0
+    np.testing.assert_array_equal(model.grad_log_prob([2.0]), [-2.0])
+    np.testing.assert_array_equal(model.constrain_pars([2.0], False, False), [2.0])
+    np.testing.assert_array_equal(model.unconstrain_pars([2.0]), [2.0])
+    assert model.fixed_param(num_chains=1, num_samples=2)["x"].shape == (1, 2)
+    with pytest.raises(TypeError, match="managed"):
+        model.sample(seed=12)

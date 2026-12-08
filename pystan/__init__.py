@@ -2,6 +2,7 @@
 
 from ._build import MATH_VERSION, STAN_VERSION, BuildError, install_stan, prepare_stan, stanc
 from ._cancel import CancellationToken, InferenceCancelled
+from ._csv import load_csv
 from ._external import ExternalFunction
 from ._notebook import NotebookInference
 from ._progress import HistoryBatch
@@ -46,6 +47,7 @@ __all__ = [
     "StanOptimization",
     "load_model",
     "load_fit",
+    "load_csv",
     "stan",
     "stanc",
     "prepare_stan",

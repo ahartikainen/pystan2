@@ -339,6 +339,12 @@ class StanFit(Result):
     def _slice(self, inc_warmup=False):
         return self._draws if inc_warmup else self._draws[self._warmup :]
 
+    def to_csv(self, directory, *, inc_warmup=True):
+        """Export NUTS/fixed-param draws in CmdStan-style per-chain files."""
+        from ._csv import save_csv
+
+        return save_csv(self, directory, inc_warmup=inc_warmup)
+
     def draws(self, *, inc_warmup=False, concat_chains=False):
         """CmdStanPy-style array including method and model columns."""
         arr = self._slice(inc_warmup)
