@@ -355,3 +355,35 @@ def test_parallel_bound_batches(fake_model):
         parallel.log_prob_batch(np.zeros((2, 2)))
     with pytest.raises(ValueError, match="batch_workers"):
         fake_model.bind(batch_workers=0)
+
+
+@pytest.mark.bridge
+@pytest.mark.parametrize("workers", [1, 2, 4])
+def test_batched_hvp_and_selected_curvature(fake_model, workers):
+    bound = fake_model.bind(batch_workers=workers)
+    theta = np.array([2.0])
+    directions = np.array([[3.0], [0.0], [-4.0], [2.0], [3.0]])
+    lp, products = bound.hessian_vector_products(theta, directions)
+    np.testing.assert_array_equal(lp, np.full(len(directions), -2.0))
+    np.testing.assert_array_equal(products, -directions)
+    np.testing.assert_array_equal(
+        products, [bound.hessian_vector_product(theta, v)[1] for v in directions]
+    )
+    np.testing.assert_array_equal(bound.hessian_columns(theta, [0, 0, 0]), [[-1, -1, -1]])
+    np.testing.assert_array_equal(bound.hessian_block(theta, [0, 0]), -np.ones((2, 2)))
+    np.testing.assert_array_equal(bound.hessian_diagonal(theta), [-1])
+    assert bound.hessian_columns(theta, []).shape == (1, 0)
+    assert bound.hessian_block(theta, []).shape == (0, 0)
+    empty_lp, empty_hvp = bound.hessian_vector_products(theta, np.empty((0, 1)))
+    assert empty_lp.shape == (0,) and empty_hvp.shape == (0, 1)
+    for wrong in (np.zeros(1), np.zeros((2, 2)), np.zeros((1, 1, 1))):
+        with pytest.raises(ValueError, match="directions"):
+            bound.hessian_vector_products(theta, wrong)
+    with pytest.raises(ValueError, match="parameter vector"):
+        bound.hessian_vector_products([1.0, 2.0], directions)
+    with pytest.raises(IndexError):
+        bound.hessian_block(theta, [1])
+    with pytest.raises(TypeError):
+        bound.hessian_columns(theta, [True])
+    with pytest.raises(ValueError, match="second"):
+        bound.hessian_vector_products(theta, directions, method="autodiff")

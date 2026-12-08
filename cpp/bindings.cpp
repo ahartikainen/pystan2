@@ -151,6 +151,74 @@ class BoundModel {
     });
     return py::make_tuple(lp, product);
   }
+  // Multiple directions at one position: one lock and GIL release, no
+  // dense Hessian. The model ABI is unchanged; each call uses ps_hvp.
+  py::tuple hvp_batch(const Vector& x, const Vector& directions, bool propto,
+                      bool jacobian, int method) {
+    check(x, num_params);
+    if (directions.ndim() != 2 || static_cast<size_t>(directions.shape(1)) != num_params)
+      throw py::value_error("Expected a (directions, unconstrained parameters) array");
+    const auto rows = directions.shape(0);
+    py::array_t<double> lp(rows);
+    py::array_t<double> products(py::array::ShapeContainer{rows, static_cast<py::ssize_t>(num_params)});
+    const auto* xp = x.data(); const auto* vp = directions.data();
+    auto* lps = lp.mutable_data(); auto* hp = products.mutable_data();
+    call([&](char* error, size_t cap) {
+      for (py::ssize_t i = 0; i < rows; ++i) {
+        const auto offset = static_cast<size_t>(i) * num_params;
+        int code = hvp_(model_.get(), xp, num_params ? vp+offset : vp, num_params,
+                       propto, jacobian, method, lps+i, num_params ? hp+offset : hp, error, cap);
+        if (code) return code;
+      }
+      return 0;
+    });
+    return py::make_tuple(lp, products);
+  }
+  // Selected basis directions with optional selected rows or diagonal only.
+  // Workspace is two vectors, even when requesting a D-dimensional diagonal.
+  py::array_t<double> hvp_columns(const Vector& x, const py::sequence& columns,
+                                 const py::object& rows, bool diagonal, bool propto,
+                                 bool jacobian, int method) {
+    check(x, num_params);
+    auto indices = [&](const py::sequence& seq) {
+      std::vector<size_t> out;
+      out.reserve(seq.size());
+      for (auto item : seq) {
+        auto index = item.cast<py::ssize_t>();
+        if (index < 0 || static_cast<size_t>(index) >= num_params)
+          throw py::index_error("Hessian index out of bounds");
+        out.push_back(static_cast<size_t>(index));
+      }
+      return out;
+    };
+    const auto cols = indices(columns);
+    const bool all_rows = rows.is_none();
+    if (diagonal && !all_rows) throw py::value_error("Diagonal cannot select rows");
+    const auto selected = all_rows ? std::vector<size_t>{} : indices(rows.cast<py::sequence>());
+    const auto nr = all_rows ? num_params : selected.size();
+    const auto nc = cols.size();
+    py::array_t<double> result = diagonal
+        ? py::array_t<double>(static_cast<py::ssize_t>(nc))
+        : py::array_t<double>(py::array::ShapeContainer{static_cast<py::ssize_t>(nr), static_cast<py::ssize_t>(nc)});
+    auto* dst = result.mutable_data(); const auto* xp = x.data();
+    std::vector<double> direction(num_params, 0.0), product(num_params);
+    call([&](char* error, size_t cap) {
+      for (size_t j = 0; j < nc; ++j) {
+        const auto c = cols[j];
+        direction[c] = 1.0;
+        double lp;
+        int code = hvp_(model_.get(), xp, direction.data(), num_params, propto,
+                        jacobian, method, &lp, product.data(), error, cap);
+        direction[c] = 0.0;
+        if (code) return code;
+        if (diagonal) dst[j] = product[c];
+        else for (size_t i = 0; i < nr; ++i)
+          dst[i*nc+j] = product[all_rows ? i : selected[i]];
+      }
+      return 0;
+    });
+    return result;
+  }
   Vector unconstrain(const std::string& json) {
     Vector out(num_params); auto* p = out.mutable_data();
     call([&](char* e, size_t c) { return unconstrain_(model_.get(), json.c_str(), p, num_params, e, c); });
@@ -361,6 +429,8 @@ PYBIND11_MODULE(_native, m) {
       .def("evaluate", &BoundModel::evaluate, py::arg("theta"), py::arg("propto"),
            py::arg("jacobian"), py::arg("hessian"), py::arg("method") = 0)
       .def("hvp", &BoundModel::hvp)
+      .def("hvp_batch", &BoundModel::hvp_batch)
+      .def("hvp_columns", &BoundModel::hvp_columns)
       .def("log_prob", &BoundModel::log_prob)
       .def("gradient_into", &BoundModel::gradient_into)
       .def("batch", &BoundModel::batch)

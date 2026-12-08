@@ -97,11 +97,82 @@ class BoundModel:
 
     def log_density_hessian(self, theta, *, propto=True, jacobian=True, method="auto"):
         """Return log density, gradient and dense unconstrained Hessian."""
-        return self._native.evaluate(theta, propto, jacobian, True, self._method(method))
+        method_id = self._method(method)
+        # The existing numerical Hessian uses coordinate-specific steps and
+        # symmetrizes its output. Retain those semantics. Exact columns can
+        # be evaluated independently by the explicitly requested contexts.
+        if method_id == 1 and self.batch_workers > 1 and self.num_params > 1:
+            theta = self._theta(theta)
+            lp, grad = self.log_density_gradient(theta, propto=propto, jacobian=jacobian)
+            hess = self._curvature(
+                theta, list(range(self.num_params)), None, False, propto, jacobian, method_id
+            )
+            return lp, grad, hess
+        return self._native.evaluate(theta, propto, jacobian, True, method_id)
 
     def hessian_vector_product(self, theta, vector, *, propto=True, jacobian=True, method="auto"):
         """Return (log density, Hessian @ vector) without constructing a Hessian."""
         return self._native.hvp(theta, vector, propto, jacobian, self._method(method))
+
+    def _theta(self, theta):
+        theta = np.asarray(theta, dtype=np.float64, order="C")
+        if theta.shape != (self.num_params,):
+            raise ValueError("Wrong parameter vector shape")
+        return theta
+
+    def _parallel_chunks(self, items, run):
+        """Use at most one task per independent context; preserve input order."""
+        workers = min(self.batch_workers, len(items))
+        if workers <= 1:
+            return [run(self._native, items)]
+        bounds = [len(items) * i // workers for i in range(workers + 1)]
+        chunks = [items[bounds[i] : bounds[i + 1]] for i in range(workers)]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(run, self._contexts[:workers], chunks))
+
+    def hessian_vector_products(
+        self, theta, directions, *, propto=True, jacobian=True, method="auto"
+    ):
+        """Evaluate multiple Hessian-vector products at a fixed position.
+
+        Parameters
+        ----------
+        theta : array_like, shape (D,)
+            Unconstrained parameter vector.
+        directions : array_like, shape (M, D)
+            One direction per row.
+        propto, jacobian : bool, optional
+            Stan density flags.
+        method : {"auto", "autodiff", "numerical"}, optional
+            Derivative method; auto preserves the compiled capability default.
+
+        Returns
+        -------
+        log_density : ndarray, shape (M,)
+            Density returned for each direction.
+        products : ndarray, shape (M, D)
+            Hessian-vector products in the same row order as directions.
+        """
+        method_id = self._method(method)
+        theta = self._theta(theta)
+        directions = np.asarray(directions, dtype=np.float64, order="C")
+        if directions.ndim != 2 or directions.shape[1] != self.num_params:
+            raise ValueError("Expected a (directions, unconstrained parameters) array")
+
+        def run(native, chunk):
+            return native.hvp_batch(theta, chunk, propto, jacobian, method_id)
+
+        result = self._parallel_chunks(directions, run)
+        if len(result) == 1:
+            return result[0]
+        return np.concatenate([r[0] for r in result]), np.concatenate([r[1] for r in result])
+
+    def _curvature(self, theta, columns, rows, diagonal, propto, jacobian, method_id):
+        def run(native, chunk):
+            return native.hvp_columns(theta, chunk, rows, diagonal, propto, jacobian, method_id)
+
+        result = self._parallel_chunks(columns, run)
+        return result[0] if len(result) == 1 else np.concatenate(result, axis=-1)
 
     def _indices(self, indices):
         out = []
@@ -114,46 +185,36 @@ class BoundModel:
             out.append(index)
         return out
 
-    def hessian_columns(self, theta, indices, **kwargs):
+    def hessian_columns(self, theta, indices, *, propto=True, jacobian=True, method="auto"):
         """Selected columns in unconstrained parameter order, shape (D, K)."""
-        indices = self._indices(indices)
-        theta = np.asarray(theta, dtype=np.float64)
-        if theta.shape != (self.num_params,):
-            raise ValueError("Wrong parameter vector shape")
-        out = np.empty((self.num_params, len(indices)))
-        direction = np.zeros(self.num_params)
-        for k, i in enumerate(indices):
-            direction[i] = 1
-            out[:, k] = self.hessian_vector_product(theta, direction, **kwargs)[1]
-            direction[i] = 0
-        return out
+        return self._curvature(
+            self._theta(theta),
+            self._indices(indices),
+            None,
+            False,
+            propto,
+            jacobian,
+            self._method(method),
+        )
 
-    def hessian_block(self, theta, indices, **kwargs):
+    def hessian_block(self, theta, indices, *, propto=True, jacobian=True, method="auto"):
         """Principal submatrix, shape (K, K), without storing D by K columns."""
         indices = self._indices(indices)
-        theta = np.asarray(theta, dtype=np.float64)
-        if theta.shape != (self.num_params,):
-            raise ValueError("Wrong parameter vector shape")
-        out = np.empty((len(indices), len(indices)))
-        direction = np.zeros(self.num_params)
-        for k, i in enumerate(indices):
-            direction[i] = 1
-            out[:, k] = self.hessian_vector_product(theta, direction, **kwargs)[1][indices]
-            direction[i] = 0
-        return out
+        return self._curvature(
+            self._theta(theta), indices, indices, False, propto, jacobian, self._method(method)
+        )
 
-    def hessian_diagonal(self, theta, **kwargs):
+    def hessian_diagonal(self, theta, *, propto=True, jacobian=True, method="auto"):
         """Diagonal curvature; D directional evaluations, O(D) output storage."""
-        theta = np.asarray(theta, dtype=np.float64)
-        if theta.shape != (self.num_params,):
-            raise ValueError("Wrong parameter vector shape")
-        out = np.empty(self.num_params)
-        direction = np.zeros(self.num_params)
-        for i in range(self.num_params):
-            direction[i] = 1
-            out[i] = self.hessian_vector_product(theta, direction, **kwargs)[1][i]
-            direction[i] = 0
-        return out
+        return self._curvature(
+            self._theta(theta),
+            list(range(self.num_params)),
+            None,
+            True,
+            propto,
+            jacobian,
+            self._method(method),
+        )
 
     def unconstrain_params(self, params):
         from .model import _encode, _json_mapping

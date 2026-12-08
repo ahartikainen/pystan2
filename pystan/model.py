@@ -649,8 +649,9 @@ class StanModel:
         """Bind data for native evaluation; optionally allocate parallel batch contexts.
 
         Each worker owns a separate data-bound model with the same seed. The
-        default uses one context, and single-point operations use the first
-        context regardless of the worker setting.
+        default uses one context. Multiple HVPs, selected curvature columns
+        and exact full Hessians can use the additional contexts. Single
+        density, gradient and HVP evaluations use the first context.
         """
         from ._density import BoundModel
 

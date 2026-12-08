@@ -289,6 +289,7 @@ model { target += -0.5 * (x*x + y*y + x*y); }
         build_jobs=2,
     )
     b = model.bind()
+    parallel = model.bind(batch_workers=2)
     assert b.derivative_order == 2
     assert b.hessian_method == "autodiff"
     theta = np.array([0.3, -0.1])
@@ -308,6 +309,29 @@ model { target += -0.5 * (x*x + y*y + x*y); }
         np.testing.assert_allclose(b.hessian_columns(theta, [1], **kw), expected[:, [1]])
         np.testing.assert_allclose(b.hessian_diagonal(theta, **kw), np.diag(expected))
         np.testing.assert_allclose(b.hessian_block(theta, [1, 0], **kw), expected[::-1, ::-1])
+        lp_parallel, g_parallel, h_parallel = parallel.log_density_hessian(theta, **kw)
+        assert lp_parallel == pytest.approx(lp)
+        np.testing.assert_allclose(g_parallel, g)
+        np.testing.assert_allclose(h_parallel, expected, rtol=1e-10, atol=1e-10)
+        directions = np.array([v, [0.0, 0.0], -v, [1.0, 0.0], [0.0, 1.0]])
+        for method in ("numerical", "autodiff"):
+            lps, products = parallel.hessian_vector_products(theta, directions, method=method, **kw)
+            np.testing.assert_allclose(lps, lp)
+            np.testing.assert_allclose(products, directions @ expected.T, atol=1e-7)
+            indices = [1, 0, 1]
+            np.testing.assert_allclose(
+                parallel.hessian_columns(theta, indices, method=method, **kw),
+                expected[:, indices],
+                atol=1e-7,
+            )
+            np.testing.assert_allclose(
+                parallel.hessian_block(theta, indices, method=method, **kw),
+                expected[np.ix_(indices, indices)],
+                atol=1e-7,
+            )
+            np.testing.assert_allclose(
+                parallel.hessian_diagonal(theta, method=method, **kw), np.diag(expected), atol=1e-7
+            )
     bundle = model.save(tmp_path / "second.zip")
     assert StanModel.load(bundle, build_jobs=2).bind().derivative_order == 2
 

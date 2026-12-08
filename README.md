@@ -856,3 +856,30 @@ and copy time are reported separately from model build time. Windows may also
 download its TBB binaries during the first common build, reported as a separate
 phase. The old `benchmarks.inference` single-configuration harness is still
 available for the generated-quantity, storage and result-access benchmarks.
+
+### Native curvature batches
+
+The data-bound model also accepts a matrix of directions at one unconstrained
+position. With `batch_workers=1` a single native call handles the whole batch;
+with more workers, independent bound-model contexts handle disjoint chunks.
+
+```python
+bound = model.bind(data, seed=123, batch_workers=2)
+# directions.shape == (number_of_directions, bound.num_params)
+lps, products = bound.hessian_vector_products(theta, directions, method="autodiff")
+# products[i] == H(theta) @ directions[i]
+```
+
+The selected-column, principal-block and diagonal methods now batch their
+basis directions in the C++ bridge. Diagonal and block calls do not construct a
+full Hessian or dense identity matrix. An exact full Hessian uses parallel
+columns when explicitly binding multiple contexts. Numerical full Hessians
+retain the original coordinate-specific, symmetrized finite-difference path.
+A single HVP still uses a single context. This changes neither the Stan
+sampler nor the derivative-method default. The model-library ABI is unchanged,
+but reinstall PyStan to rebuild its Python extension.
+
+Use a single context for cheap evaluations; multiple workers replicate model
+data, transformed data and autodiff workspaces. Avoid oversubscription with
+other simultaneous inference or threaded Stan calculations. Batched directions
+reuse the lock and Python/C++ boundary, not the underlying AD tape.
