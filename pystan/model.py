@@ -432,8 +432,16 @@ class StanModel:
         progress=False,
         on_draws=None,
         refresh=1,
+        profile=False,
     ):
-        """Sample using diagonal-metric NUTS or the fixed-parameter service."""
+        """Sample using diagonal-metric NUTS or the fixed-parameter service.
+
+        With ``profile=True``, expose per-chain native phase timings and
+        overall wall time in ``fit.sampling_profile``. Timings overlap
+        (storage is part of service time), and parallel chain times are not
+        additive wall time.
+        """
+        started_at = time.perf_counter() if profile else None
         chains = _int(chains, "chains", 1)
         threads_per_chain = _int(threads_per_chain, "threads_per_chain", 1)
         workers = _workers(parallel_chains, chains, threads_per_chain)
@@ -454,7 +462,9 @@ class StanModel:
         control_options = _control(control, warmup)
         diagnostics = FIXED_COLUMNS if fixed_param else NUTS_COLUMNS
         library = self._service_library("fixed" if fixed_param else "nuts")
+        metadata_start = time.perf_counter() if profile else None
         layout, nparams = _Layout.from_metadata(library.describe(encoded, seed), diagnostics)
+        metadata_seconds = time.perf_counter() - metadata_start if profile else None
         if nparams == 0 and not fixed_param:
             raise ValueError("Model has no unconstrained parameters; use fixed_param=True")
         selection = None
@@ -490,8 +500,10 @@ class StanModel:
             "save_warmup": int(bool(save_warmup)),
             "algorithm": int(bool(fixed_param)),
             "threads_per_chain": threads_per_chain,
+            "profile": bool(profile),
         }
         messages, adaptation = [""] * chains, [""] * chains
+        timings = [None] * chains
 
         def run(index):
             init_json, radius = initial[index]
@@ -559,7 +571,10 @@ class StanModel:
                         )
                         for future in done:
                             c = futures[future]
-                            messages[c], adaptation[c] = future.result()
+                            result = future.result()
+                            messages[c], adaptation[c] = result[:2]
+                            if profile:
+                                timings[c] = result[2]
                             finished.add(c)
                         poll()
                 except BaseException:
@@ -569,7 +584,7 @@ class StanModel:
                     raise
         finally:
             reporter.close()
-        return StanFit(
+        fit = StanFit(
             draws,
             layout,
             warmup=saved_warmup,
@@ -582,6 +597,13 @@ class StanModel:
             messages=messages,
             adaptation=adaptation,
         )._attach_library(library)
+        if profile:
+            fit._sampling_profile = {
+                "wall_seconds": time.perf_counter() - started_at,
+                "metadata_seconds": metadata_seconds,
+                "chains": dict(zip(ids, timings, strict=True)),
+            }
+        return fit
 
     def sampling(
         self,
@@ -619,6 +641,7 @@ class StanModel:
         progress = kwargs.pop("progress", False)
         on_draws = kwargs.pop("on_draws", None)
         output_vars = kwargs.pop("output_vars", None)
+        profile = kwargs.pop("profile", False)
         threads_per_chain = kwargs.pop("threads_per_chain", 1)
         kwargs.pop("check_hmc_diagnostics", None)
         if kwargs:
@@ -643,6 +666,7 @@ class StanModel:
             progress=progress,
             on_draws=on_draws,
             refresh=refresh,
+            profile=profile,
         )
 
     def bind(self, data=None, *, seed=None, batch_workers=1):

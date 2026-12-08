@@ -10,6 +10,7 @@
 #include <stan/services/util/create_rng.hpp>
 #include <tbb/task_arena.h>
 #include <cmath>
+#include <chrono>
 #include <limits>
 #include <algorithm>
 #include <cstring>
@@ -25,6 +26,10 @@ stan::model::model_base& new_model(stan::io::var_context&, unsigned int, std::os
 namespace {
 using Model = stan::model::model_base;
 using Names = std::vector<std::string>;
+using Clock = std::chrono::steady_clock;
+double seconds(Clock::time_point begin, Clock::time_point end) {
+  return std::chrono::duration<double>(end - begin).count();
+}
 
 void message(char* buf, size_t cap, const char* text) noexcept {
   if (!buf || cap == 0) return;
@@ -97,11 +102,33 @@ struct Interrupt final : stan::callbacks::interrupt {
   ps_progress_fn progress;
   void* progress_arg;
   size_t started = 0;
-  Interrupt(ps_cancel_fn f, void* a, ps_progress_fn p, void* pa)
-      : fn(f), arg(a), progress(p), progress_arg(pa) {}
+  ps_profile* profile;
+  size_t warmup;
+  Clock::time_point begin{}, first{}, sampling{};
+  Interrupt(ps_cancel_fn f, void* a, ps_progress_fn p, void* pa, const ps_options& o)
+      : fn(f), arg(a), progress(p), progress_arg(pa), profile(o.profile), warmup(o.warmup) {
+    if (profile) begin = Clock::now();
+  }
+  void finish() {
+    if (!profile) return;
+    auto end = Clock::now();
+    // Phase boundaries come from Stan's iteration-start callback, not saved rows.
+    if (!started) { profile->initialization_seconds = seconds(begin, end); return; }
+    profile->initialization_seconds = seconds(begin, first);
+    profile->warmup_seconds = seconds(first, started > warmup ? sampling : end);
+    profile->sampling_seconds = started > warmup ? seconds(sampling, end) : 0.0;
+  }
   void operator()() override {
     if (fn && fn(arg)) throw std::runtime_error("Sampling cancelled");
-    if (progress) progress(progress_arg, 0, ++started);
+    if (progress || profile) {
+      ++started;
+      if (profile && (started == 1 || started == warmup + 1)) {
+        auto now = Clock::now();
+        if (started == 1) first = now;
+        if (started == warmup + 1) sampling = now;
+      }
+      if (progress) progress(progress_arg, 0, started);
+    }
   }
 };
 
@@ -114,11 +141,12 @@ struct ArrayWriter final : stan::callbacks::writer {
   const size_t* selected;
   ps_progress_fn progress;
   void* progress_arg;
+  ps_profile* profile;
   bool header = false;
   bool metric_line = false;
   std::string adaptation;
-  ArrayWriter(double* p, size_t r, size_t c, size_t s, Names e, const size_t* sel, ps_progress_fn f, void* a)
-      : dst(p), rows(r), cols(c), stride(s), expected(std::move(e)), selected(sel), progress(f), progress_arg(a) {}
+  ArrayWriter(double* p, size_t r, size_t c, size_t s, Names e, const size_t* sel, ps_progress_fn f, void* a, ps_profile* timing)
+      : dst(p), rows(r), cols(c), stride(s), expected(std::move(e)), selected(sel), progress(f), progress_arg(a), profile(timing) {}
   void operator()(const Names& names) override {
     if (names != expected) throw std::runtime_error("Stan output schema changed");
     header = true;
@@ -126,7 +154,9 @@ struct ArrayWriter final : stan::callbacks::writer {
   void append(const double* values, size_t n) {
     if (!header || count >= rows || n != expected.size())
       throw std::runtime_error("Stan output buffer size mismatch");
+    auto start = profile ? Clock::now() : Clock::time_point{};
     for (size_t c = 0; c < cols; ++c) dst[c * stride + count] = values[selected ? selected[c] : c];
+    if (profile) profile->storage_seconds += seconds(start, Clock::now());
     ++count;
     if (progress) progress(progress_arg, 1, count);
   }
@@ -199,7 +229,7 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
       auto& model = *state.model;
       std::istringstream input(json);
       stan::json::json_data init(input);
-      Interrupt interrupt(cancel, cancel_arg, progress, progress_arg);
+      Interrupt interrupt(cancel, cancel_arg, progress, progress_arg, *o);
       Log logger;
       stan::callbacks::writer init_writer, diagnostic_writer;
       auto names = columns(state, o->algorithm);
@@ -210,7 +240,7 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
           if (selected[i] >= names.size() || (i && selected[i] <= selected[i-1]))
             throw std::invalid_argument("Output column indices must be unique, ordered and in range");
       }
-      ArrayWriter writer(out, rows, cols, stride, std::move(names), selected, progress, progress_arg);
+      ArrayWriter writer(out, rows, cols, stride, std::move(names), selected, progress, progress_arg, o->profile);
       int code;
       if (o->algorithm == 1) {
         code = ps::fixed(model, init, *o, interrupt, logger, init_writer, writer,
@@ -232,6 +262,7 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
       }
       message(err, cap, logger.text.c_str());
       if (code != 0) return code;
+      interrupt.finish();
       state.adaptation = std::move(writer.adaptation);
       if (writer.count != rows) throw std::runtime_error("Unexpected number of saved draws");
       return 0;

@@ -12,7 +12,12 @@
 #endif
 
 // No C++ ownership, STL objects, exceptions, or Python objects cross this ABI.
-#define PS_ABI_VERSION 7
+#define PS_ABI_VERSION 8
+// Optional per-chain profiling; owned by the caller for the duration of ps_run.
+struct ps_profile {
+  double construction_seconds, service_seconds, initialization_seconds, warmup_seconds,
+         sampling_seconds, storage_seconds;
+};
 struct ps_options {
   uint32_t seed, chain;
   int32_t warmup, samples, thin, save_warmup, algorithm, adapt, max_depth;
@@ -21,6 +26,7 @@ struct ps_options {
   int32_t jacobian, history_size, grad_samples, elbo_samples, iterations;
   int32_t adapt_iterations, eval_elbo, calculate_lp, threads_per_chain;
   double init_alpha, tol_obj, tol_rel_obj, tol_grad, tol_rel_grad, tol_param, eta;
+  ps_profile* profile;
 };
 // 0 = NUTS, 1 = fixed parameter, 2 = LBFGS, 3 = BFGS, 4 = Newton,
 // 5 = meanfield, 6 = fullrank, 7 = Laplace, 8 = single-path Pathfinder.

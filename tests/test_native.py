@@ -521,3 +521,23 @@ def test_analytic_glm_nonlinear_chain_rule():
         np.testing.assert_allclose(hess, expected_h, atol=1e-10)
         _, hv = bound.hessian_vector_product(q, direction, method="autodiff")
         np.testing.assert_allclose(hv, expected_h @ direction, atol=1e-10)
+
+
+def test_sampling_profile(models):
+    model, _ = models
+    kw = dict(
+        data={"N": 4, "y": [0.2, 0.4, -0.3, 0.1]},
+        chains=1,
+        iter_warmup=25,
+        iter_sampling=30,
+        thin=3,
+        seed=613,
+    )
+    baseline = model.sample(**kw)
+    fit = model.sample(**kw, profile=True)
+    np.testing.assert_array_equal(fit.draws(), baseline.draws())
+    report = fit.sampling_profile
+    chain = report["chains"][1]
+    assert all(value >= 0 for value in chain.values())
+    assert chain["service_seconds"] >= chain["storage_seconds"]
+    assert chain["warmup_seconds"] > 0 and chain["sampling_seconds"] > 0

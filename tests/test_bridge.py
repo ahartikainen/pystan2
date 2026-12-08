@@ -387,3 +387,15 @@ def test_batched_hvp_and_selected_curvature(fake_model, workers):
         bound.hessian_columns(theta, [True])
     with pytest.raises(ValueError, match="second"):
         bound.hessian_vector_products(theta, directions, method="autodiff")
+
+
+@pytest.mark.bridge
+def test_sampling_profile(fake_model):
+    fit = fake_model.sample(chains=2, iter_warmup=2, iter_sampling=3, profile=True)
+    report = fit.sampling_profile
+    assert report["wall_seconds"] >= report["metadata_seconds"] >= 0
+    assert set(report["chains"]) == {1, 2}
+    for chain in report["chains"].values():
+        assert chain["service_seconds"] >= 0
+        assert chain["construction_seconds"] >= 0
+    assert fake_model.sample(chains=1, iter_warmup=0, iter_sampling=1).sampling_profile is None

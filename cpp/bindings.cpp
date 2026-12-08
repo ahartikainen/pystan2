@@ -4,6 +4,7 @@
 #include <pybind11/numpy.h>
 #include <atomic>
 #include <array>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -404,15 +405,31 @@ class Library {
     std::array<char, 65536> error{};
     int code;
     std::string adaptation;
+    ps_profile timing{};
+    bool profile = settings.contains("profile") && settings["profile"].cast<bool>();
+    o.profile = profile ? &timing : nullptr;
+    using Clock = std::chrono::steady_clock;
     {
       py::gil_scoped_release release;
+      auto start = profile ? Clock::now() : Clock::time_point{};
       auto m = model(data, o.seed);
+      auto ready = profile ? Clock::now() : Clock::time_point{};
+      if (profile) timing.construction_seconds = std::chrono::duration<double>(ready - start).count();
       code = run_(m.get(), init.c_str(), &o, ptr, rows, cols, stride,
                   selected.empty() ? nullptr : selected.data(), &Cancel::check, &cancel, progress ? &Progress::publish : nullptr,
                   progress, error.data(), error.size());
+      if (profile) timing.service_seconds = std::chrono::duration<double>(Clock::now() - ready).count();
       if (code == 0) adaptation = adaptation_(m.get());
     }
     if (code != 0) throw std::runtime_error("Stan service failed (" + std::to_string(code) + "): " + error.data());
+    if (profile) {
+      py::dict result;
+#define PS_TIME(x) result[#x] = timing.x
+      PS_TIME(construction_seconds); PS_TIME(service_seconds); PS_TIME(initialization_seconds);
+      PS_TIME(warmup_seconds); PS_TIME(sampling_seconds); PS_TIME(storage_seconds);
+#undef PS_TIME
+      return py::make_tuple(std::string(error.data()), adaptation, result);
+    }
     return py::make_tuple(std::string(error.data()), adaptation);
   }
 };

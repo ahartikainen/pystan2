@@ -266,6 +266,11 @@ class StanFit:
         self.flatnames = [_legacy_name(n) for n in self._legacy_cols]
 
     @property
+    def sampling_profile(self):
+        """Native per-chain timing report, or None unless profiling was enabled."""
+        return getattr(self, "_sampling_profile", None)
+
+    @property
     def chains(self):
         return self._draws.shape[1]
 
