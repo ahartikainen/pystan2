@@ -113,6 +113,10 @@ extern "C" __attribute__((visibility("default"))) int answer() {
     assert ctypes.CDLL(str(density)).answer() == -264
     assert info["service_variant"] == "density" and not info["model_object_present"]
     assert info["lto"] == lto
+    assert {task["kind"] for task in info["native_tasks"]} == (
+        {"model", "service", "link", "pch"} if use_pch else {"model", "service", "link"}
+    )
+    assert all(task["seconds"] >= 0 for task in info["native_tasks"])
     if lto:
         assert any("-flto" in flag for flag in info["compiler_flags"])
         assert any("-flto" in flag for flag in info["link_flags"])
@@ -124,6 +128,7 @@ extern "C" __attribute__((visibility("default"))) int answer() {
     assert ctypes.CDLL(str(nuts)).answer() == -163
     assert info["model_object_present"] and not info["model_cache_hit"]
     assert info["model_object_reused"]
+    assert {task["kind"] for task in info["native_tasks"]} == {"service", "link"}
     assert "sample_nuts.o" in info["common_artifacts_rebuilt"]
     assert "services.o" in info["common_artifacts_reused"]
     assert density.parent == nuts.parent and density != nuts
@@ -135,6 +140,8 @@ extern "C" __attribute__((visibility("default"))) int answer() {
     assert not (common / "pathfinder.o").exists()
     assert _build.build_model(cpp, root, jobs=3, services="density", info=info) == density
     assert info["model_cache_hit"]
+    assert info["native_tasks"] == []
+    assert info["native_task_seconds_by_kind"] == {}
     # The public default now selects NUTS; retain coverage of eager builds.
     monkeypatch.delenv("PYSTAN_SERVICES", raising=False)
     assert _build.build_model(cpp, root, jobs=3) == nuts

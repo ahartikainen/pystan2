@@ -87,8 +87,12 @@ def test_target_cache_and_cleanup(tmp_path, monkeypatch):
         target.touch()
 
     monkeypatch.setattr(wb, "_run", success)
-    wb._target(["compiler"], target, {})
-    wb._target(["compiler"], target, {})
+    timings = {}
+    wb._target(["compiler"], target, {}, timings=timings)
+    assert timings[str(target)] >= 0
+    timings.clear()
+    wb._target(["compiler"], target, {}, timings=timings)
+    assert timings == {}
     assert len(calls) == 1
     target.unlink()
 

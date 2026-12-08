@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import time
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -279,16 +280,19 @@ def _execute(tasks, jobs):
             future.result()
 
 
-def _target(command, target, env, *, outputs=()):
+def _target(command, target, env, *, outputs=(), timings=None):
     paths = (target, *outputs)
     if all(p.is_file() for p in paths):
         return
     for p in paths:
         p.unlink(missing_ok=True)
     try:
+        started = time.perf_counter()
         _run(command, target.parent, log=target.with_suffix(target.suffix + ".log"), env=env)
         if not all(p.is_file() for p in paths):
             raise BuildError(f"Compiler did not produce {paths}")
+        if timings is not None:
+            timings[str(target)] = time.perf_counter() - started
     except BaseException:
         for p in paths:
             p.unlink(missing_ok=True)
@@ -328,16 +332,21 @@ def ready(common, config, variant="all"):
     return all((common / name).is_file() for name in required)
 
 
-def build(root, common, config, jobs, model=None, *, variant="all"):
+def build(root, common, config, jobs, model=None, *, variant="all", timings=None, phases=None):
     """Prepare/reuse native libraries and compile one generated model if supplied."""
     from functools import partial
 
+    target_task = partial(_target, timings=timings)
+    phase_started = time.perf_counter()
     cxx, opt, _, use_pch, extra, _, _, link_flags, linker = config
     cxx = str(cxx)
     env = tc.toolchain_environment()
     family = tc.family(tc.profile())
     *includes, sundials = dependency_paths(root)
     _prepare_tbb(includes[4], common)
+    if phases is not None:
+        phases["toolchain_and_tbb_seconds"] = time.perf_counter() - phase_started
+    phase_started = time.perf_counter()
     include = _patch_sundials(sundials, common)
     overlay = _patch_stan_math(includes[1], common)
     if family == "cl" and "/DSTAN_MODEL_FVAR_VAR" in extra:
@@ -352,6 +361,9 @@ def build(root, common, config, jobs, model=None, *, variant="all"):
     src = sundials / "src"
     objdir = common / "sundials-obj"
     objdir.mkdir(exist_ok=True)
+    if phases is not None:
+        phases["header_setup_seconds"] = time.perf_counter() - phase_started
+    phase_started = time.perf_counter()
     tasks = []
     objects = {}
     for source in sorted({p for values in groups.values() for p in values}):
@@ -376,14 +388,17 @@ def build(root, common, config, jobs, model=None, *, variant="all"):
         ]
         if family == "cl":
             cargs.insert(3, "/std:c11")
-        tasks.append(partial(_target, cargs, obj, env))
+        tasks.append(partial(target_task, cargs, obj, env))
     pch_objects = []
     pch_flags = []
     if use_pch:
         command, pch, pch_obj, pch_flags = _pch_command(cxx, args, common)
-        tasks.insert(0, partial(_target, command, pch, env, outputs=(pch_obj,)))
+        tasks.insert(0, partial(target_task, command, pch, env, outputs=(pch_obj,)))
         pch_objects.append(pch_obj)
     _execute(tasks, jobs)
+    if phases is not None:
+        phases["pch_and_sundials_wall_seconds"] = time.perf_counter() - phase_started
+    phase_started = time.perf_counter()
     tasks = []
     libraries = []
     for name, sources in groups.items():
@@ -391,7 +406,7 @@ def build(root, common, config, jobs, model=None, *, variant="all"):
         libraries.append(lib)
         tasks.append(
             partial(
-                _target,
+                target_task,
                 [
                     tc.tool("lib", env),
                     "/NOLOGO",
@@ -416,8 +431,11 @@ def build(root, common, config, jobs, model=None, *, variant="all"):
             compile_source = source.with_name(source.stem + "_pch.cpp")
             _write(compile_source, f'#include "model_pch.hpp"\n#include "{source.name}"\n'.encode())
         command = [cxx, *args, *pch_flags, "/c", str(compile_source), "/Fo" + str(obj)]
-        tasks.append(partial(_target, command, obj, env))
+        tasks.append(partial(target_task, command, obj, env))
     _execute(tasks, jobs)
+    if phases is not None:
+        phases["service_and_model_wall_seconds"] = time.perf_counter() - phase_started
+    phase_started = time.perf_counter()
     if model is None:
         return
     target = model / _library_name(variant)
@@ -433,7 +451,7 @@ def build(root, common, config, jobs, model=None, *, variant="all"):
             builtins = resource / "clang_rt.builtins-x86_64.lib"
             if builtins.is_file():
                 clang_args.append(str(builtins))
-    _target(
+    target_task(
         [
             linker or tc.tool("link", env),
             "/NOLOGO",
@@ -450,3 +468,5 @@ def build(root, common, config, jobs, model=None, *, variant="all"):
         target,
         env,
     )
+    if phases is not None:
+        phases["link_and_dll_setup_seconds"] = time.perf_counter() - phase_started

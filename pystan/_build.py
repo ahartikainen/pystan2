@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -763,6 +764,59 @@ def stanc(
     return result
 
 
+def _task_kind(target):
+    """Group command timings by the artifact produced."""
+    path = Path(target)
+    if path.suffix in {".so", ".dll", ".dylib"}:
+        return "link"
+    if path.suffix in {".gch", ".pch"}:
+        return "pch"
+    if path.name in {"model.o", "model.obj"}:
+        return "model"
+    if path.name.startswith("sundials_") or path.parent.name == "sundials-obj":
+        return "sundials"
+    return "service"
+
+
+def _task_report(timings, phases=None):
+    """Summarize elapsed command times; parallel task durations are not additive wall time."""
+    tasks = []
+    totals = {}
+    for target, seconds in sorted(timings.items()):
+        kind = _task_kind(target)
+        tasks.append({"target": str(target), "kind": kind, "seconds": seconds})
+        totals[kind] = totals.get(kind, 0.0) + seconds
+    return {
+        "native_tasks": tasks,
+        "native_task_seconds_by_kind": totals,
+        "native_phases": phases or {},
+        "native_task_timing_scope": (
+            "Windows compile/archive/link commands and preparation phases"
+            if os.name == "nt"
+            else "PyStan Make recipes only; upstream dependency recipes are not timed separately"
+        ),
+    }
+
+
+def _timed_make(command, root, cache, log, timings):
+    """Use isolated per-invocation timing records; never report stale cached tasks."""
+    if timings is None:
+        _run(command, root, log=log)
+        return
+    # Quote interpreter/script paths for the recipe shell and protect literal
+    # dollar signs from Make expansion. The build tree itself is path-checked.
+    timer = shlex.join([sys.executable, str(Path(__file__).with_name("_build_timer.py").resolve())])
+    with tempfile.TemporaryDirectory(prefix="timing-", dir=cache) as directory:
+        _run(
+            [*command, "PS_TIMER=" + timer.replace("$", "$$"), "PS_TIMING_DIR=" + directory],
+            root,
+            log=log,
+        )
+        for path in Path(directory).glob("*.json"):
+            record = json.loads(path.read_text(encoding="utf-8"))
+            timings[record["target"]] = record["seconds"]
+
+
 def build_model(
     cppcode,
     root=None,
@@ -852,6 +906,7 @@ def build_model(
                     common_artifacts_rebuilt=[],
                     common_artifacts_reused=None,
                     native_command_seconds=0.0,
+                    **_task_report({}),
                     native_build_seconds=time.perf_counter() - started,
                 )
             return library
@@ -863,12 +918,23 @@ def build_model(
         common_marker.unlink(missing_ok=True)
         library.unlink(missing_ok=True)
         command_started = time.perf_counter()
+        timings = {} if info is not None else None
+        phases = {} if info is not None else None
         if os.name == "nt":
             from . import _windows_build
 
-            _windows_build.build(root, root / common, config, jobs, model=folder, variant=variant)
+            _windows_build.build(
+                root,
+                root / common,
+                config,
+                jobs,
+                model=folder,
+                variant=variant,
+                timings=timings,
+                phases=phases,
+            )
         else:
-            _run(
+            _timed_make(
                 [
                     *_make_args(root, common, config, jobs, variant),
                     f"PS_MODEL={relative}",
@@ -876,7 +942,9 @@ def build_model(
                     "ps_model",
                 ],
                 root,
-                log=folder / ("build.log" if variant == "all" else f"build-{variant}.log"),
+                cache,
+                folder / ("build.log" if variant == "all" else f"build-{variant}.log"),
+                timings,
             )
         if not library.is_file():
             raise BuildError(f"Build did not create {library}")
@@ -890,6 +958,7 @@ def build_model(
                 common_artifacts_rebuilt=sorted(k for k, v in after.items() if before.get(k) != v),
                 common_artifacts_reused=sorted(k for k, v in after.items() if before.get(k) == v),
                 native_command_seconds=time.perf_counter() - command_started,
+                **_task_report(timings, phases),
                 native_build_seconds=time.perf_counter() - started,
             )
     return library

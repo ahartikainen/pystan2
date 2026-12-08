@@ -584,6 +584,12 @@ hosts. These flags apply consistently to all model, service and PCH objects and
 are part of their cache identity (native feature macros are hashed on Unix).
 Portable bundles recompile for the destination CPU. `model.build_info` reports
 translation, native build and total times, compiler flags, jobs and cache hits.
+`native_tasks` contains elapsed compile/link command durations for newly built
+artifacts (cached builds report an empty list). `native_task_seconds_by_kind`
+sums those durations by artifact type; these sums are not wall time because
+compile tasks overlap. Unix records PyStan Make recipes, not the individual
+upstream TBB/Sundials recipes; Windows also reports dependency commands and
+wall-clock preparation phases in `native_phases`.
 Environment defaults: `PYSTAN_BUILD_PROFILE`, `PYSTAN_CPU_TARGET`,
 `PYSTAN_DERIVATIVES`. Build flags do not enable fast-math or disable checks.
 
