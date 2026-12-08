@@ -153,3 +153,42 @@ locally. The source layout is inferred from Stan Math's published header
 and the supplied compiler diagnostics. The real MSVC second-order model
 builds must be rerun before claiming that this compatibility fix resolves
 both failures. Portable Windows profiles remain unverified.
+
+## Lazy service builds, LTO and cold-build benchmarking
+
+The user confirmed that the previous MSVC nested-AD fix passed Windows CI.
+The current series builds on that fix, retaining the eager/non-LTO defaults.
+
+Local checks (Python 3.13, supplied Ruff 0.17.6):
+
+- 49 passed, 2 skipped, 21 deselected with `pytest -q -m "not native"`.
+- Ruff format check and lint check passed.
+- Actual GNU Make graph fixtures passed with GCC and Clang, PCH on/off,
+  LTO on/off (eight combinations). They verify density-only service selection,
+  separate library variants, reuse of the model object and common artifacts,
+  cache hits, and refusal to switch the frozen build configuration.
+- Compiled the actual unavailable-service stubs with GCC and Clang against
+  minimal stand-in Stan headers; omitted services throw and the selected
+  service is linked normally.
+- Existing native bridge fixture tests pass, including lazy service routing,
+  preserving the initial bound model, and excluding native handles/locks
+  from pickled state. The bridge ABI and bridge implementation are unchanged.
+- A freestanding integer Windows COFF ThinLTO DLL linked successfully with
+  clang-cl and lld-link on Linux, using the new LTO flags. An initial floating-
+  point fixture required the Windows CRT symbol _fltused, unavailable in the
+  freestanding no-CRT test. The integer fixture checks the linker path/flags,
+  not execution of a Windows Stan binary or the MSVC compiler.
+- Benchmark cold-cache rejection, output schema, repeated timing, and
+  analytical checks passed against a deterministic analytical test backend.
+
+Real Stan 2.40/Math 5.4 source and Windows/macOS toolchains are not available
+locally. The 21 real native tests (including lazy services, callback reuse
+across variants, and LTO density/gradient/sampling) still require CI. The
+manual performance workflow has not yet been executed. No measured real
+Stan speedup is claimed. LTO is experimental, and may substantially increase
+link time or memory use. Lazy mode still builds the common model/density
+bridge, PCH and required upstream dependencies; Windows keeps its existing
+per-configuration upstream dependency cache. Separate service variants can
+consume additional disk/RAM if many methods are used. PGO, model-specialized
+services, lower-level gradient API optimizations and other deferred features
+remain outside this series.

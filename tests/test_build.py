@@ -123,8 +123,15 @@ extern "C" __attribute__((visibility("default"))) int answer() {
     nuts = _build.build_model(cpp, root, jobs=3, services="nuts", info=info)
     assert ctypes.CDLL(str(nuts)).answer() == -163
     assert info["model_object_present"] and not info["model_cache_hit"]
+    assert info["model_object_reused"]
+    assert "sample_nuts.o" in info["common_artifacts_rebuilt"]
+    assert "services.o" in info["common_artifacts_reused"]
     assert density.parent == nuts.parent and density != nuts
     assert model_object.stat().st_mtime_ns == object_time
+    with pytest.raises(_build.BuildError, match="configuration changed"):
+        _build.build_model(
+            cpp, root, jobs=3, services="optimize", expected_model_directory=root / "other"
+        )
     assert not (common / "pathfinder.o").exists()
     assert _build.build_model(cpp, root, jobs=3, services="density", info=info) == density
     assert info["model_cache_hit"]
@@ -256,3 +263,49 @@ def test_lto_setting(monkeypatch):
         _build._lto_setting()
     with pytest.raises(ValueError, match="boolean"):
         _build._lto_setting("false")
+
+
+@pytest.mark.parametrize("compiler_name", ["g++", "clang++"])
+@pytest.mark.skipif(
+    os.name == "nt", reason="POSIX C++ fixture; real Windows services are tested in CI"
+)
+def test_actual_service_stubs(tmp_path, compiler_name):
+    compiler = shutil.which(compiler_name)
+    if compiler is None:
+        pytest.skip(f"{compiler_name} is unavailable")
+    for name in ("abi.h", "service_common.hpp", "unavailable.hpp"):
+        shutil.copyfile(_build._CPP / name, tmp_path / name)
+    headers = {
+        "stan/model/model_header.hpp": "#pragma once\nnamespace stan::model {struct model_base {};}",
+        "stan/io/var_context.hpp": "#pragma once\nnamespace stan::io {struct var_context {};}",
+        **{
+            f"stan/callbacks/{name}.hpp": f"#pragma once\nnamespace stan::callbacks {{struct {name} {{}};}}"
+            for name in ("interrupt", "logger", "writer")
+        },
+    }
+    for name, content in headers.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    source = tmp_path / "test.cpp"
+    source.write_text(
+        r"""
+#define PS_HAVE_NUTS 1
+#include "unavailable.hpp"
+int ps::nuts(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&) {
+  return 7;
+}
+int main() {
+  ps::Model m; ps::Context c; ps_options o{}; ps::Interrupt i; ps::Logger l; ps::Writer w;
+  if (ps::nuts(m,c,o,i,l,w,w,w) != 7) return 1;
+  try { ps::fixed(m,c,o,i,l,w,w,w); } catch (const std::runtime_error&) { return 0; }
+  return 2;
+}
+""",
+        encoding="utf-8",
+    )
+    program = tmp_path / "test-stubs"
+    subprocess.run(
+        [compiler, "-std=c++17", "-I", str(tmp_path), str(source), "-o", str(program)], check=True
+    )
+    subprocess.run([str(program)], check=True)

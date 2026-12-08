@@ -354,18 +354,19 @@ def _config(root, *, build_profile=None, cpu_target=None, derivatives=None, lto=
     compiler = _compiler()
     profile, target, order = _build_settings(build_profile, cpu_target, derivatives)
     extra, signature = _model_flags(root, compiler, profile, target, order)
+    optimization = os.environ.get("PYSTAN_OPT_LEVEL", "3")
+    if optimization not in ("0", "1", "2", "3", "s"):
+        raise ValueError("PYSTAN_OPT_LEVEL must be 0, 1, 2, 3 or s")
     lto = _lto_setting(lto)
     compile_lto, link_flags, linker, linker_signature = _lto_options(root, compiler, lto)
     if lto and os.name != "nt":
         # GCC and Clang need consistent optimization and target flags at link
         # time as well as when emitting their intermediate representation.
-        link_flags = (*[flag for flag in extra if flag.startswith(("-O", "-m"))], *link_flags)
+        opt_flags = tuple(flag for flag in extra if flag.startswith("-O")) or ("-O" + optimization,)
+        link_flags = (*opt_flags, *[flag for flag in extra if flag.startswith("-m")], *link_flags)
     extra = (*extra, *compile_lto)
     if linker_signature:
         signature = _hash(signature, linker_signature)
-    optimization = os.environ.get("PYSTAN_OPT_LEVEL", "3")
-    if optimization not in ("0", "1", "2", "3", "s"):
-        raise ValueError("PYSTAN_OPT_LEVEL must be 0, 1, 2, 3 or s")
     if os.name == "nt":
         from . import _windows_build
 
@@ -654,10 +655,16 @@ def _flags(options, paths, *, user_header=False):
     return options
 
 
-def _translate(files, root, options=(), *, jobs=None, user_header=None):
+def _translate(files, root, options=(), *, jobs=None, user_header=None, info=None):
     """Cache stanc output by frozen source and flags, independent of input paths."""
     root = _source_check(root)
+    started = time.perf_counter()
+    stanc_present = (root / "bin" / f"stanc{_EXE}").is_file()
     stanc = _ensure_stanc(root, _jobs(jobs))
+    if info is not None:
+        info.update(
+            stanc_present_before=stanc_present, stanc_prepare_seconds=time.perf_counter() - started
+        )
     flags = _flags(options, (".",), user_header=user_header is not None)
     key = _hash(
         STAN_VERSION,
@@ -667,7 +674,9 @@ def _translate(files, root, options=(), *, jobs=None, user_header=None):
     )[:40]
     folder = root / _CACHE / f"stanc-{key}"
     with FileLock(str(folder) + ".lock"):
-        if (folder / "ready").is_file() and (folder / "model.hpp").is_file():
+        if all((folder / p).is_file() for p in ("ready", "model.hpp", "messages.txt")):
+            if info is not None:
+                info.update(translation_cache_hit=True, translation_command_seconds=0.0)
             return (
                 (folder / "model.hpp").read_text(encoding="utf-8"),
                 (folder / "messages.txt").read_text(encoding="utf-8"),
@@ -677,9 +686,15 @@ def _translate(files, root, options=(), *, jobs=None, user_header=None):
         for name, data in files.items():
             if name == "model.stan" or name.startswith("stan_"):
                 _write(folder / name, data)
+        translate_started = time.perf_counter()
         messages = _run(
             [str(stanc), "--name=pystan_model", *flags, "--o=model.hpp", "model.stan"], folder
         )
+        if info is not None:
+            info.update(
+                translation_cache_hit=False,
+                translation_command_seconds=time.perf_counter() - translate_started,
+            )
         (folder / "messages.txt").write_text(messages, encoding="utf-8")
         (folder / "ready").touch()
         return (folder / "model.hpp").read_text(encoding="utf-8"), messages
@@ -689,7 +704,10 @@ def _translated(files, header, options, name, root, jobs, paths=()):
     from ._bundle import _validate
 
     _validate(files, header)
-    cpp, messages = _translate(files, root, options, jobs=jobs, user_header=header)
+    translation_info = {}
+    cpp, messages = _translate(
+        files, root, options, jobs=jobs, user_header=header, info=translation_info
+    )
     if header:
         cpp = f'#include <stan/model/model_header.hpp>\n#include "{header}"\n' + cpp
     return {
@@ -700,6 +718,7 @@ def _translated(files, header, options, name, root, jobs, paths=()):
         "cppcode": cpp,
         "include_paths": [str(p) for p in paths],
         "messages": messages,
+        "translation_info": translation_info,
         "stan_version": STAN_VERSION,
         "stan_home": str(root),
         "source_files": files,
@@ -755,30 +774,53 @@ def build_model(
     derivatives=None,
     services="all",
     lto=None,
+    expected_model_directory=None,
     info=None,
 ):
     """Build one model with a bounded job pool and reuse shared compiled parts."""
+    started = time.perf_counter()
     root = _source_check(_root_path(root))
     jobs = _jobs(jobs)
     headers = headers or {}
     config = _config(
         root, build_profile=build_profile, cpu_target=cpu_target, derivatives=derivatives, lto=lto
     )
-    started = time.perf_counter()
+    configuration_seconds = time.perf_counter() - started
     variant = _service_variant(services)
     cache = root / _CACHE
     cache.mkdir(exist_ok=True)
     # One lock protects all shared upstream dependency files. A single Make DAG
     # handles both model-specific and common compilation on the cold path.
+    lock_started = time.perf_counter()
     with FileLock(str(cache / "prepare.lock")):
+        lock_wait_seconds = time.perf_counter() - lock_started
+        setup_started = time.perf_counter()
         common = _common_sources(root, config)
         key = _hash(common, cppcode, *(x for item in sorted(headers.items()) for x in item))[:40]
         relative = f"{_CACHE}/model-{key}"
         folder = root / relative
+        if expected_model_directory is not None and folder != Path(expected_model_directory):
+            raise BuildError(
+                "Stan build configuration changed since model construction; construct a new StanModel"
+            )
         library = folder / _library_name(variant)
         marker = folder / _ready_name(variant)
         common_marker = root / common / _ready_name(variant)
         common_hit = _common_ready(root, common, config, variant)
+        suffix = ".obj" if os.name == "nt" else ".o"
+        model_object = folder / ("model" + suffix)
+        artifacts = [root / common / (name + suffix) for name in _service_objects(variant)]
+        if config[3]:
+            pch_suffix = ".pch" if os.name == "nt" or "clang" in config[0].name else ".gch"
+            artifacts.append(root / common / ("model_pch.hpp" + pch_suffix))
+            if os.name == "nt":
+                artifacts.append(root / common / "model_pch.obj")
+
+        def snapshot(paths):
+            return {p.name: (p.stat().st_mtime_ns, p.stat().st_size) for p in paths if p.is_file()}
+
+        before = snapshot(artifacts)
+        model_before = snapshot([model_object])
         if info is not None:
             info.update(
                 compiler=str(config[0]),
@@ -792,9 +834,11 @@ def build_model(
                 common_directory=str(root / common),
                 library_path=str(library),
                 service_variant=variant,
-                model_object_present=(
-                    folder / ("model.obj" if os.name == "nt" else "model.o")
-                ).is_file(),
+                model_object_present=bool(model_before),
+                common_artifacts_present=sorted(before),
+                configuration_seconds=configuration_seconds,
+                lock_wait_seconds=lock_wait_seconds,
+                cache_setup_seconds=time.perf_counter() - setup_started,
             )
         if (
             library.is_file()
@@ -803,7 +847,12 @@ def build_model(
         ):
             if info is not None:
                 info.update(
-                    model_cache_hit=True, native_build_seconds=time.perf_counter() - started
+                    model_cache_hit=True,
+                    model_object_reused=None,
+                    common_artifacts_rebuilt=[],
+                    common_artifacts_reused=None,
+                    native_command_seconds=0.0,
+                    native_build_seconds=time.perf_counter() - started,
                 )
             return library
         folder.mkdir(exist_ok=True)
@@ -813,6 +862,7 @@ def build_model(
         marker.unlink(missing_ok=True)
         common_marker.unlink(missing_ok=True)
         library.unlink(missing_ok=True)
+        command_started = time.perf_counter()
         if os.name == "nt":
             from . import _windows_build
 
@@ -832,8 +882,16 @@ def build_model(
             raise BuildError(f"Build did not create {library}")
         common_marker.touch()
         marker.touch()
-    if info is not None:
-        info.update(model_cache_hit=False, native_build_seconds=time.perf_counter() - started)
+        if info is not None:
+            after = snapshot(artifacts)
+            info.update(
+                model_cache_hit=False,
+                model_object_reused=bool(model_before) and snapshot([model_object]) == model_before,
+                common_artifacts_rebuilt=sorted(k for k, v in after.items() if before.get(k) != v),
+                common_artifacts_reused=sorted(k for k, v in after.items() if before.get(k) == v),
+                native_command_seconds=time.perf_counter() - command_started,
+                native_build_seconds=time.perf_counter() - started,
+            )
     return library
 
 

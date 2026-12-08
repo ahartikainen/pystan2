@@ -154,3 +154,10 @@ def test_stan_external_scalar(tmp_path, callbacks):
         StanModel.load(path)
     reloaded = StanModel.load(path, external_functions=entries)
     assert reloaded.bind().log_prob([3.0]) == -4.5
+
+    lazy = StanModel.load(path, external_functions=entries, services="lazy")
+    lazy_bound = lazy.bind()
+    fit = lazy.sample(chains=1, iter_warmup=20, iter_sampling=10, seed=3)
+    assert np.isfinite(fit.draws()).all()
+    assert lazy_bound.log_prob([3.0]) == -4.5
+    assert lazy.build_info["service_builds"]["nuts"]["model_object_reused"]

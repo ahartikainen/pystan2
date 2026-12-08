@@ -288,6 +288,7 @@ class StanModel:
         }
         self.build_info = {
             "translation_seconds": time.perf_counter() - started,
+            "translation": dict(translated.get("translation_info", {})),
             "build_profile": self._build_profile,
             "cpu_target": self._cpu_target,
             "services": self._services,
@@ -325,6 +326,7 @@ class StanModel:
                 from . import _external
 
                 info = {}
+                started = time.perf_counter()
                 path = _build.build_model(
                     self._cppcode,
                     self._stan_home,
@@ -335,11 +337,15 @@ class StanModel:
                     derivatives=self._derivatives,
                     services=service,
                     lto=self._lto,
+                    expected_model_directory=(
+                        self.library_path.parent if hasattr(self, "library_path") else None
+                    ),
                     info=info,
                 )
                 library = _build.load_library(path, self._stan_home)
                 _external.register(path, self._external_functions, self._external_addresses)
                 self._service_libraries[service] = library
+                info["total_seconds"] = time.perf_counter() - started
                 self.build_info["service_builds"][service] = info
             return self._service_libraries[service]
 

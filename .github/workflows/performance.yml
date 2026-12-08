@@ -1,0 +1,62 @@
+name: Stan performance benchmarks
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Runner operating system
+        type: choice
+        options: [ubuntu-latest, windows-2022, macos-15]
+        default: ubuntu-latest
+      windows_profile:
+        description: Windows native compiler (ignored on other platforms)
+        type: choice
+        options: [official-clang-cl, official-msvc]
+        default: official-clang-cl
+
+permissions:
+  contents: read
+
+jobs:
+  performance:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: eager, services: all, lto: '--no-lto'}
+          - {name: lazy, services: lazy, lto: '--no-lto'}
+          - {name: nuts, services: nuts, lto: '--no-lto'}
+          - {name: nuts-lto, services: nuts, lto: '--lto'}
+    env:
+      PYSTAN_WINDOWS_PROFILE: ${{ inputs.windows_profile }}
+      PYSTAN_OPT_LEVEL: '2'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - if: runner.os != 'Windows'
+        run: python -m pip install -e .
+      - if: runner.os == 'Windows'
+        run: |
+          python -m pip install ninja
+          python pystan/_toolchain.py -- python -m pip install -e .
+      - if: runner.os != 'Windows'
+        shell: bash
+        run: echo "PYSTAN_STAN_HOME=$RUNNER_TEMP/cmdstan-bench-2.40.0" >> "$GITHUB_ENV"
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: Add-Content -Path $env:GITHUB_ENV -Value 'PYSTAN_STAN_HOME=C:\stan-ci\cmdstan-bench-2.40.0'
+      - run: python -m benchmarks.inference --install-source --require-cold --jobs 2 --services ${{ matrix.services }} ${{ matrix.lto }} --output reports/${{ matrix.name }}.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: performance-${{ inputs.runner }}-${{ matrix.name }}
+          path: reports/*.json
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-logs-${{ inputs.runner }}-${{ matrix.name }}
+          path: ${{ env.PYSTAN_STAN_HOME }}/pystan-poc/**/*.log
+          if-no-files-found: ignore

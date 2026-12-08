@@ -735,3 +735,40 @@ LTO can increase total compilation time and does not guarantee faster inference.
 Stan integration tests compare densities and gradients, and exercise NUTS for
 an LTO build. The Python bridge itself and upstream Stan dependencies are not
 rebuilt with LTO flags.
+
+### Measure cold compilation and density throughput
+
+From the repository root (after installing the Python package), the benchmark
+can install a fresh pinned source tree without preparing any inference services:
+
+```console
+python -m benchmarks.inference --stan-home C:\stan-bench\eager --install-source --require-cold --services all --output reports/eager.json
+python -m benchmarks.inference --stan-home C:\stan-bench\nuts --install-source --require-cold --services nuts --output reports/nuts.json
+python -m benchmarks.inference --stan-home C:\stan-bench\lazy --install-source --require-cold --services lazy --output reports/lazy.json
+python -m benchmarks.inference --stan-home C:\stan-bench\nuts-lto --install-source --require-cold --services nuts --lto --output reports/nuts-lto.json
+```
+
+Use new dedicated source directories (or POSIX paths) for genuinely cold
+comparisons. `--require-cold` rejects cached translation, model and selected
+common/PCH artifacts; it does not by itself prove that upstream TBB/SUNDIALS
+were never prepared. The benchmark never deletes caches. Add `--skip-sampling`
+for pure density use cases, or `--profile fast-runtime --cpu-target native`
+to compare native hardware tuning separately. Use the same settings, data,
+compiler and hardware when comparing LTO on/off.
+
+The report distinguishes the first build, a repeated identical model, a
+second distinct model reusing common objects, first sampling (including any
+lazy service build), and subsequent sampling. `build_info` records the stanc
+cache and command timing, native command timing, lock wait, cache setup,
+and common/model-object reuse based on before/after artifact metadata. The
+first lazy inference also reports its own full build/load duration. A changed
+compiler configuration between construction and a lazy build is rejected
+rather than silently switching the model implementation.
+
+Density operations are warmed once and measured repeatedly (default three
+repetitions); the report includes all timings and median throughput, along
+with independent analytical checks of the Gaussian regression density,
+gradient and HVP. The optional GitHub Actions **Stan performance benchmarks**
+workflow runs these four modes in separate fresh runner jobs and saves JSON
+reports. For precise speedup estimates, rerun on the same local machine;
+different hosted runners can have different hardware and load.

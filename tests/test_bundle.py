@@ -77,6 +77,8 @@ def test_translation_cache_and_load(tmp_path, monkeypatch):
     assert restored.model_code == model.model_code
     assert restored.get_cppcode() == model.get_cppcode()
     assert len(calls) == 1
+    assert model.build_info["translation"]["translation_cache_hit"] is False
+    assert restored.build_info["translation"]["translation_cache_hit"] is True
     # A different installation has no translation cache, but still has all sources.
     second_root = tmp_path / "second"
     second_root.mkdir()
