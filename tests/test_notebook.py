@@ -12,7 +12,7 @@ import pytest
 from pystan import CancellationToken, InferenceCancelled, NotebookInference
 from pystan._cancel import bind_cancel
 from pystan._notebook import _Job, _normalize, _progress_html, _trace_html
-from pystan._progress import DrawBatch, ProgressEvent
+from pystan._progress import DrawBatch, HistoryBatch, ProgressEvent
 
 
 def test_cancel_token():
@@ -305,3 +305,38 @@ def test_widget_comms_in_real_kernel(widgets):
             client.stop_channels()
         if manager.has_kernel:
             manager.shutdown_kernel(now=True)
+
+
+@pytest.mark.parametrize(
+    "method, trace, columns, rows, expected",
+    [
+        ("optimize", "lp__", ("lp__",), [[1.0], [2.0], [3.0]], ((1, 2.0), (2, 3.0))),
+        (
+            "variational",
+            "elbo",
+            ("iteration", "elapsed_seconds", "elbo"),
+            [[10, 0.1, -3.0], [20, 0.2, -2.0], [30, 0.3, -1.0]],
+            ((20, -2.0), (30, -1.0)),
+        ),
+    ],
+)
+def test_history_widget(method, trace, columns, rows, expected, widget_stub):
+    async def run():
+        def inference(data, *, progress, on_history, cancel_token, **kwargs):
+            on_history(HistoryBatch(1, method, 0, len(rows), columns, np.array(rows)))
+            progress(ProgressEvent(1, "done", 1, None, 1, method=method))
+            return 42
+
+        dashboard = NotebookInference(
+            SimpleNamespace(**{method: inference}), method=method, trace=trace, trace_points=2
+        )
+        try:
+            dashboard.start()
+            assert await dashboard.wait() == 42
+            assert dashboard.trace_snapshot() == {1: expected}
+            assert "Iteration" in dashboard.trace_view.value
+            assert "Run 1" in dashboard.trace_view.value
+        finally:
+            dashboard.close()
+
+    asyncio.run(run())

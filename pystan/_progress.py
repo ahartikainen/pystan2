@@ -44,6 +44,22 @@ class DrawBatch:
     values: np.ndarray
 
 
+@dataclass(frozen=True)
+class HistoryBatch:
+    """Complete copied native diagnostic rows, independent of the final result.
+
+    ``start`` and ``stop`` are zero-based row offsets, not iteration counts.
+    For ADVI, the actual iteration is in the ``iteration`` column.
+    """
+
+    run_id: int
+    method: str
+    start: int
+    stop: int
+    columns: tuple[str, ...]
+    values: np.ndarray
+
+
 def _metrics_text(metrics):
     return "  ".join(
         f"{key}={value:.4g}" if isinstance(value, float) else f"{key}={value}"

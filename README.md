@@ -1365,3 +1365,26 @@ stop = CancellationToken()
 # From another thread, stop.request() asks the native service to stop.
 # A token whose request is set cannot be reset; use a new token per run.
 ```
+
+### Live optimization and ADVI histories
+
+```python
+opt = model.optimize(data, save_history=True, on_history=lambda batch: print(batch.stop))
+vi = model.vi(data, eval_elbo=10, on_history=lambda batch: print(batch.values[-1]))
+
+# In JupyterLab, use Start new run, Stop and Freeze charts as before.
+model.notebook(data, method="optimize", trace="lp__")
+model.notebook(data, method="vi", trace="elbo", eval_elbo=10)
+```
+
+`on_history` receives a `pystan.HistoryBatch` on the calling thread, with
+read-only copied `float64` rows, scalar `columns`, zero-based `start`/`stop`
+offsets and the service name. It implies retained history even if
+`save_history=False`. Every published row is delivered once, including rows
+written before the first polling interval and the final rows. ADVI's actual
+iteration coordinate is the first column; optimizer coordinates are state-row
+indices. No callback executes on the Stan service thread. Callbacks that
+raise request cooperative cancellation and propagate the original error.
+The notebook retains only the configured tail of a scalar trace, but the
+returned result retains the entire history. Use scalar native column names
+such as `mu`, `beta.1`, `lp__` or `elbo`.

@@ -4,6 +4,7 @@ from ._build import MATH_VERSION, STAN_VERSION, BuildError, install_stan, prepar
 from ._cancel import CancellationToken, InferenceCancelled
 from ._external import ExternalFunction
 from ._notebook import NotebookInference
+from ._progress import HistoryBatch
 from ._result_io import load_fit
 from ._tuning import SamplingTuning
 from .fit import (
@@ -25,6 +26,7 @@ __all__ = [
     "CancellationToken",
     "InferenceCancelled",
     "NotebookInference",
+    "HistoryBatch",
     "StanFit",
     "StanMCMC",
     "StanFixedParam",

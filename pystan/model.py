@@ -1008,7 +1008,11 @@ class StanModel:
         progress=False,
         cancel_token=None,
         save_history=False,
+        on_history=None,
     ):
+        if on_history is not None and not callable(on_history):
+            raise TypeError("on_history must be callable")
+        save_history = bool(save_history or on_history is not None)
         check_cancel(cancel_token)
         seed = _seed(seed)
         input_data = _json_mapping(data)
@@ -1044,14 +1048,37 @@ class StanModel:
             **options,
             "save_history": bool(save_history),
         }
-        from ._progress import ProgressEvent, ProgressReporter
+        from ._progress import HistoryBatch, ProgressEvent, ProgressReporter
 
         check_cancel(cancel_token)
         native = _native_module()
         cancel = native.Cancel()
         settings["threads_per_chain"] = _int(threads, "threads", 1)
         reporter = ProgressReporter(progress, [1], None, method=service)
-        counter = native.Progress() if reporter.enabled else None
+        counter = native.Progress() if reporter.enabled or on_history is not None else None
+        offset = 0
+        last_metrics = {}
+        history_columns = (
+            layout.columns if algorithm <= 4 else ("iteration", "elapsed_seconds", "elbo")
+        )
+
+        def publish_history():
+            nonlocal offset, last_metrics
+            if not save_history or counter is None:
+                return
+            batch = counter.history_since(offset)
+            if not len(batch):
+                return
+            stop = offset + len(batch)
+            if algorithm <= 4:
+                last_metrics = {"history_rows": stop, "lp": float(batch[-1, 0])}
+            elif algorithm in {5, 6}:
+                last_metrics = {"iteration": int(batch[-1, 0]), "elbo": float(batch[-1, 2])}
+            if on_history is not None:
+                batch.setflags(write=False)
+                on_history(HistoryBatch(1, service, offset, stop, history_columns, batch))
+            offset = stop
+
         try:
             with bind_cancel(cancel_token, cancel), ThreadPoolExecutor(max_workers=1) as pool:
                 future = pool.submit(
@@ -1060,26 +1087,39 @@ class StanModel:
                 try:
                     if reporter.enabled:
                         reporter.update(ProgressEvent(1, "running", 0, None, 0, method=service))
+                    if counter is not None:
                         previous = None
                         while not wait([future], timeout=0.1).done:
-                            started, saved = counter.snapshot()
-                            event = ProgressEvent(
-                                1,
-                                "running",
-                                saved,
-                                None,
-                                saved,
-                                method=service,
-                                metrics={"native_interrupt_calls": started, "saved_rows": saved},
-                            )
-                            if event != previous:
-                                reporter.update(event)
-                                previous = event
+                            publish_history()
+                            if reporter.enabled:
+                                started, saved = counter.snapshot()
+                                event = ProgressEvent(
+                                    1,
+                                    "running",
+                                    saved,
+                                    None,
+                                    saved,
+                                    method=service,
+                                    metrics={
+                                        "native_interrupt_calls": started,
+                                        "saved_rows": saved,
+                                        **last_metrics,
+                                    },
+                                )
+                                if event != previous:
+                                    reporter.update(event)
+                                    previous = event
+                        # Drain the final published rows even for very short runs.
+                        publish_history()
                     native_result = future.result()
                     messages = native_result[0]
                     history = native_result[2]["history"] if save_history else None
                     if reporter.enabled:
-                        reporter.update(ProgressEvent(1, "done", rows, None, rows, method=service))
+                        reporter.update(
+                            ProgressEvent(
+                                1, "done", rows, None, rows, method=service, metrics=last_metrics
+                            )
+                        )
                 except BaseException:
                     cancel.request()
                     raise
@@ -1109,6 +1149,7 @@ class StanModel:
         progress=False,
         cancel_token=None,
         save_history=False,
+        on_history=None,
     ):
         """CmdStanPy-style point optimization with LBFGS, BFGS or Newton."""
         algorithms = {"LBFGS": 2, "BFGS": 3, "NEWTON": 4}
@@ -1130,6 +1171,7 @@ class StanModel:
             progress=progress,
             cancel_token=cancel_token,
             save_history=save_history,
+            on_history=on_history,
         )
         params, _ = _Layout.from_metadata(meta, (), parameters_only=True)
         fit = StanOptimization(
@@ -1147,7 +1189,7 @@ class StanModel:
         fit._set_history(history)
         fit._inference_settings = {
             **options,
-            "save_history": bool(save_history),
+            "save_history": history is not None,
             "algorithm": algorithm,
             "jacobian": bool(jacobian),
             "iter": iter,
@@ -1228,6 +1270,7 @@ class StanModel:
         progress=False,
         cancel_token=None,
         save_history=True,
+        on_history=None,
     ):
         """Native meanfield/fullrank ADVI. Return approximate draws and variational_mean."""
         algorithm = algorithm.lower()
@@ -1256,11 +1299,12 @@ class StanModel:
             progress=progress,
             cancel_token=cancel_token,
             save_history=save_history,
+            on_history=on_history,
         )
         fit = self._service_fit(result, "advi_" + algorithm, drop_first=True)
         fit._inference_settings = {
             "algorithm": algorithm,
-            "save_history": bool(save_history),
+            "save_history": fit.history_array is not None,
             "iter": iter,
             "output_samples": draws,
             "grad_samples": grad_samples,

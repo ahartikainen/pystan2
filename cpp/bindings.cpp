@@ -29,10 +29,45 @@ struct Cancel {
   }
 };
 
-// A release store publishes each complete row; Python acquires the count before
-// copying only those immutable rows. No Python callback is made by Stan.
+// A history sink is written by the service thread. Readers copy only complete
+// rows under the mutex, so vector reallocation cannot invalidate their reads.
+// This object is owned by the bridge, never by the plugin or a Python callback.
+struct History {
+  std::mutex mutex;
+  size_t width = 0, max_rows = 0, count = 0;
+  std::vector<double> values;
+  void configure(size_t w, size_t limit) {
+    std::lock_guard<std::mutex> lock(mutex);
+    width = w;
+    max_rows = limit;
+    count = 0;
+    values.clear();
+  }
+  static int append(void* arg, const double* row, size_t n) noexcept {
+    auto& h = *static_cast<History*>(arg);
+    try {
+      std::lock_guard<std::mutex> lock(h.mutex);
+      if (!row || n != h.width || h.count >= h.max_rows) return 1;
+      h.values.insert(h.values.end(), row, row+n);
+      ++h.count;
+      return 0;
+    } catch (...) { return 1; }
+  }
+  py::array_t<double> since(size_t start) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (start > count) throw py::value_error("History offset exceeds published rows");
+    py::array_t<double> out(py::array::ShapeContainer{
+        static_cast<py::ssize_t>(count-start), static_cast<py::ssize_t>(width)});
+    if (start != count) std::copy(values.begin()+start*width, values.end(), out.mutable_data());
+    return out;
+  }
+};
+
+// A release store publishes each complete draw row; history is separate because
+// optimizers reuse their final-point buffer and ADVI has a diagnostic writer.
 struct Progress {
   std::atomic<size_t> started{0}, saved{0};
+  History history;
   static void publish(void* p, int kind, size_t value) noexcept {
     auto& self = *static_cast<Progress*>(p);
     (kind == 0 ? self.started : self.saved).store(value, std::memory_order_release);
@@ -41,28 +76,7 @@ struct Progress {
     return py::make_tuple(started.load(std::memory_order_acquire),
                           saved.load(std::memory_order_acquire));
   }
-};
-
-// Only the native service thread writes this sink. No Python calls or C++
-// allocations owned by the model plugin escape across the ABI.
-struct History {
-  size_t width = 0, max_rows = 0, count = 0;
-  std::vector<double> values;
-  static int append(void* arg, const double* row, size_t n) noexcept {
-    auto& h = *static_cast<History*>(arg);
-    if (!row || n != h.width || h.count >= h.max_rows) return 1;
-    try {
-      h.values.insert(h.values.end(), row, row+n);
-      ++h.count;
-      return 0;
-    } catch (...) { return 1; }
-  }
-  py::array_t<double> array() const {
-    py::array_t<double> out(py::array::ShapeContainer{
-        static_cast<py::ssize_t>(count), static_cast<py::ssize_t>(width)});
-    if (!values.empty()) std::copy(values.begin(), values.end(), out.mutable_data());
-    return out;
-  }
+  py::array_t<double> history_since(size_t start) { return history.since(start); }
 };
 
 using Model = std::unique_ptr<void, decltype(&ps_destroy)>;
@@ -429,19 +443,18 @@ class Library {
       selected.reserve(cols);
       for (auto item : seq) selected.push_back(item.cast<size_t>());
     }
-    History history;
+    History local_history;
+    auto& history = progress ? progress->history : local_history;
     const bool save_history = settings.contains("save_history") && settings["save_history"].cast<bool>();
     if (save_history) {
       if (o.algorithm >= 2 && o.algorithm <= 4) {
         if (rows != 1 || !selected.empty() || o.samples < 1)
           throw py::value_error("Optimizer history requires a complete point output and positive iteration limit");
-        history.width = cols;
-        history.max_rows = static_cast<size_t>(o.samples) + 1;
+        history.configure(cols, static_cast<size_t>(o.samples) + 1);
       } else if (o.algorithm == 5 || o.algorithm == 6) {
         if (o.iterations < 1 || o.eval_elbo < 1)
           throw py::value_error("ADVI history requires positive iteration and ELBO evaluation limits");
-        history.width = 3;
-        history.max_rows = static_cast<size_t>(o.iterations / o.eval_elbo);
+        history.configure(3, static_cast<size_t>(o.iterations / o.eval_elbo));
       } else {
         throw py::value_error("History capture is not supported by this service");
       }
@@ -491,7 +504,7 @@ class Library {
     if (code != 0) throw std::runtime_error("Stan service failed (" + std::to_string(code) + "): " + error.data());
     if (profile || return_tuning || save_history) {
       py::dict result;
-      if (save_history) result["history"] = history.array();
+      if (save_history) result["history"] = history.since(0);
       if (profile) {
 #define PS_TIME(x) result[#x] = timing.x
       PS_TIME(construction_seconds); PS_TIME(service_seconds); PS_TIME(initialization_seconds);
@@ -518,7 +531,8 @@ class Library {
 PYBIND11_MODULE(_native, m) {
   m.doc() = "Private native Stan model loader and NumPy buffer bridge";
   py::class_<Cancel>(m, "Cancel").def(py::init<>()).def("request", &Cancel::request);
-  py::class_<Progress>(m, "Progress").def(py::init<>()).def("snapshot", &Progress::snapshot);
+  py::class_<Progress>(m, "Progress").def(py::init<>()).def("snapshot", &Progress::snapshot)
+      .def("history_since", &Progress::history_since);
   py::class_<BoundModel>(m, "BoundModel")
       .def_readonly("metadata", &BoundModel::metadata)
       .def_readonly("num_params", &BoundModel::num_params)

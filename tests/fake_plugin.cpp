@@ -24,11 +24,13 @@ extern "C" int ps_run(void*, const char*, const ps_options* o, double* out, size
         for (size_t c = 0; c < cols; ++c)
           history_row[c] = 10000 * o->chain + 100 * c - static_cast<double>(n-1-r);
         if (o->history(o->history_arg, history_row.data(), cols)) return 1;
+        if (o->seed == 991) std::this_thread::sleep_for(std::chrono::milliseconds(125));
       }
     } else if (o->algorithm == 5 || o->algorithm == 6) {
       for (int64_t iter = o->eval_elbo; iter <= o->iterations && iter <= 2LL*o->eval_elbo; iter += o->eval_elbo) {
         double row[] = {static_cast<double>(iter), 0.001234567890123 * iter, -1.234567890123 / iter};
         if (o->history(o->history_arg, row, 3)) return 1;
+        if (o->seed == 991) std::this_thread::sleep_for(std::chrono::milliseconds(125));
       }
     }
   }

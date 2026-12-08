@@ -594,3 +594,52 @@ def test_advi_history(fake_model, algorithm):
 
     restored = from_archive_tree(archive_tree(empty))
     assert restored.history_array.shape == (0, 3)
+
+
+@pytest.mark.bridge
+@pytest.mark.parametrize("method", ["optimize", "vi"])
+def test_history_batches(fake_model, method):
+    import threading
+
+    from pystan import HistoryBatch
+
+    caller = threading.get_ident()
+    batches = []
+    events = []
+
+    def collect(batch):
+        assert threading.get_ident() == caller
+        assert isinstance(batch, HistoryBatch)
+        assert not batch.values.flags.writeable
+        assert batch.start == sum(len(b.values) for b in batches)
+        assert batch.stop == batch.start + len(batch.values)
+        batches.append(batch)
+
+    options = {"iter": 21, "eval_elbo": 10, "draws": 2} if method == "vi" else {"iter": 10}
+    fit = getattr(fake_model, method)(
+        seed=991, save_history=False, on_history=collect, progress=events.append, **options
+    )
+    assert len(batches) >= 2
+    np.testing.assert_array_equal(np.concatenate([b.values for b in batches]), fit.history_array)
+    assert all(b.columns == fit.history_columns for b in batches)
+    assert fit.metadata["settings"]["save_history"] is True
+    assert events[-1].phase == "done"
+    assert ("elbo" if method == "vi" else "lp") in events[-1].metrics
+
+
+@pytest.mark.bridge
+def test_history_callback_without_progress(fake_model):
+    batches = []
+    fit = fake_model.optimize(iter=2, seed=3, on_history=batches.append)
+    np.testing.assert_array_equal(np.concatenate([b.values for b in batches]), fit.history_array)
+    with pytest.raises(TypeError, match="on_history"):
+        fake_model.optimize(on_history=42)
+
+
+@pytest.mark.bridge
+def test_history_callback_exception(fake_model):
+    def fail(_):
+        raise ValueError("history consumer failed")
+
+    with pytest.raises(ValueError, match="history consumer failed"):
+        fake_model.vi(iter=21, eval_elbo=10, draws=2, on_history=fail, seed=991)

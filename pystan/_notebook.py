@@ -25,6 +25,8 @@ _METHODS = {
     "pathfinder": (("max_lbfgs_iters", "Iterations", 1000, 1), ("num_draws", "Draws", 1000, 1)),
 }
 _ALIASES = {"mcmc": "sample", "vi": "variational", "laplace": "laplace_sample"}
+_HISTORY_METHODS = {"optimize", "variational"}
+_TRACE_METHODS = {"sample", *_HISTORY_METHODS}
 _COLORS = ("#0072b2", "#e69f00", "#009e73", "#cc79a7", "#56b4e9", "#d55e00")
 
 
@@ -54,17 +56,22 @@ def _normalize(method, options):
         raise ValueError("Live draw batches are currently available for sampling only")
     if options.get("on_draws") is not None and not callable(options["on_draws"]):
         raise TypeError("on_draws must be callable")
+    if method not in _HISTORY_METHODS and "on_history" in options:
+        raise ValueError("Live history batches are available for optimization and ADVI")
+    if options.get("on_history") is not None and not callable(options["on_history"]):
+        raise TypeError("on_history must be callable")
     return method, options
 
 
 class _Job:
     """One background call and a bounded mailbox; never touch widgets here."""
 
-    def __init__(self, loop, call, data, options, trace, trace_points):
+    def __init__(self, loop, call, data, options, trace, trace_points, *, method="sample"):
         self.token = CancellationToken()
         self.started = time.monotonic()
         self.options = dict(options)
         self.trace = trace
+        self.method = method
         self.trace_points = trace_points
         self._lock = Lock()
         self._events = {}
@@ -75,7 +82,7 @@ class _Job:
     def _run(self, call, data):
         options = dict(self.options)
         options.update(progress=self._progress, cancel_token=self.token)
-        if self.trace:
+        if self.trace and self.method == "sample":
             downstream = options.get("on_draws")
 
             def on_draws(batch):
@@ -84,6 +91,15 @@ class _Job:
                     downstream(batch)
 
             options["on_draws"] = on_draws
+        elif self.trace and self.method in _HISTORY_METHODS:
+            downstream = options.get("on_history")
+
+            def on_history(batch):
+                self._history(batch)
+                if downstream is not None:
+                    downstream(batch)
+
+            options["on_history"] = on_history
         self.token.check()
         return call(data, **options)
 
@@ -111,6 +127,23 @@ class _Job:
         )
         with self._lock:
             self._tails[batch.chain_id].extend((index, float(value)) for index, value in points)
+
+    def _history(self, batch):
+        try:
+            column = batch.columns.index(self.trace)
+        except ValueError:
+            with self._lock:
+                self._missing = True
+            return
+        rows = batch.values[-self.trace_points :]
+        if self.method == "variational":
+            indices = rows[:, batch.columns.index("iteration")].astype(np.int64)
+        else:
+            indices = range(batch.stop - len(rows), batch.stop)
+        with self._lock:
+            self._tails[batch.run_id].extend(
+                (int(i), float(v)) for i, v in zip(indices, rows[:, column], strict=True)
+            )
 
     def snapshot(self):
         with self._lock:
@@ -151,12 +184,22 @@ def _progress_html(events):
     )
 
 
-def _trace_html(name, tails, missing):
+def _trace_html(name, tails, missing, *, method="sample"):
+    is_history = method in _HISTORY_METHODS
+    kind = (
+        "optimizer states"
+        if method == "optimize"
+        else "ELBO evaluations"
+        if method == "variational"
+        else "saved posterior rows"
+    )
+    axis = "Iteration" if is_history else "Saved draw"
+    label = "Run" if is_history else "Chain"
     if missing:
         return f"<p>Column {escape(name)} is not present in the saved output.</p>"
     finite = [(i, v) for points in tails.values() for i, v in points if np.isfinite(v)]
     if not finite:
-        return f"<p>Waiting for finite posterior values of {escape(name)}.</p>"
+        return f"<p>Waiting for finite values of {escape(name)}.</p>"
     lo, hi = min(v for _, v in finite), max(v for _, v in finite)
     first, last = min(i for i, _ in finite), max(i for i, _ in finite)
     # Scale before subtracting to avoid overflow for extreme finite values.
@@ -180,15 +223,15 @@ def _trace_html(name, tails, missing):
         paths.append(
             f'<path d="{" ".join(line)}" fill="none" stroke="{color}" stroke-width="1.4"/>'
         )
-        legend.append(f'<span style="color:{color};margin-right:12px">Chain {chain}</span>')
+        legend.append(f'<span style="color:{color};margin-right:12px">{label} {chain}</span>')
     return (
-        f"<p><b>{escape(name)}</b> &mdash; recent saved posterior rows</p>"
+        f"<p><b>{escape(name)}</b> &mdash; recent {kind}</p>"
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 180" width="100%" '
-        'style="max-width:760px" role="img" aria-label="Recent posterior trace">'
+        'style="max-width:760px" role="img" aria-label="Recent trace">'
         '<path d="M40 25 V155 H560" stroke="currentColor" fill="none" stroke-opacity=".5"/>'
         + "".join(paths)
         + "</svg>"
-        + f"<p>Saved draw {first}–{last}; finite range [{lo:.5g}, {hi:.5g}]</p>"
+        + f"<p>{axis} {first}–{last}; finite range [{lo:.5g}, {hi:.5g}]</p>"
         + "".join(legend)
     )
 
@@ -247,8 +290,8 @@ class NotebookInference:
         self._trace_points = _int(trace_points, "trace_points", 2, 10000)
         if trace is not None and (not isinstance(trace, str) or not trace):
             raise ValueError("trace must be a nonempty scalar column name or None")
-        if self.method != "sample" and trace is not None:
-            raise ValueError("Live traces currently require MCMC or fixed-parameter sampling")
+        if self.method not in _TRACE_METHODS and trace is not None:
+            raise ValueError("Live traces require sampling, optimization or ADVI")
         self.result = None
         self.error = None
         self.state = "idle"
@@ -264,7 +307,7 @@ class NotebookInference:
                 value=_int(value, name, minimum), min=minimum, max=2**31 - 1, description=label
             )
         self.trace_field = widgets.Text(value=trace or "", description="Trace column")
-        self.trace_field.disabled = self.method != "sample"
+        self.trace_field.disabled = self.method not in _TRACE_METHODS
         self.start_button = widgets.Button(description="Start new run", button_style="primary")
         self.stop_button = widgets.Button(description="Stop", button_style="danger", disabled=True)
         self.more_button = widgets.Button(
@@ -320,7 +363,7 @@ class NotebookInference:
         )
         for field in self._fields.values():
             field.disabled = busy
-        self.trace_field.disabled = busy or self.method != "sample"
+        self.trace_field.disabled = busy or self.method not in _TRACE_METHODS
 
     def _launch(self, data, options, *, restart=False):
         if self._closed:
@@ -334,10 +377,16 @@ class NotebookInference:
         except RuntimeError as exc:
             raise RuntimeError("Start the dashboard in a running Jupyter asyncio kernel") from exc
         trace = self.trace_field.value.strip() or None
-        if self.method != "sample" and trace:
-            raise ValueError("Live traces currently require sampling")
+        if self.method not in _TRACE_METHODS and trace:
+            raise ValueError("Live traces require sampling, optimization or ADVI")
         job = _Job(
-            loop, getattr(self._model, self.method), data, options, trace, self._trace_points
+            loop,
+            getattr(self._model, self.method),
+            data,
+            options,
+            trace,
+            self._trace_points,
+            method=self.method,
         )
         self._job = job
         self.state, self.error = "running", None
@@ -390,7 +439,7 @@ class NotebookInference:
             events, tails, missing = job.snapshot()
             self.progress.value = _progress_html(events)
             if job.trace:
-                self.trace_view.value = _trace_html(job.trace, tails, missing)
+                self.trace_view.value = _trace_html(job.trace, tails, missing, method=job.method)
         if self.state == "running":
             elapsed = time.monotonic() - job.started
             self.status.value = (
@@ -434,7 +483,7 @@ class NotebookInference:
         return {} if self._job is None else deepcopy(self._job.snapshot()[0])
 
     def trace_snapshot(self):
-        """Return detached per-chain (saved draw number, scalar value) tails."""
+        """Return detached per-task (draw/iteration coordinate, scalar value) tails."""
         return {} if self._job is None else self._job.snapshot()[1]
 
     def close(self):
