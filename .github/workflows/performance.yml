@@ -17,27 +17,56 @@ on:
         type: choice
         options: [official-clang-cl, official-msvc]
         default: official-clang-cl
+      comparison:
+        description: Compare configurations on the same runner
+        type: choice
+        options: [all, services, simd, lto, profile, derivatives, jobs, threading, batch]
+        default: all
 
 permissions:
   contents: read
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      comparisons: ${{ steps.select.outputs.comparisons }}
+    steps:
+      - id: select
+        shell: bash
+        env:
+          REQUESTED: ${{ inputs.comparison || 'all' }}
+        run: |
+          python - <<'PY'
+          import json, os
+          comparisons = ['services', 'simd', 'lto', 'profile', 'derivatives', 'jobs', 'threading', 'batch']
+          selection = os.environ['REQUESTED']
+          if os.environ['GITHUB_EVENT_NAME'] == 'push':
+              branch = os.environ['GITHUB_REF_NAME'].split('/')
+              # benchmark/windows/run-01 runs all; benchmark/windows/simd/run-01 runs one.
+              selection = branch[2] if len(branch) >= 4 else 'all'
+          if selection != 'all' and selection not in comparisons:
+              raise ValueError(f'Unknown comparison: {selection}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write('comparisons=' + json.dumps(comparisons if selection == 'all' else [selection]) + '\n')
+          PY
+
   performance:
-    # Push events have no workflow_dispatch inputs.
+    needs: plan
+    # Each comparison owns a runner; every variant within it runs sequentially.
     runs-on: ${{ inputs.runner || (startsWith(github.ref_name, 'benchmark/windows/') && 'windows-2022') || (startsWith(github.ref_name, 'benchmark/macos/') && 'macos-15') || 'ubuntu-latest' }}
-    timeout-minutes: 120
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {name: eager, services: all, lto: '--no-lto'}
-          - {name: lazy, services: lazy, lto: '--no-lto'}
-          - {name: nuts, services: nuts, lto: '--no-lto'}
-          - {name: nuts-lto, services: nuts, lto: '--lto'}
+        comparison: ${{ fromJSON(needs.plan.outputs.comparisons) }}
     env:
       PYSTAN_WINDOWS_PROFILE: ${{ inputs.windows_profile || 'official-clang-cl' }}
       PYSTAN_OPT_LEVEL: '2'
       PYTHONUTF8: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      VECLIB_MAXIMUM_THREADS: '1'
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -51,18 +80,20 @@ jobs:
           python pystan/_toolchain.py -- python -m pip install -e .
       - if: runner.os != 'Windows'
         shell: bash
-        run: echo "PYSTAN_STAN_HOME=$RUNNER_TEMP/cmdstan-bench-2.40.0" >> "$GITHUB_ENV"
+        run: echo "PYSTAN_BENCH_HOME=$RUNNER_TEMP/pystan-paired" >> "$GITHUB_ENV"
       - if: runner.os == 'Windows'
         shell: pwsh
-        run: Add-Content -Path $env:GITHUB_ENV -Value 'PYSTAN_STAN_HOME=C:\stan-ci\cmdstan-bench-2.40.0'
-      - run: python -m benchmarks.inference --install-source --require-cold --jobs 2 --services ${{ matrix.services }} ${{ matrix.lto }} --output reports/${{ matrix.name }}.json
-      - uses: actions/upload-artifact@v4
+        run: Add-Content -Path $env:GITHUB_ENV -Value 'PYSTAN_BENCH_HOME=C:\stan-ci\paired'
+      - run: python -m benchmarks.paired --comparison ${{ matrix.comparison }} --output reports/${{ matrix.comparison }}.json
+      - if: always()
+        uses: actions/upload-artifact@v4
         with:
-          name: performance-${{ runner.os }}-${{ matrix.name }}
+          name: paired-${{ runner.os }}-${{ matrix.comparison }}
           path: reports/*.json
+          if-no-files-found: warn
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: performance-logs-${{ runner.os }}-${{ matrix.name }}
-          path: ${{ env.PYSTAN_STAN_HOME }}/pystan-poc/**/*.log
+          name: paired-logs-${{ runner.os }}-${{ matrix.comparison }}
+          path: ${{ env.PYSTAN_BENCH_HOME }}/**/*.log
           if-no-files-found: ignore

@@ -783,22 +783,72 @@ rather than silently switching the model implementation.
 Density operations are warmed once and measured repeatedly (default three
 repetitions); the report includes all timings and median throughput, along
 with independent analytical checks of the Gaussian regression density,
-gradient and HVP. The optional GitHub Actions **Stan performance benchmarks**
-workflow runs these four modes in separate fresh runner jobs and saves JSON
-reports. Manual dispatch requires the workflow to exist on the repository's
-default branch. Before merging it, launch the same benchmark matrix from the
-current commit by pushing to a new benchmark branch (choose one):
+gradient and HVP. The optional GitHub Actions **Stan performance benchmarks** workflow now uses
+`benchmarks.paired` to compare variants on the *same* runner. Each comparison
+uses separate fresh source trees, installs source once, and records the first
+uncached build, repeated cache load, later models sharing common artifacts,
+and newly executed compile/link tasks. Runtime repetitions use identical data
+and parameter vectors, randomized interleaved profile order, and a minimum
+one-second timing interval (seven repeats by default). Full sampling runs
+have fixed iteration budgets and matched seeds; three timed runs per profile
+report elapsed time, divergences and retained leapfrog counts. These are not
+ESS benchmarks. A short sample can still be noisy. Analytical checks run before
+performance measurements, including exact vs finite-difference HVP and Hessian
+comparisons when supported.
+
+| Comparison | Variants | Default workload |
+| --- | --- | --- |
+| `services` | NUTS, eager, lazy | Small matrix regression |
+| `simd` | Portable, native | Scalar, vector, matrix regression |
+| `lto` | Native without/with LTO | Scalar, vector, matrix regression |
+| `profile` | Default, fast-runtime (native) | Scalar, vector, matrix regression |
+| `derivatives` | First/second order; numerical/exact on second-order model | Matrix regression |
+| `jobs` | Two, auto | Small matrix regression |
+| `threading` | 1, 2, 4 threads per chain within CPU budget | Threaded `reduce_sum` regression |
+| `batch` | 1, 2, 4 independent density contexts within CPU budget | Matrix regression |
+
+Small = 1,000 observations / 10 parameters, medium = 10,000 / 50, large =
+100,000 / 200. Small and medium are default except for the build-focused
+services/jobs comparisons (small). Large is opt-in because multiple native
+model data copies, JSON serialization and autodiff can consume considerable
+RAM. Full Hessian timings are limited to dimensions <= 50. The `threading`
+comparison measures sampling only, not density calls whose thread budgets are
+not controlled by `threads_per_chain`. `batch` measures native batch calls and
+binding overhead, not sampling. All configured cases must pass independent
+analytic checks; output includes per-repetition timings and paired ratios,
+not speedup claims across different hosts.
+
+Manual dispatch requires the workflow on the repository's default branch.
+Before merging, push the current commit to a new benchmark branch. For example,
+run only SIMD on Windows:
 
 ```console
-git push origin HEAD:refs/heads/benchmark/windows/run-01
-git push origin HEAD:refs/heads/benchmark/linux/run-01
-git push origin HEAD:refs/heads/benchmark/macos/run-01
+git push origin HEAD:refs/heads/benchmark/windows/simd/run-01
 ```
 
-These commands leave the local branch and default branch unchanged. Windows
-push-triggered runs use official clang-cl. For another run of the same commit,
-use a new branch name such as `run-02`. Normal CI also runs on these pushes.
-Manual dispatch retains its runner and Windows compiler choices.
+Other comparison names work the same way, e.g. `benchmark/linux/derivatives/run-01`
+or `benchmark/macos/threading/run-01`. To launch all eight comparisons, omit
+the comparison name: `git push origin HEAD:refs/heads/benchmark/windows/run-01`.
+Every comparison runs on its own runner, but variants inside it share that runner.
+These commands do not change your local branch. Normal CI also runs on these
+pushes. Windows push-triggered runs use official clang-cl; manual dispatch
+retains runner and compiler selection. The reports are checkpointed and uploaded
+even if a later case fails. Hosted runners can still have variable CPU load,
+so repeat important comparisons locally.
 
-For precise speedup estimates, rerun on the same local machine; different
-hosted runners can have different hardware and load.
+Local Windows CMD examples (use a **new** workspace each time):
+
+```console
+python -m benchmarks.paired --comparison simd --workspace C:\stan-bench\simd-01 --output reports/simd.json
+python -m benchmarks.paired --comparison derivatives --workspace C:\stan-bench\hvp-01 --output reports/hvp.json
+python -m benchmarks.paired --comparison batch --workspace C:\stan-bench\batch-01 --output reports/batch.json --points 256
+python -m benchmarks.paired --comparison threading --workspace C:\stan-bench\threads-01 --output reports/threads.json --sizes small medium large
+```
+
+The harness never deletes existing caches or workspaces. Supply `--stan-source`
+to copy an existing pristine source-only Stan tree instead of downloading it;
+upstream artifact state is then not independently verified. Source installation
+and copy time are reported separately from model build time. Windows may also
+download its TBB binaries during the first common build, reported as a separate
+phase. The old `benchmarks.inference` single-configuration harness is still
+available for the generated-quantity, storage and result-access benchmarks.
