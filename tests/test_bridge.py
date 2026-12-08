@@ -292,3 +292,47 @@ def test_live_partial_batches(fake_model):
 
     with pytest.raises(ValueError, match="stop callback"):
         fake_model.sample(chains=2, iter_warmup=0, iter_sampling=12, seed=991, on_draws=stop)
+
+
+@pytest.mark.bridge
+def test_lazy_service_routing(fake_model, monkeypatch, tmp_path):
+    from pystan import _build, _external
+
+    model = object.__new__(StanModel)
+    model.__dict__.update(fake_model.__dict__)
+    model._services = "lazy"
+    model._build_jobs = 2
+    model._cppcode = "fixture"
+    model._stan_home = tmp_path
+    model._headers = {}
+    model._build_profile = "default"
+    model._cpu_target = "portable"
+    model._derivatives = "first"
+    model._external_functions = {}
+    model._external_addresses = ()
+    model.build_info = {}
+    model._initialize_services()
+    calls = []
+    registrations = []
+
+    def build(cpp, root, **kwargs):
+        calls.append(kwargs["services"])
+        kwargs["info"]["model_cache_hit"] = False
+        return root / kwargs["services"]
+
+    monkeypatch.setattr(_build, "build_model", build)
+    monkeypatch.setattr(_build, "load_library", lambda path, root: fake_model._library)
+    monkeypatch.setattr(_external, "register", lambda path, *args: registrations.append(path.name))
+    bound = model.bind(seed=3)
+    assert bound.log_prob([2.0]) == -2
+    assert calls == []
+    model.sample(chains=1, iter_warmup=0, iter_sampling=2)
+    model.sample(chains=1, iter_warmup=0, iter_sampling=2)
+    model.optimize()
+    model.variational(output_samples=10)
+    assert calls == ["nuts", "optimize", "variational"] == registrations
+    assert set(model.build_info["service_builds"]) == set(calls)
+    assert bound.log_prob([2.0]) == -2
+    assert model._library is fake_model._library
+    assert "_service_lock" not in model.__getstate__()
+    assert "_service_libraries" not in model.__getstate__()

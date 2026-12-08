@@ -1,0 +1,38 @@
+// GPL-3.0-only. Link-time stubs for services not included in a model variant.
+// This header is included in exactly one generated translation unit per library.
+#pragma once
+#include "service_common.hpp"
+#include <stdexcept>
+
+namespace ps {
+#ifndef PS_HAVE_NUTS
+int nuts(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&) {
+  throw std::runtime_error("NUTS service is not compiled into this library");
+}
+#endif
+#ifndef PS_HAVE_FIXED
+int fixed(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&) {
+  throw std::runtime_error("Fixed-parameter service is not compiled into this library");
+}
+#endif
+#ifndef PS_HAVE_OPTIMIZE
+int optimize(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&) {
+  throw std::runtime_error("Optimization service is not compiled into this library");
+}
+#endif
+#ifndef PS_HAVE_VARIATIONAL
+int variational(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&) {
+  throw std::runtime_error("Variational service is not compiled into this library");
+}
+#endif
+#ifndef PS_HAVE_LAPLACE
+int laplace(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&) {
+  throw std::runtime_error("Laplace service is not compiled into this library");
+}
+#endif
+#ifndef PS_HAVE_PATHFINDER
+int pathfinder(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&) {
+  throw std::runtime_error("Pathfinder service is not compiled into this library");
+}
+#endif
+}

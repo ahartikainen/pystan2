@@ -323,3 +323,29 @@ def test_native_filtered_output(models):
     np.testing.assert_array_equal(filtered.draws(), full.draws()[:, :, :8])
     recovered = model.generate_quantities(previous_fit=filtered, seed=8)
     np.testing.assert_array_equal(recovered.variable("mu"), filtered.variable("mu"))
+
+
+def test_lazy_native_services():
+    # A unique source and profile let CI verify the density -> NUTS transition
+    # without replacing the initial library or recompiling its model object.
+    model = StanModel(
+        model_code=NORMAL.replace("normal(0, 1)", "normal(0, 1.25)"), services="lazy", build_jobs=2
+    )
+    initial_library = model.library_path
+    obj = initial_library.parent / ("model.obj" if os.name == "nt" else "model.o")
+    stamp = obj.stat().st_mtime_ns
+    assert model.build_info["service_variant"] == "density"
+    data = {"N": 3, "y": [1.0, 1.0, 1.0]}
+    bound = model.bind(data, seed=2)
+    before = bound.log_prob([0.5], propto=False)
+    assert model.build_info["service_builds"] == {}
+    fit = model.sample(data, chains=1, iter_warmup=10, iter_sampling=10, seed=5)
+    assert fit.draws().shape[0] == 10
+    assert model.build_info["service_builds"]["nuts"]["model_object_present"]
+    assert model.library_path == initial_library
+    assert obj.stat().st_mtime_ns == stamp
+    assert bound.log_prob([0.5], propto=False) == before
+    result = model.optimize(data, seed=3)
+    assert np.isfinite(result.lp)
+    assert set(model.build_info["service_builds"]) == {"nuts", "optimize"}
+    assert obj.stat().st_mtime_ns == stamp

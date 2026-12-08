@@ -16,6 +16,7 @@ from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
+from threading import RLock
 
 import numpy as np
 
@@ -218,6 +219,7 @@ class StanModel:
         build_profile=None,
         cpu_target=None,
         derivatives=None,
+        services=None,
         stanc_options=None,
         user_header=None,
         cpp_include_paths=None,
@@ -231,6 +233,8 @@ class StanModel:
             build_profile, cpu_target, derivatives
         )
         build_jobs = _build._jobs(build_jobs)
+        self._build_jobs = build_jobs
+        self._services = _build._service_mode(services)
         from . import _external
 
         external, addresses = _external.validate(external_functions, self._derivatives)
@@ -267,6 +271,8 @@ class StanModel:
             if tuple(translated.get("external_names", ())) != external_names:
                 raise ValueError("External callbacks must match the model bundle requirements")
         self._external_names = external_names
+        self._external_functions = external
+        self._external_addresses = addresses
         self.model_code = translated["model_code"]
         self.model_name = translated["model_name"]
         self._cppcode = translated["cppcode"]
@@ -282,6 +288,7 @@ class StanModel:
             "translation_seconds": time.perf_counter() - started,
             "build_profile": self._build_profile,
             "cpu_target": self._cpu_target,
+            "services": self._services,
         }
         self.library_path = _build.build_model(
             self._cppcode,
@@ -291,11 +298,46 @@ class StanModel:
             build_profile=self._build_profile,
             cpu_target=self._cpu_target,
             derivatives=self._derivatives,
+            services=self._services,
             info=self.build_info,
         )
         self._library = _build.load_library(self.library_path, self._stan_home)
         _external.register(self.library_path, external, addresses)
         self.build_info["total_seconds"] = time.perf_counter() - started
+        self._initialize_services()
+
+    def _initialize_services(self):
+        self._service_lock = RLock()
+        self._service_libraries = {_build._service_variant(self._services): self._library}
+        if not hasattr(self, "build_info"):
+            self.build_info = {}
+        self.build_info["service_builds"] = {}
+
+    def _service_library(self, service):
+        """Load a service-specific library once, without replacing existing handles."""
+        if getattr(self, "_services", "all") == "all":
+            return self._library
+        with self._service_lock:
+            if service not in self._service_libraries:
+                from . import _external
+
+                info = {}
+                path = _build.build_model(
+                    self._cppcode,
+                    self._stan_home,
+                    jobs=self._build_jobs,
+                    headers=self._headers,
+                    build_profile=self._build_profile,
+                    cpu_target=self._cpu_target,
+                    derivatives=self._derivatives,
+                    services=service,
+                    info=info,
+                )
+                library = _build.load_library(path, self._stan_home)
+                _external.register(path, self._external_functions, self._external_addresses)
+                self._service_libraries[service] = library
+                self.build_info["service_builds"][service] = info
+            return self._service_libraries[service]
 
     def save(self, path):
         """Save a portable source ZIP, including frozen Stan and C++ includes."""
@@ -323,6 +365,7 @@ class StanModel:
         build_profile=None,
         cpu_target=None,
         derivatives=None,
+        services=None,
         external_functions=None,
     ):
         """Compile a trusted portable source bundle or reuse the local cache."""
@@ -345,6 +388,7 @@ class StanModel:
             derivatives=derivatives
             if derivatives is not None
             else info.get("derivatives", "first"),
+            services=services,
             external_functions=external_functions,
         )
 
@@ -397,7 +441,8 @@ class StanModel:
         initial = _inits(inits, ids, _real(init_radius, "init_radius"))
         control_options = _control(control, warmup)
         diagnostics = FIXED_COLUMNS if fixed_param else NUTS_COLUMNS
-        layout, nparams = _Layout.from_metadata(self._library.describe(encoded, seed), diagnostics)
+        library = self._service_library("fixed" if fixed_param else "nuts")
+        layout, nparams = _Layout.from_metadata(library.describe(encoded, seed), diagnostics)
         if nparams == 0 and not fixed_param:
             raise ValueError("Model has no unconstrained parameters; use fixed_param=True")
         selection = None
@@ -438,7 +483,7 @@ class StanModel:
 
         def run(index):
             init_json, radius = initial[index]
-            return self._library.run(
+            return library.run(
                 encoded,
                 init_json,
                 {**settings, "chain": ids[index], "init_radius": radius},
@@ -524,7 +569,7 @@ class StanModel:
             pars=pars,
             messages=messages,
             adaptation=adaptation,
-        )._attach_library(self._library)
+        )._attach_library(library)
 
     def sampling(
         self,
@@ -628,7 +673,17 @@ class StanModel:
         input_data = _json_mapping(data)
         encoded = _encode(input_data)
         init_json, radius = _inits(inits, [1], 2.0)[0]
-        metadata = self._library.describe(encoded, seed)
+        service = {
+            2: "optimize",
+            3: "optimize",
+            4: "optimize",
+            5: "variational",
+            6: "variational",
+            7: "laplace",
+            8: "pathfinder",
+        }[algorithm]
+        library = self._service_library(service)
+        metadata = library.describe(encoded, seed)
         layout, nparams = _Layout.from_metadata(metadata, diagnostics)
         if not nparams:
             raise ValueError("Inference requires at least one unconstrained parameter")
@@ -647,7 +702,7 @@ class StanModel:
         }
         cancel = _native_module().Cancel()
         with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(self._library.run, encoded, init_json, settings, output, 0, cancel)
+            future = pool.submit(library.run, encoded, init_json, settings, output, 0, cancel)
             try:
                 messages, _ = future.result()
             except BaseException:
@@ -922,20 +977,33 @@ class StanModel:
                 "External callbacks cannot be pickled; save a source bundle and register on load"
             )
         state = self.__dict__.copy()
-        state.pop("_library")
+        for name in (
+            "_library",
+            "_service_libraries",
+            "_service_lock",
+            "_external_functions",
+            "_external_addresses",
+        ):
+            state.pop(name, None)
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
+        self._services = getattr(self, "_services", "all")
+        self._build_jobs = getattr(self, "_build_jobs", None)
+        self._external_functions, self._external_addresses = {}, ()
         self.library_path = _build.build_model(
             self._cppcode,
             self._stan_home,
+            jobs=self._build_jobs,
             headers=getattr(self, "_headers", {}),
             build_profile=getattr(self, "_build_profile", None),
             cpu_target=getattr(self, "_cpu_target", None),
             derivatives=getattr(self, "_derivatives", None),
+            services=self._services,
         )
         self._library = _build.load_library(self.library_path, self._stan_home)
+        self._initialize_services()
 
     def __repr__(self):
         return f"StanModel(model_name={self.model_name!r}, stan={_build.STAN_VERSION})"
@@ -953,6 +1021,7 @@ def stan(
     build_profile=None,
     cpu_target=None,
     derivatives=None,
+    services=None,
     include_paths=None,
     stanc_options=None,
     user_header=None,
@@ -975,6 +1044,7 @@ def stan(
         build_profile=build_profile,
         cpu_target=cpu_target,
         derivatives=derivatives,
+        services=services,
         include_paths=include_paths,
         stanc_options=stanc_options,
         user_header=user_header,

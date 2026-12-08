@@ -685,3 +685,32 @@ result-access time. Run each profile on the same host and Stan distribution.
 For a genuinely cold common build use a fresh Stan root; the harness never
 deletes caches. The example model does not use `reduce_sum`, so increasing
 threads-per-chain is not expected to accelerate its likelihood.
+
+### Compile only the inference services you use
+
+The default `services="all"` retains the tested eager build. To minimize the
+first model build, use `StanModel(..., services="lazy")` (or set
+`PYSTAN_SERVICES=lazy`). This builds the model, density/metadata functions and
+parameter transforms, but no Stan inference service instantiations. The first
+`sample()`, `optimize()`, `variational()`, `laplace_sample()` or `pathfinder()`
+call compiles and links its own service library. `services="nuts"` preselects
+NUTS at construction (use `"fixed"`, `"optimize"`, `"variational"`, `"laplace"`
+or `"pathfinder"` for other services). Density calls work in every variant.
+
+Each variant has a distinct library name and completion marker. They reuse the
+same generated model object, PCH, common density object and upstream libraries.
+Previously bound models and fit objects keep their original native handles;
+no loaded DLL is replaced when another service is requested. Unsupported
+inference entry points in a restricted library report an error rather than
+silently falling back. Native external callbacks are registered in every
+loaded variant. `model.build_info["service_builds"]` records additional builds.
+
+To prepare only the density path on installation:
+
+```console
+python -m pystan install --services density --jobs 2
+```
+
+This defers service compilation, not the initial Stan dependency preparation.
+If you use every inference service, eager mode can be preferable because lazy
+mode may perform several links and load multiple copies of the model library.

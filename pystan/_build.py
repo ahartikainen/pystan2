@@ -27,6 +27,54 @@ _EXE = ".exe" if os.name == "nt" else ""
 _LIB = {"win32": "model.dll", "darwin": "model.dylib"}.get(sys.platform, "model.so")
 
 
+# A model variant shares model.o and the lifecycle/density object with every
+# other variant. Only the chosen Stan services are instantiated and linked.
+_SERVICE_GROUPS = {
+    "nuts": "sample_nuts",
+    "fixed": "sample_fixed",
+    "optimize": "optimize",
+    "variational": "variational",
+    "laplace": "laplace",
+    "pathfinder": "pathfinder",
+}
+
+
+def _service_mode(value=None):
+    value = value if value is not None else os.environ.get("PYSTAN_SERVICES", "all")
+    if value not in ("all", "lazy", "density", *_SERVICE_GROUPS):
+        raise ValueError("services must be all, lazy, density or an inference service name")
+    return value
+
+
+def _service_variant(value):
+    value = _service_mode(value)
+    return "density" if value == "lazy" else value
+
+
+def _service_objects(variant):
+    if variant == "all":
+        return ("services", *_SERVICE_GROUPS.values())
+    selected = (_SERVICE_GROUPS[variant],) if variant in _SERVICE_GROUPS else ()
+    return ("services", *selected, "unavailable_" + variant)
+
+
+def _service_sources():
+    # Defines are in source AFTER the PCH; share the same PCH across variants.
+    result = {}
+    for variant in ("density", *_SERVICE_GROUPS):
+        define = f"#define PS_HAVE_{variant.upper()} 1\n" if variant in _SERVICE_GROUPS else ""
+        result[f"unavailable_{variant}.cpp"] = (define + '#include "unavailable.hpp"\n').encode()
+    return result
+
+
+def _ready_name(variant):
+    return "ready" if variant == "all" else "ready-" + variant
+
+
+def _library_name(variant):
+    return _LIB if variant == "all" else _LIB.replace("model.", f"model-{variant}.")
+
+
 class BuildError(RuntimeError):
     """A compiler or toolchain error (see the associated log)."""
 
@@ -312,7 +360,7 @@ def _config(root, *, build_profile=None, cpu_target=None, derivatives=None):
     return compiler, optimization, fingerprint, pch == "1", extra, signature, order
 
 
-def _make_args(root, common, config, jobs):
+def _make_args(root, common, config, jobs, variant="all"):
     compiler, opt, _, pch, extra, _, _ = config
     return [
         _make(),
@@ -329,11 +377,15 @@ def _make_args(root, common, config, jobs):
         f"PS_COMMON={common}",
         f"PS_PCH={str(pch).lower()}",
         "PS_EXTRA_FLAGS=" + " ".join(extra),
+        "PS_SERVICE_OBJECTS=" + " ".join(name + ".o" for name in _service_objects(variant)),
     ]
 
 
 def _common_source_files():
-    return {p.name: p.read_bytes() for p in sorted(_CPP.glob("*")) if p.is_file()}
+    return {
+        **{p.name: p.read_bytes() for p in sorted(_CPP.glob("*")) if p.is_file()},
+        **_service_sources(),
+    }
 
 
 def _common_directory(config, src):
@@ -381,22 +433,13 @@ def _common_sources(root, config):
     return common
 
 
-def _common_ready(root, common, config):
+def _common_ready(root, common, config, variant="all"):
     folder = root / common
     if os.name == "nt":
         from . import _windows_build
 
-        return _windows_build.ready(folder, config)
-    required = [
-        "ready",
-        "services.o",
-        "sample_nuts.o",
-        "sample_fixed.o",
-        "optimize.o",
-        "variational.o",
-        "laplace.o",
-        "pathfinder.o",
-    ]
+        return _windows_build.ready(folder, config, variant)
+    required = [_ready_name(variant), *(name + ".o" for name in _service_objects(variant))]
     if config[3]:
         suffix = ".pch" if "clang" in config[0].name else ".gch"
         required.append("model_pch.hpp" + suffix)
@@ -439,38 +482,42 @@ def _ensure_stanc(root, jobs):
         return _check_stanc(root)
 
 
-def prepare_stan(root=None, *, jobs=None):
-    """Precompile the common header, Stan libraries and independent service objects."""
+def prepare_stan(root=None, *, jobs=None, services=None):
+    """Precompile the common header, Stan libraries and selected service objects."""
     root = _source_check(_root_path(root))
     jobs = _jobs(jobs)
     config = _config(root)
+    variant = _service_variant(services)
     cache = root / _CACHE
     cache.mkdir(exist_ok=True)
     with FileLock(str(cache / "prepare.lock")):
         common = _common_sources(root, config)
         folder = root / common
+        marker = folder / _ready_name(variant)
         if os.name == "nt":
             from . import _windows_build
 
             _windows_build.ensure_stanc(root)
-            if not _common_ready(root, common, config):
-                (folder / "ready").unlink(missing_ok=True)
-                _windows_build.build(root, folder, config, jobs)
-                (folder / "ready").touch()
+            if not _common_ready(root, common, config, variant):
+                marker.unlink(missing_ok=True)
+                _windows_build.build(root, folder, config, jobs, variant=variant)
+                marker.touch()
             _check_stanc(root)
             return root, common, config
         # Run Make even on a prepared tree: it checks all dependency targets and
         # repairs deleted files, but does not recompile up-to-date objects.
-        (folder / "ready").unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
         _run(
-            [*_make_args(root, common, config, jobs), "ps_prepare"], root, log=folder / "build.log"
+            [*_make_args(root, common, config, jobs, variant), "ps_prepare"],
+            root,
+            log=folder / f"prepare-{variant}.log",
         )
         _check_stanc(root)
-        (folder / "ready").touch()
+        marker.touch()
     return root, common, config
 
 
-def install_stan(root=None, *, jobs=None, prepare=True):
+def install_stan(root=None, *, jobs=None, prepare=True, services=None):
     """Fetch the official, complete source tarball; never overwrite an existing tree."""
     root = _root_path(root)
     _check_path(root)
@@ -496,7 +543,7 @@ def install_stan(root=None, *, jobs=None, prepare=True):
                 source.rename(root)
         _source_check(root)
     if prepare:
-        prepare_stan(root, jobs=jobs)
+        prepare_stan(root, jobs=jobs, services=services)
     return root
 
 
@@ -632,6 +679,7 @@ def build_model(
     build_profile=None,
     cpu_target=None,
     derivatives=None,
+    services="all",
     info=None,
 ):
     """Build one model with a bounded job pool and reuse shared compiled parts."""
@@ -642,6 +690,7 @@ def build_model(
         root, build_profile=build_profile, cpu_target=cpu_target, derivatives=derivatives
     )
     started = time.perf_counter()
+    variant = _service_variant(services)
     cache = root / _CACHE
     cache.mkdir(exist_ok=True)
     # One lock protects all shared upstream dependency files. A single Make DAG
@@ -651,8 +700,10 @@ def build_model(
         key = _hash(common, cppcode, *(x for item in sorted(headers.items()) for x in item))[:40]
         relative = f"{_CACHE}/model-{key}"
         folder = root / relative
-        library = folder / _LIB
-        common_hit = _common_ready(root, common, config)
+        library = folder / _library_name(variant)
+        marker = folder / _ready_name(variant)
+        common_marker = root / common / _ready_name(variant)
+        common_hit = _common_ready(root, common, config, variant)
         if info is not None:
             info.update(
                 compiler=str(config[0]),
@@ -662,11 +713,14 @@ def build_model(
                 derivative_order=config[6],
                 common_directory=str(root / common),
                 library_path=str(library),
+                service_variant=variant,
+                model_object_present=(
+                    folder / ("model.obj" if os.name == "nt" else "model.o")
+                ).is_file(),
             )
         if (
             library.is_file()
-            and (folder / "ready").is_file()
-            and common_hit
+            and marker.is_file()
             and (os.name != "nt" or (folder / "tbb.dll").is_file())
         ):
             if info is not None:
@@ -678,28 +732,28 @@ def build_model(
         _write(folder / "model.cpp", cppcode.encode("utf-8"))
         for name, data in headers.items():
             _write(folder / name, data)
-        (folder / "ready").unlink(missing_ok=True)
-        (root / common / "ready").unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
+        common_marker.unlink(missing_ok=True)
         library.unlink(missing_ok=True)
         if os.name == "nt":
             from . import _windows_build
 
-            _windows_build.build(root, root / common, config, jobs, model=folder)
+            _windows_build.build(root, root / common, config, jobs, model=folder, variant=variant)
         else:
             _run(
                 [
-                    *_make_args(root, common, config, jobs),
+                    *_make_args(root, common, config, jobs, variant),
                     f"PS_MODEL={relative}",
-                    f"PS_LIB={_LIB}",
+                    f"PS_LIB={library.name}",
                     "ps_model",
                 ],
                 root,
-                log=folder / "build.log",
+                log=folder / ("build.log" if variant == "all" else f"build-{variant}.log"),
             )
         if not library.is_file():
             raise BuildError(f"Build did not create {library}")
-        (root / common / "ready").touch()
-        (folder / "ready").touch()
+        common_marker.touch()
+        marker.touch()
     if info is not None:
         info.update(model_cache_hit=False, native_build_seconds=time.perf_counter() - started)
     return library

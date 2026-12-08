@@ -11,17 +11,17 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import _toolchain as tc
-from ._build import STAN_VERSION, BuildError, _hash, _run, _write
-
-SERVICES = (
-    "services",
-    "sample_nuts",
-    "sample_fixed",
-    "optimize",
-    "variational",
-    "laplace",
-    "pathfinder",
+from ._build import (
+    STAN_VERSION,
+    BuildError,
+    _hash,
+    _library_name,
+    _ready_name,
+    _run,
+    _service_objects,
+    _write,
 )
+
 SUNDIALS_LIBS = ("cvodes", "idas", "kinsol", "nvecserial")
 MACROS = (
     "PS_BUILD_PLUGIN",
@@ -315,12 +315,12 @@ def _pch_command(cxx, args, common):
     return command, pch, obj, use
 
 
-def ready(common, config):
+def ready(common, config, variant="all"):
     required = [
-        "ready",
+        _ready_name(variant),
         "tbb.lib",
         "tbb.dll",
-        *(name + ".obj" for name in SERVICES),
+        *(name + ".obj" for name in _service_objects(variant)),
         *("sundials_" + name + ".lib" for name in SUNDIALS_LIBS),
     ]
     if config[3]:
@@ -328,7 +328,7 @@ def ready(common, config):
     return all((common / name).is_file() for name in required)
 
 
-def build(root, common, config, jobs, model=None):
+def build(root, common, config, jobs, model=None, *, variant="all"):
     """Prepare/reuse native libraries and compile one generated model if supplied."""
     from functools import partial
 
@@ -403,7 +403,7 @@ def build(root, common, config, jobs, model=None):
             )
         )
     service_objects = []
-    sources = [common / (name + ".cpp") for name in SERVICES]
+    sources = [common / (name + ".cpp") for name in _service_objects(variant)]
     if model is not None:
         sources.append(model / "model.cpp")
     for source in sources:
@@ -420,7 +420,7 @@ def build(root, common, config, jobs, model=None):
     _execute(tasks, jobs)
     if model is None:
         return
-    target = model / "model.dll"
+    target = model / _library_name(variant)
     # Keep the dependent DLL beside the model (LoadLibraryExW searches this directory).
     _write(model / "tbb.dll", (common / "tbb.dll").read_bytes())
     clang_args = []

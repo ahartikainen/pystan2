@@ -10,11 +10,26 @@ def main():
     parser.add_argument("command", choices=("install", "prepare"))
     parser.add_argument("--stan-home", help="Dedicated CmdStan source directory")
     parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument(
+        "--services",
+        choices=(
+            "all",
+            "lazy",
+            "density",
+            "nuts",
+            "fixed",
+            "optimize",
+            "variational",
+            "laplace",
+            "pathfinder",
+        ),
+        default=None,
+    )
     args = parser.parse_args()
     if args.command == "install":
-        print(install_stan(args.stan_home, jobs=args.jobs))
+        print(install_stan(args.stan_home, jobs=args.jobs, services=args.services))
     else:
-        print(prepare_stan(args.stan_home, jobs=args.jobs)[0])
+        print(prepare_stan(args.stan_home, jobs=args.jobs, services=args.services)[0])
 
 
 if __name__ == "__main__":

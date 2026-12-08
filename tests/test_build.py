@@ -50,6 +50,14 @@ def test_single_model_make_graph(tmp_path, monkeypatch, compiler_name, use_pch):
         (sources / f"{name}.cpp").write_text(
             f'#include "service_common.hpp"\nint {name}() {{return {i};}}\n', encoding="utf-8"
         )
+    # Lightweight stubs with the same symbol-selection contract as the real bridge.
+    (sources / "unavailable.hpp").write_text(
+        "\n".join(
+            f"#ifndef PS_HAVE_{group.upper()}\nint {name}() {{return -100;}}\n#endif"
+            for group, name in _build._SERVICE_GROUPS.items()
+        ),
+        encoding="utf-8",
+    )
     (root / "makefile").write_text(
         "OS := $(shell uname -s)\n"
         f"CXX_TYPE := {'clang' if 'clang' in compiler_name else 'gcc'}\n"
@@ -90,13 +98,29 @@ extern "C" __attribute__((visibility("default"))) int answer() {
     return v[0]+v[1]+v[2]+v[3]+36;
 }
 """
+    info = {}
+    density = _build.build_model(cpp, root, jobs=3, services="lazy", info=info)
+    assert ctypes.CDLL(str(density)).answer() == -264
+    assert info["service_variant"] == "density" and not info["model_object_present"]
+    common = next((root / _build._CACHE).glob("common-*"))
+    assert {p.stem for p in common.glob("*.o")} == {"services", "unavailable_density"}
+    model_object = density.parent / "model.o"
+    object_time = model_object.stat().st_mtime_ns
+    nuts = _build.build_model(cpp, root, jobs=3, services="nuts", info=info)
+    assert ctypes.CDLL(str(nuts)).answer() == -163
+    assert info["model_object_present"] and not info["model_cache_hit"]
+    assert density.parent == nuts.parent and density != nuts
+    assert model_object.stat().st_mtime_ns == object_time
+    assert not (common / "pathfinder.o").exists()
+    assert _build.build_model(cpp, root, jobs=3, services="density", info=info) == density
+    assert info["model_cache_hit"]
     library = _build.build_model(cpp, root, jobs=3)
     assert ctypes.CDLL(str(library)).answer() == 42
     assert any("-j3" in call and "ps_model" in call for call in calls)
     assert not any("ps_prepare" in call for call in calls)
     common = next((root / _build._CACHE).glob("common-*"))
     objects = list(common.glob("*.o"))
-    assert len(objects) == 7
+    assert len(objects) == 9
     headers = list(common.glob("*.gch")) + list(common.glob("*.pch"))
     assert len(headers) == int(use_pch)
     if use_pch and compiler_name == "g++":
