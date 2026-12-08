@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import urllib.request
@@ -188,6 +189,42 @@ def _patch_stan_math(math, common):
     return overlay
 
 
+def _patch_fvar_numeric_limits(math, overlay):
+    """Make Stan Math's forward-mode traits MSVC constant expressions."""
+    relative = Path("stan/math/fwd/core/std_numeric_limits.hpp")
+    text = (math / relative).read_text(encoding="utf-8")
+    # Eigen 5 instantiates GenericNumTraits<fvar<var>> in the nested-AD PCH.
+    # MSVC rejects the old out-of-class initializers in enum constant
+    # expressions. Move the original integral/enum initializers into their
+    # declarations (inline constexpr in C++17). Do not alter their values,
+    # fvar arithmetic, or the already-constexpr members/functions.
+    declarations = re.compile(
+        r"\bstatic const (bool|int|float_denorm_style|float_round_style) (\w+);"
+    )
+    for match in list(declarations.finditer(text)):
+        kind, name = match.groups()
+        definition = re.compile(
+            r"template\s*<\s*typename\s+T\s*>\s*const\s+"
+            + kind
+            + r"\s+numeric_limits\s*<\s*stan::math::fvar\s*<\s*T\s*>\s*>"
+            + r"\s*::\s*"
+            + name
+            + r"\s*=\s*([^;]+);"
+        )
+        matches = list(definition.finditer(text))
+        if len(matches) != 1 or text.count(match[0]) != 1:
+            raise BuildError(f"Unexpected Stan Math fvar numeric_limits definition: {name}")
+        value = matches[0][1].strip()
+        text = definition.sub("", text, count=1)
+        text = text.replace(match[0], f"static constexpr {kind} {name} = {value};", 1)
+    for name in ("is_integer", "is_signed", "is_specialized"):
+        if not re.search(r"\bstatic constexpr bool " + name + r"\b\s*[={]", text):
+            raise BuildError(f"Missing constexpr Stan Math fvar numeric_limits trait: {name}")
+    target = overlay / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _write(target, text.encode("utf-8"))
+
+
 def _patch_sundials(source, common):
     include = common / "sundials-include"
     if not (include / "ready").is_file():
@@ -303,6 +340,8 @@ def build(root, common, config, jobs, model=None):
     _prepare_tbb(includes[4], common)
     include = _patch_sundials(sundials, common)
     overlay = _patch_stan_math(includes[1], common)
+    if family == "cl" and "/DSTAN_MODEL_FVAR_VAR" in extra:
+        _patch_fvar_numeric_limits(includes[1], overlay)
     args = [
         *flags(opt, family),
         *extra,

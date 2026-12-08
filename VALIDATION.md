@@ -115,3 +115,41 @@ contractions, a vector/matrix external callback ABI, avoiding computation of
 omitted generated quantities, and thread budgeting for non-sampling services.
 The TBB arenas are a nominal per-chain budget, not a global process cap. No
 unsafe compiler fast-math or new sampler algorithm is enabled by this series.
+
+## Performance-series CI and MSVC nested-AD compatibility (2026-12-08)
+
+The supplied `logs_129631035947.zip` covers six installed-toolchain jobs.
+All 19 native tests passed on Linux GCC (Python 3.12), Linux Clang (3.14),
+macOS Clang (3.13), and Windows clang-cl (3.12 and 3.14). Windows MSVC
+14.44.35207 (Python 3.13) passed 17 of 19. Both failing tests
+(`test_stan_external_scalar` and `test_autodiff_curvature`) stopped in the
+second-order common PCH build, with C2057 at Eigen 5.0.1 `NumTraits.h`
+lines 191-192 for `fvar<var>`. No numerical curvature assertion was reached
+in those two MSVC tests. Threaded reduce_sum, density/batch evaluation,
+output filtering and native generated quantities passed on every target.
+
+The private Windows include overlay now moves the original out-of-class
+integral/enum initializers of Stan Math's `fvar<T>` numeric_limits
+specialization into in-class `static constexpr` members for MSVC nested-AD
+builds. Values, arithmetic, existing constexpr declarations and the upstream
+Stan installation are unchanged. The transformation checks each matching
+initializer and fails clearly if the expected declarations cannot be formed.
+The Windows build fingerprint includes `_windows_build.py`, so stale common
+objects/PCHs are not reused. The two native tests remain enabled, with no
+fallback to numerical derivatives or change to compiler floating-point flags.
+
+Local validation of this follow-up:
+
+- Ruff 0.17.6 check and format check passed (23 Python files).
+- 39 passed, 2 skipped, 19 deselected (`pytest -q -m "not native"`).
+- Three new tests cover the overlay, preservation of original source and
+  existing constexpr members, rejection of missing definitions, and C++17
+  constant-expression compilation with GCC and Clang against a small
+  synthetic nested-fvar fixture. The same fixture uses the selected real
+  compiler in Windows CI.
+
+The actual pinned Stan Math source tree and MSVC compiler are unavailable
+locally. The source layout is inferred from Stan Math's published header
+and the supplied compiler diagnostics. The real MSVC second-order model
+builds must be rerun before claiming that this compatibility fix resolves
+both failures. Portable Windows profiles remain unverified.

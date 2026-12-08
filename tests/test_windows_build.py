@@ -163,3 +163,114 @@ def test_stan_math_from_chars_overlay(tmp_path):
     assert "std::from_chars(value.data(), value.data() + value.size(), num_threads)" in changed
     assert "end != value.data() + value.size()" in changed
     assert source.read_text(encoding="utf-8") == old
+
+
+@pytest.fixture
+def fvar_limits_header(tmp_path):
+    """Minimal version of the out-of-class fvar numeric_limits layout."""
+    math = tmp_path / "math"
+    source = math / "stan/math/fwd/core/std_numeric_limits.hpp"
+    source.parent.mkdir(parents=True)
+    fields = {
+        "is_specialized": "bool",
+        "is_integer": "bool",
+        "is_signed": "bool",
+        "digits": "int",
+        "has_denorm": "float_denorm_style",
+        "round_style": "float_round_style",
+    }
+    declarations = "\n".join(f"  static const {kind} {name};" for name, kind in fields.items())
+    definitions = "\n".join(
+        f"template <typename T>\nconst {kind} numeric_limits<stan::math::fvar<T> >::{name}\n"
+        f"    = {'true' if name == 'is_specialized' else 'numeric_limits<double>::' + name};"
+        for name, kind in fields.items()
+    )
+    source.write_text(
+        "#pragma once\n#include <limits>\n"
+        "namespace stan { namespace math { template <typename T> struct fvar {}; }}\n"
+        "namespace std {\n"
+        "template <typename T> struct numeric_limits<stan::math::fvar<T>> {\n"
+        f"{declarations}\n"
+        "  static constexpr int max_digits10{numeric_limits<T>::max_digits10};\n"
+        f"}};\n{definitions}\n}}\n",
+        encoding="utf-8",
+    )
+    return math, source, tmp_path / "overlay"
+
+
+def test_fvar_numeric_limits_overlay(fvar_limits_header):
+    math, source, overlay = fvar_limits_header
+    original = source.read_bytes()
+    wb._patch_fvar_numeric_limits(math, overlay)
+    target = overlay / source.relative_to(math)
+    changed = target.read_text(encoding="utf-8")
+    assert "static constexpr bool is_specialized = true;" in changed
+    assert "static constexpr bool is_integer = numeric_limits<double>::is_integer;" in changed
+    assert "static constexpr bool is_signed = numeric_limits<double>::is_signed;" in changed
+    assert "static constexpr int max_digits10{numeric_limits<T>::max_digits10};" in changed
+    assert "numeric_limits<stan::math::fvar<T> >::" not in changed
+    assert source.read_bytes() == original
+    # Applying to a previously patched source also preserves its contents.
+    wb._patch_fvar_numeric_limits(overlay, overlay)
+    assert target.read_text(encoding="utf-8") == changed
+
+
+def test_fvar_numeric_limits_overlay_rejects_missing_definition(fvar_limits_header):
+    math, source, overlay = fvar_limits_header
+    source.write_text(
+        source.read_text(encoding="utf-8").replace("::is_integer\n", "::other\n"),
+        encoding="utf-8",
+    )
+    with pytest.raises(BuildError, match="numeric_limits definition: is_integer"):
+        wb._patch_fvar_numeric_limits(math, overlay)
+    assert not (overlay / source.relative_to(math)).exists()
+
+
+def test_fvar_numeric_limits_constant_expressions(fvar_limits_header):
+    math, source, overlay = fvar_limits_header
+    wb._patch_fvar_numeric_limits(math, overlay)
+    # Exercise the same enum/trait pattern used by Eigen, with nested fvar.
+    cpp = overlay.parent / "traits.cpp"
+    cpp.write_text(
+        f"#include <{source.relative_to(math).as_posix()}>\n"
+        "template <typename T> struct GenericTraits {\n"
+        "  enum { IsInteger = std::numeric_limits<T>::is_integer,\n"
+        "         IsSigned = std::numeric_limits<T>::is_signed };\n"
+        "};\n"
+        "using Scalar = stan::math::fvar<stan::math::fvar<double>>;\n"
+        "using Limits = std::numeric_limits<Scalar>;\n"
+        "static_assert(!GenericTraits<Scalar>::IsInteger);\n"
+        "static_assert(GenericTraits<Scalar>::IsSigned);\n"
+        "static_assert(Limits::is_specialized);\n"
+        "static_assert(Limits::digits == std::numeric_limits<double>::digits);\n"
+        "static_assert(Limits::has_denorm == std::numeric_limits<double>::has_denorm);\n"
+        "static_assert(Limits::round_style == std::numeric_limits<double>::round_style);\n"
+        "static_assert(Limits::max_digits10 == std::numeric_limits<double>::max_digits10);\n"
+        "const bool* address = &Limits::is_signed;\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        env = tc.toolchain_environment()
+        family = tc.family(tc.profile())
+        cxx = tc.tool(family, env)
+        target = cpp.with_suffix(".obj")
+        command = [
+            cxx,
+            *wb.flags("2", family),
+            "/I" + str(overlay),
+            "/c",
+            str(cpp),
+            "/Fo" + str(target),
+        ]
+        wb._target(command, target, env)
+    else:
+        compilers = [path for name in ("g++", "clang++") if (path := shutil.which(name))]
+        if not compilers:
+            pytest.skip("C++17 compiler required")
+        for i, cxx in enumerate(compilers):
+            target = cpp.with_name(f"traits-{i}.o")
+            wb._target(
+                [cxx, "-std=c++17", "-I", str(overlay), "-c", str(cpp), "-o", str(target)],
+                target,
+                os.environ.copy(),
+            )
