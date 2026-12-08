@@ -20,7 +20,7 @@ on:
       comparison:
         description: Compare configurations on the same runner
         type: choice
-        options: [all, services, simd, lto, profile, derivatives, jobs, threading, batch]
+        options: [all, services, simd, lto, profile, derivatives, jobs, threading, batch, curvature]
         default: all
 
 permissions:
@@ -45,7 +45,7 @@ jobs:
               branch = os.environ['GITHUB_REF_NAME'].split('/')
               # benchmark/windows/run-01 runs all; benchmark/windows/simd/run-01 runs one.
               selection = branch[2] if len(branch) >= 4 else 'all'
-          if selection != 'all' and selection not in comparisons:
+          if selection != 'all' and selection not in comparisons + ['curvature']:
               raise ValueError(f'Unknown comparison: {selection}')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               output.write('comparisons=' + json.dumps(comparisons if selection == 'all' else [selection]) + '\n')

@@ -10,19 +10,26 @@ from benchmarks import paired
 
 
 class AnalyticBound:
-    def __init__(self, data, order):
+    def __init__(self, data, order, nonlinear=False):
+        self.data = data
+        self.nonlinear = nonlinear
+        self.batch_workers = 1
         self.X, self.y = data["X"], data["y"]
         self.hessian_method = "autodiff" if order == "second" else "numerical"
 
     def log_prob(self, q, *, propto=True):
         r = self.y - self.X @ q
         lp = -0.5 * (r @ r + q @ q / 4)
+        if self.nonlinear:
+            lp -= 0.05 * np.sum(q**4)
         if not propto:
             lp -= 0.5 * (len(r) + len(q)) * np.log(2 * np.pi) + len(q) * np.log(2)
         return lp
 
     def log_density_gradient(self, q, *, propto=True, out=None):
         grad = self.X.T @ (self.y - self.X @ q) - q / 4
+        if self.nonlinear:
+            grad -= 0.2 * q**3
         lp = self.log_prob(q, propto=propto)
         if out is not None:
             out[:] = grad
@@ -36,12 +43,34 @@ class AnalyticBound:
         values = [self.log_density_gradient(q, propto=propto) for q in theta]
         return np.array([v[0] for v in values]), np.stack([v[1] for v in values])
 
-    def hessian_vector_product(self, q, v, *, method):
-        return self.log_prob(q), -(self.X.T @ (self.X @ v) + v / 4)
+    def _hessian(self, q):
+        # Independent analytic oracle for the benchmark harness, not a call
+        # back into the benchmark's expected-Hessian implementation.
+        H = -(self.X.T @ self.X + np.eye(len(q)) / 4)
+        if self.nonlinear:
+            H -= np.diag(0.6 * q**2)
+        return H
 
-    def log_density_hessian(self, q, *, method):
-        lp, grad = self.log_density_gradient(q)
-        return lp, grad, -(self.X.T @ self.X + np.eye(len(q)) / 4)
+    def hessian_vector_product(self, q, v, *, method):
+        return self.log_prob(q), self._hessian(q) @ v
+
+    def log_density_hessian(self, q, *, method, propto=True):
+        lp, grad = self.log_density_gradient(q, propto=propto)
+        return lp, grad, self._hessian(q)
+
+    def hessian_vector_products(self, q, directions, *, method, propto=True):
+        return np.full(
+            len(directions), self.log_prob(q, propto=propto)
+        ), directions @ self._hessian(q).T
+
+    def hessian_columns(self, q, indices, *, method):
+        return self._hessian(q)[:, indices]
+
+    def hessian_block(self, q, indices, *, method):
+        return self._hessian(q)[np.ix_(indices, indices)]
+
+    def hessian_diagonal(self, q, *, method):
+        return np.diag(self._hessian(q))
 
 
 def test_paired_timing():
@@ -56,7 +85,7 @@ def test_paired_timing():
         assert all(r["seconds"] >= 0.001 and r["evaluations"] == 3 * r["calls"] for r in rows)
 
 
-@pytest.mark.parametrize("comparison", ["derivatives", "batch"])
+@pytest.mark.parametrize("comparison", ["derivatives", "batch", "curvature"])
 def test_paired_reports(monkeypatch, tmp_path, comparison):
     roots = set()
     seen = set()
@@ -83,11 +112,12 @@ def test_paired_reports(monkeypatch, tmp_path, comparison):
                 "service_builds": {},
             }
             self.order = settings["derivatives"]
+            self.nonlinear = "-0.05" in model_code
             seen.add(key)
             roots.add(root)
 
         def bind(self, data, *, seed, batch_workers=1):
-            bound = AnalyticBound(data, self.order)
+            bound = AnalyticBound(data, self.order, self.nonlinear)
             bound.batch_workers = batch_workers
             return bound
 
@@ -118,7 +148,7 @@ def test_paired_reports(monkeypatch, tmp_path, comparison):
     paired.run(args)
     report = json.loads(output.read_text())
     assert report["status"] == "complete"
-    assert len(roots) == (2 if comparison == "derivatives" else 1)
+    assert len(roots) == {"batch": 1, "derivatives": 2, "curvature": 3}[comparison]
     assert all(
         b["uncached_selected_build"] and b["repeat"]["model_cache_hit"]
         for b in report["builds"]["matrix"].values()
@@ -132,6 +162,21 @@ def test_paired_reports(monkeypatch, tmp_path, comparison):
             "second/autodiff",
         }
         assert "full_hessian" in case["density"]
+    elif comparison == "curvature":
+        assert set(case["curvature_max_abs_error"]) == {
+            f"{name}/workers-{n}"
+            for name in ("original", "compressed", "analytic")
+            for n in (1, 2, 4)
+        }
+        assert (
+            "original/workers-1/autodiff/scalar-loop"
+            in case["density"]["hvp_batch"]["measurements"]
+        )
+        assert "compressed/workers-4/autodiff" in case["density"]["full_hessian"]["measurements"]
+        assert (
+            "compressed/workers-4/numerical" not in case["density"]["full_hessian"]["measurements"]
+        )
+        assert report["cases"]["nonlinear/small"]["analytical_checks_passed"]
     else:
         assert set(case["density"]) == {"log_prob_batch", "gradient_batch"}
         assert set(case["density"]["gradient_batch"]["measurements"]) == {
@@ -184,3 +229,31 @@ def test_paired_threading_budget(monkeypatch):
     assert result["parallel_chains"] == 1
     assert result["threads_per_chain"] == {"threads-1": 1, "threads-2": 2}
     assert len(calls) == 6
+
+
+@pytest.mark.parametrize("n, d, rank_deficient", [(50, 5, False), (10, 10, False), (50, 5, True)])
+def test_qr_compression_preserves_residual_and_derivatives(n, d, rank_deficient):
+    data, theta, direction = paired.make_data(n, d, 4, "matrix")
+    X, y = data["X"], data["y"]
+    if rank_deficient:
+        X[:, -1] = X[:, 0]
+    Q, R = np.linalg.qr(X, mode="reduced")
+    z = Q.T @ y
+    residual_ss = np.linalg.norm(y - Q @ z) ** 2
+    for beta in theta:
+        r = y - X @ beta
+        r_reduced = z - R @ beta
+        np.testing.assert_allclose(r @ r, r_reduced @ r_reduced + residual_ss, rtol=1e-12)
+        np.testing.assert_allclose(X.T @ r, R.T @ r_reduced, atol=1e-12)
+        np.testing.assert_allclose(X.T @ (X @ direction), R.T @ (R @ direction), atol=1e-12)
+    np.testing.assert_allclose(X.T @ X, R.T @ R, atol=1e-12)
+
+
+def test_curvature_report_detects_wrong_nonlinear_derivative():
+    data, theta, v = paired.make_data(10, 3, 3, "nonlinear")
+    bound = AnalyticBound(data, "second", nonlinear=True)
+    directions = paired.curvature_directions(theta, v)
+    report = paired.check_curvature(bound, data, theta, directions, nonlinear=True)
+    assert report["autodiff"]["full_hessian"] == 0
+    with pytest.raises(AssertionError):
+        paired.check_curvature(bound, data, theta, directions, nonlinear=False)

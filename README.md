@@ -883,3 +883,42 @@ Use a single context for cheap evaluations; multiple workers replicate model
 data, transformed data and autodiff workspaces. Avoid oversubscription with
 other simultaneous inference or threaded Stan calculations. Batched directions
 reuse the lock and Python/C++ boundary, not the underlying AD tape.
+
+### Experimental curvature comparison (opt-in)
+
+The `curvature` comparison examines why nested AD can be expensive in
+matrix-heavy models. It is not part of the default `all` benchmark matrix.
+It compares three explicitly defined models with the same target:
+
+- `original`: fixed-unit-scale Gaussian regression, using Stan's built-in
+  likelihood operations.
+- `compressed`: thin QR in transformed data, retaining the original beta
+  coordinates, prior and full normalizing constants. Only the smaller
+  likelihood is evaluated repeatedly.
+- `analytic`: an experimental templated C++ user header that evaluates the
+  likelihood, gradient and directional second derivative using Eigen double
+  operations and Stan's `precomputed_gradients` interface. It supports the
+  specific fixed-scale likelihood, not arbitrary Stan functions or third
+  derivatives.
+
+Each variant also has a nonlinear case with a quartic penalty to test
+position-dependent curvature. The report checks density, gradient, HVP,
+Hessian, diagonal, block and selected columns against independent formulas
+before measuring speed. It compares scalar, batched and parallel directional
+calls, and exact versus numerical derivatives. There is no automatic model
+rewrite or automatic approximation in this experiment.
+
+```console
+git push origin HEAD:refs/heads/benchmark/windows/curvature/run-01
+```
+
+Or run locally in a fresh workspace:
+
+```console
+python -m benchmarks.paired --comparison curvature --workspace C:\stan-bench\curvature-01 --output reports/curvature.json
+```
+
+See [the paired Windows benchmark analysis](benchmarks/paired-windows-2026-12-08.md)
+for the measured baseline, the mathematical derivations and the limits of
+these experiments. The specialized Stan models and user header must pass
+real-Stan CI before their performance or correctness is considered confirmed.

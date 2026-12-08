@@ -466,3 +466,58 @@ def test_parallel_native_density_batches(models):
         ref_lp, ref_grad = serial.log_density_gradient_batch(theta, **kw)
         np.testing.assert_array_equal(lp, ref_lp)
         np.testing.assert_array_equal(grad, ref_grad)
+
+
+@pytest.mark.parametrize("workload", ["matrix", "nonlinear"])
+def test_specialized_exact_curvature(workload):
+    from benchmarks import paired
+
+    models = {
+        name: StanModel(
+            **paired.curvature_model_options(workload, name),
+            derivatives="second",
+            services="lazy",
+            build_jobs=2,
+        )
+        for name in ("original", "compressed", "analytic")
+    }
+    # Tall and square designs, including a rank-deficient tall design. No
+    # inverse of R is required; the original parameters are not transformed.
+    for n, rank_deficient in [(20, False), (3, False), (20, True)]:
+        data, theta, direction = paired.make_data(n, 3, 3, workload)
+        if rank_deficient:
+            data["X"][:, 2] = data["X"][:, 0]
+        directions = paired.curvature_directions(theta, direction)
+        for name, model in models.items():
+            bound = model.bind(data, seed=42, batch_workers=2 if name == "original" else 1)
+            paired.check_density(
+                bound, data, theta, direction, curvature=True, nonlinear=workload == "nonlinear"
+            )
+            paired.check_curvature(
+                bound, data, theta, directions, nonlinear=workload == "nonlinear"
+            )
+
+
+def test_analytic_glm_nonlinear_chain_rule():
+    from benchmarks import paired
+
+    options = paired.curvature_model_options("matrix", "analytic")
+    # Deliberately pass a nonlinear expression to the external function. Both
+    # the value and tangent operands must propagate their adjoints correctly.
+    options["model_code"] = options["model_code"].replace(
+        "gaussian_unit_loglik(beta, X, y)", "gaussian_unit_loglik(exp(beta), X, y)"
+    )
+    model = StanModel(**options, derivatives="second", services="lazy", build_jobs=2)
+    data, theta, direction = paired.make_data(12, 3, 3, "matrix")
+    X, y = data["X"], data["y"]
+    bound = model.bind(data)
+    for q in theta:
+        b = np.exp(q)
+        g_b = X.T @ (y - X @ b)
+        expected_g = b * g_b - q / 4
+        expected_h = -(b[:, None] * (X.T @ X)) * b[None, :] + np.diag(b * g_b - 0.25)
+        _, grad, hess = bound.log_density_hessian(q, method="autodiff")
+        np.testing.assert_allclose(grad, expected_g, atol=1e-10)
+        np.testing.assert_allclose(hess, expected_h, atol=1e-10)
+        _, hv = bound.hessian_vector_product(q, direction, method="autodiff")
+        np.testing.assert_allclose(hv, expected_h @ direction, atol=1e-10)

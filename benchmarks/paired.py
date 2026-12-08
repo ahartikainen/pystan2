@@ -44,17 +44,76 @@ PROFILES = {
     "jobs": {"jobs-2": {"build_jobs": 2}, "jobs-auto": {"build_jobs": "auto"}},
     "threading": {"threaded": {"cpu_target": "native"}},
     "batch": {"native": {"cpu_target": "native"}},
+    "curvature": {
+        "original": {"cpu_target": "native", "derivatives": "second"},
+        "compressed": {"cpu_target": "native", "derivatives": "second"},
+        "analytic": {"cpu_target": "native", "derivatives": "second"},
+    },
 }
 WORKLOADS = {
     "scalar": "for (n in 1:N) y[n] ~ normal(dot_product(X[n], beta), 1);",
     "vector": "vector[N] mu; for (n in 1:N) mu[n] = dot_product(X[n], beta); y ~ normal(mu, 1);",
     "matrix": "y ~ normal(X * beta, 1);",
+    "nonlinear": "y ~ normal(X * beta, 1);",
     "threaded": "target += reduce_sum(partial_sum, y, grainsize, X, beta);",
 }
 
 
-def model_code(workload):
-    """Use the same Gaussian regression target with different Stan operations."""
+def model_code(workload, *, compressed=False, analytic=False):
+    """Use the same target with different Stan operations and data reductions.
+
+    Compression is an explicit model-level rewrite for fixed-scale Gaussian
+    regression, not an automatic transformation of arbitrary Stan models.
+    """
+    if compressed and analytic:
+        raise ValueError("Select one likelihood implementation")
+    if analytic:
+        if workload not in {"matrix", "nonlinear"}:
+            raise ValueError("Analytic kernel requires the matrix or nonlinear workload")
+        penalty = (
+            "target += -0.05 * sum(beta .* beta .* beta .* beta);"
+            if workload == "nonlinear"
+            else ""
+        )
+        return f"""
+functions {{ real gaussian_unit_loglik(vector beta, data matrix X, data vector y); }}
+data {{ int<lower=1> N; int<lower=1> K; matrix[N,K] X; vector[N] y; }}
+parameters {{ vector[K] beta; }}
+model {{
+  target += gaussian_unit_loglik(beta, X, y);
+  beta ~ normal(0, 2);
+  {penalty}
+}}
+"""
+    if compressed:
+        if workload not in {"matrix", "nonlinear"}:
+            raise ValueError("QR compression requires the matrix or nonlinear workload")
+        penalty = (
+            "target += -0.05 * sum(beta .* beta .* beta .* beta);"
+            if workload == "nonlinear"
+            else ""
+        )
+        return f"""
+data {{ int<lower=1> N; int<lower=1, upper=N> K; matrix[N,K] X; vector[N] y; }}
+transformed data {{
+  matrix[K,K] R;
+  vector[K] z;
+  real residual_ss;
+  {{
+    matrix[N,K] Q;
+    (Q, R) = qr_thin(X);
+    z = Q' * y;
+    residual_ss = dot_self(y - Q * z);
+  }}
+}}
+parameters {{ vector[K] beta; }}
+model {{
+  target += normal_lpdf(z | R * beta, 1);
+  target += -0.5 * (residual_ss + (N - K) * log(2 * pi()));
+  beta ~ normal(0, 2);
+  {penalty}
+}}
+"""
     header = ""
     y_type = "vector[N] y;"
     if workload == "threaded":
@@ -66,6 +125,11 @@ functions {
   }
 }
 """
+    penalty = (
+        "  target += -0.05 * sum(beta .* beta .* beta .* beta);\n"
+        if workload == "nonlinear"
+        else ""
+    )
     return (
         header
         + f"""
@@ -74,9 +138,23 @@ parameters {{ vector[K] beta; }}
 model {{
   {WORKLOADS[workload]}
   beta ~ normal(0, 2);
-}}
+{penalty}}}
 """
     )
+
+
+def curvature_model_options(workload, variant):
+    """Explicit alternative Stan source and optional native analytic kernel."""
+    if variant not in {"original", "compressed", "analytic"}:
+        raise ValueError("Unknown curvature model variant")
+    options = {
+        "model_code": model_code(
+            workload, compressed=variant == "compressed", analytic=variant == "analytic"
+        )
+    }
+    if variant == "analytic":
+        options["user_header"] = Path(__file__).with_name("gaussian_curvature.hpp")
+    return options
 
 
 def make_data(observations, dimension, points, workload):
@@ -92,7 +170,7 @@ def make_data(observations, dimension, points, workload):
     return data, rng.normal(size=(points, dimension)), rng.normal(size=dimension)
 
 
-def check_density(bound, data, theta, direction, *, curvature):
+def check_density(bound, data, theta, direction, *, curvature, nonlinear=False):
     """Compare against analytic density, gradient and optionally curvature."""
     X, y = data["X"], data["y"]
     q = theta[: min(3, len(theta))]
@@ -100,6 +178,9 @@ def check_density(bound, data, theta, direction, *, curvature):
     lp = -0.5 * (np.sum(residual**2, axis=0) + np.sum(q**2, axis=1) / 4)
     lp -= 0.5 * (len(y) + X.shape[1]) * np.log(2 * np.pi) + X.shape[1] * np.log(2)
     grad = (X.T @ residual).T - q / 4
+    if nonlinear:
+        lp -= 0.05 * np.sum(q**4, axis=1)
+        grad -= 0.2 * q**3
     full = bound.log_prob_batch(q, propto=False)
     batch_lp, batch_grad = bound.log_density_gradient_batch(q, propto=False)
     np.testing.assert_allclose(full, lp, rtol=1e-10, atol=1e-8)
@@ -121,7 +202,7 @@ def check_density(bound, data, theta, direction, *, curvature):
         np.testing.assert_allclose(into_lp, lp[i], rtol=1e-10, atol=1e-8)
         np.testing.assert_allclose(buf, grad[i], rtol=1e-10, atol=1e-8)
     if curvature:
-        hess = -(X.T @ X + np.eye(X.shape[1]) / 4)
+        hess = expected_hessian(data, q[0], nonlinear=nonlinear)
         methods = ["numerical"] + (["autodiff"] if bound.hessian_method == "autodiff" else [])
         for method in methods:
             _, hv = bound.hessian_vector_product(q[0], direction, method=method)
@@ -129,6 +210,118 @@ def check_density(bound, data, theta, direction, *, curvature):
             if X.shape[1] <= 50:
                 _, _, hh = bound.log_density_hessian(q[0], method=method)
                 np.testing.assert_allclose(hh, hess, rtol=1e-6, atol=1e-5)
+
+
+def expected_hessian(data, theta, *, nonlinear=False):
+    """Analytic curvature for the Gaussian model with optional quartic penalty."""
+    X = data["X"]
+    result = -(X.T @ X + np.eye(X.shape[1]) / 4)
+    if nonlinear:
+        result -= np.diag(0.6 * theta**2)
+    return result
+
+
+def check_curvature(bound, data, theta, directions, *, nonlinear=False):
+    """Check all new curvature APIs at several positions; record observed errors.
+
+    These comparisons use analytical Hessians, not agreement between two
+    implementations of the same AD method. Error indicators are empirical,
+    not formal bounds or guarantees for other models.
+    """
+    indices = list(range(min(4, theta.shape[1])))[::-1]
+    report = {}
+    for method in ("numerical", "autodiff"):
+        atol = 1e-8 if method == "autodiff" else 1e-5
+        errors = {"hvp": 0.0, "full_hessian": 0.0, "diagonal": 0.0, "block": 0.0, "columns": 0.0}
+
+        def check(name, observed, expected, *, atol=atol, errors=errors):
+            np.testing.assert_allclose(observed, expected, rtol=atol, atol=atol)
+            errors[name] = max(errors[name], float(np.max(np.abs(observed - expected))))
+
+        for q in theta[:2]:
+            H = expected_hessian(data, q, nonlinear=nonlinear)
+            lp, hv = bound.hessian_vector_products(q, directions, method=method, propto=False)
+            np.testing.assert_allclose(lp, bound.log_prob(q, propto=False), rtol=1e-10, atol=1e-8)
+            check("hvp", hv, directions @ H.T)
+            check("diagonal", bound.hessian_diagonal(q, method=method), np.diag(H))
+            check(
+                "block", bound.hessian_block(q, indices, method=method), H[np.ix_(indices, indices)]
+            )
+            check("columns", bound.hessian_columns(q, indices, method=method), H[:, indices])
+            if theta.shape[1] <= 50:
+                value, grad, dense = bound.log_density_hessian(q, method=method, propto=False)
+                lp0, grad0 = bound.log_density_gradient(q, propto=False)
+                np.testing.assert_allclose(value, lp0, rtol=1e-10, atol=1e-8)
+                np.testing.assert_allclose(grad, grad0, rtol=1e-10, atol=1e-8)
+                check("full_hessian", dense, H)
+            else:
+                errors["full_hessian"] = None
+        report[method] = errors
+    return report
+
+
+def curvature_directions(theta, direction):
+    """Fixed directions, including zeros and different magnitudes."""
+    return np.vstack([direction, np.zeros_like(direction), -direction, direction * 1e-3, theta[:4]])
+
+
+def curvature_operations(bounds, theta, direction):
+    """Compare exact, numerical, batched and parallel derivative paths."""
+    groups = {
+        name: {}
+        for name in (
+            "log_prob",
+            "gradient",
+            "hvp",
+            "hvp_batch",
+            "full_hessian",
+            "diagonal",
+            "block",
+            "columns",
+        )
+    }
+    q = theta[0]
+    directions = curvature_directions(theta, direction)
+    indices = list(range(min(8, len(q))))
+    for name, bound in bounds.items():
+        if bound.batch_workers == 1:
+            groups["log_prob"][name] = (lambda b=bound: b.log_prob(q, propto=False), 1)
+            groups["gradient"][name] = (lambda b=bound: b.log_density_gradient(q), 1)
+        for method in ("autodiff", "numerical"):
+            label = f"{name}/{method}"
+            if bound.batch_workers == 1:
+                groups["hvp"][label] = (
+                    lambda b=bound, m=method: b.hessian_vector_product(q, direction, method=m),
+                    1,
+                )
+                groups["hvp_batch"][f"{label}/scalar-loop"] = (
+                    lambda b=bound, m=method: [
+                        b.hessian_vector_product(q, v, method=m) for v in directions
+                    ],
+                    len(directions),
+                )
+            groups["hvp_batch"][label] = (
+                lambda b=bound, m=method: b.hessian_vector_products(q, directions, method=m),
+                len(directions),
+            )
+            if len(q) <= 50 and (method == "autodiff" or bound.batch_workers == 1):
+                groups["full_hessian"][label] = (
+                    lambda b=bound, m=method: b.log_density_hessian(q, method=m),
+                    1,
+                )
+            groups["diagonal"][label] = (
+                lambda b=bound, m=method: b.hessian_diagonal(q, method=m),
+                1,
+            )
+            groups["block"][label] = (
+                lambda b=bound, m=method: b.hessian_block(q, indices, method=m),
+                1,
+            )
+            groups["columns"][label] = (
+                lambda b=bound, m=method: b.hessian_columns(q, indices, method=m),
+                1,
+            )
+    return {name: operations for name, operations in groups.items() if operations}
 
 
 def timed_operation(function, units, minimum):
@@ -372,12 +565,17 @@ def run(args):
             rng.shuffle(build_order)
             report.setdefault("build_order", {})[workload] = build_order
             for name in build_order:
-                model = StanModel(model_code=model_code(workload), **settings[name])
+                source_options = (
+                    curvature_model_options(workload, name)
+                    if args.comparison == "curvature"
+                    else {"model_code": model_code(workload)}
+                )
+                model = StanModel(**source_options, **settings[name])
                 first = copy.deepcopy(model.build_info)
                 reasons = cold_reasons(first)
                 if workload == args.workloads[0] and reasons:
                     raise RuntimeError(f"Not a cold selected build ({name}): {reasons}")
-                again = StanModel(model_code=model_code(workload), **settings[name])
+                again = StanModel(**source_options, **settings[name])
                 if not again.build_info["model_cache_hit"]:
                     raise AssertionError("Identical model did not use its cache")
                 builds[name] = {
@@ -393,8 +591,17 @@ def run(args):
                 n, d = SIZES[size]
                 data, theta, direction = make_data(n, d, args.points, workload)
                 bounds, binding = {}, {}
-                curvature = args.comparison == "derivatives"
-                if args.comparison == "batch":
+                curvature = args.comparison in {"derivatives", "curvature"}
+                curvature_errors = {}
+                if args.comparison == "curvature":
+                    cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+                    bind_settings = {
+                        f"{name}/workers-{t}": (model, t)
+                        for name, model in models.items()
+                        for t in sorted(args.thread_counts)
+                        if t <= cpus
+                    }
+                elif args.comparison == "batch":
                     cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
                     shared = next(iter(models.values()))
                     bind_settings = {
@@ -407,11 +614,30 @@ def run(args):
                 else:
                     bind_settings = {name: (model, 1) for name, model in models.items()}
                 for name, (model, workers) in bind_settings.items():
-                    kwargs = {"batch_workers": workers} if args.comparison == "batch" else {}
+                    kwargs = (
+                        {"batch_workers": workers}
+                        if args.comparison in {"batch", "curvature"}
+                        else {}
+                    )
                     bounds[name], binding[name] = measure(
                         lambda m=model, dataset=data, kw=kwargs: m.bind(dataset, seed=42, **kw)
                     )
-                    check_density(bounds[name], data, theta, direction, curvature=curvature)
+                    check_density(
+                        bounds[name],
+                        data,
+                        theta,
+                        direction,
+                        curvature=curvature,
+                        nonlinear=workload == "nonlinear",
+                    )
+                    if args.comparison == "curvature":
+                        curvature_errors[name] = check_curvature(
+                            bounds[name],
+                            data,
+                            theta,
+                            curvature_directions(theta, direction),
+                            nonlinear=workload == "nonlinear",
+                        )
                 case = {
                     "observations": n,
                     "dimension": d,
@@ -423,12 +649,17 @@ def run(args):
                     "analytical_checks_passed": True,
                     "density": {},
                 }
+                if args.comparison == "curvature":
+                    case["curvature_max_abs_error"] = curvature_errors
                 report["cases"][f"{workload}/{size}"] = case
                 checkpoint()
                 if args.comparison != "threading":
-                    for metric, operations in density_operations(
-                        bounds, theta, direction, curvature
-                    ).items():
+                    groups = (
+                        curvature_operations(bounds, theta, direction)
+                        if args.comparison == "curvature"
+                        else density_operations(bounds, theta, direction, curvature)
+                    )
+                    for metric, operations in groups.items():
                         if args.comparison == "batch" and metric not in {
                             "log_prob_batch",
                             "gradient_batch",
@@ -438,7 +669,7 @@ def run(args):
                             operations, args.repeats, args.min_seconds, rng
                         )
                         checkpoint()
-                    del operations
+                    del operations, groups
                 # Drop large data-bound native models before sampling recreates them.
                 del bounds
                 if not args.skip_sampling and args.comparison != "batch":
@@ -487,6 +718,8 @@ def parse_args(argv=None):
         args.workloads = (
             ["threaded"]
             if args.comparison == "threading"
+            else ["matrix", "nonlinear"]
+            if args.comparison == "curvature"
             else ["matrix"]
             if args.comparison in {"services", "jobs", "derivatives", "batch"}
             else ["scalar", "vector", "matrix"]
@@ -515,6 +748,12 @@ def parse_args(argv=None):
     for values in (args.workloads, args.sizes, args.thread_counts):
         if len(set(values)) != len(values):
             parser.error("Duplicate workloads, sizes or thread counts")
+    if args.comparison == "curvature" and (
+        not set(args.workloads) <= {"matrix", "nonlinear"} or 1 not in args.thread_counts
+    ):
+        parser.error(
+            "Curvature comparison requires matrix/nonlinear workloads and a one-worker baseline"
+        )
     if args.comparison in {"batch", "derivatives"} and "threaded" in args.workloads:
         parser.error("The batch and derivative comparison uses non-threaded models")
     if args.comparison == "threading" and (args.workloads != ["threaded"] or args.skip_sampling):
