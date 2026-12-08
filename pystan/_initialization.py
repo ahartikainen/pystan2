@@ -35,7 +35,9 @@ def _finite_position(bound, theta):
         return False
 
 
-def prepare_initialization(model, data, *, seed, chains, metric, method, options):
+def prepare_initialization(
+    model, data, *, seed, chains, metric, method, options, cancel_token=None
+):
     """Construct constrained initial values and an optional inverse metric.
 
     Parameters
@@ -66,7 +68,10 @@ def prepare_initialization(model, data, *, seed, chains, metric, method, options
     info : dict
         Diagnostics describing the approximation.
     """
+    from ._cancel import check_cancel
     from .model import _int, _real
+
+    check_cancel(cancel_token)
 
     if options is not None and not isinstance(options, Mapping):
         raise TypeError("initialization_options must be a mapping")
@@ -79,6 +84,10 @@ def prepare_initialization(model, data, *, seed, chains, metric, method, options
     service = dict(service)
     if {"data", "seed", "jacobian"} & service.keys():
         raise ValueError("Initialization controls data, seed and Jacobian adjustment")
+    if cancel_token is not None:
+        if "cancel_token" in service:
+            raise ValueError("Specify the parent cancel_token only")
+        service["cancel_token"] = cancel_token
     if method == "hessian":
         derivative = options.pop("hessian_method", "auto")
         if derivative not in {"auto", "autodiff", "numerical"}:
@@ -97,6 +106,7 @@ def prepare_initialization(model, data, *, seed, chains, metric, method, options
     info = {"method": method, "approximation_seed": approx_seed, "dimension": dimension}
     if method == "hessian":
         optimum = model.optimize(data, seed=approx_seed, jacobian=True, **service)
+        check_cancel(cancel_token)
         if not optimum.converged:
             raise RuntimeError("Hessian initialization optimizer did not converge")
         center = bound.unconstrain_params(optimum.create_inits())
@@ -116,6 +126,7 @@ def prepare_initialization(model, data, *, seed, chains, metric, method, options
         candidates = []
         reduced = 0
         for _ in range(chains):
+            check_cancel(cancel_token)
             noise = rng.standard_normal(dimension)
             displacement = transform @ noise if transform.ndim == 2 else transform * noise
             for attempt in range(12):
@@ -133,6 +144,7 @@ def prepare_initialization(model, data, *, seed, chains, metric, method, options
         arrays = {name: approx.variable(name)[:, 0] for name in bound.param_names}
         points = []
         for row in range(approx.num_draws_sampling):
+            check_cancel(cancel_token)
             try:
                 theta = bound.unconstrain_params({name: a[row] for name, a in arrays.items()})
             except (ValueError, RuntimeError, OverflowError):

@@ -22,6 +22,7 @@ from threading import RLock
 import numpy as np
 
 from . import _build
+from ._cancel import bind_cancel, check_cancel
 from ._tuning import METRICS as _METRICS
 from ._tuning import SamplingTuning, metric_array, step_array
 from .fit import (
@@ -487,6 +488,7 @@ class StanModel:
         save_generated=True,
         progress=False,
         on_draws=None,
+        cancel_token=None,
         refresh=1,
         profile=False,
         coords=None,
@@ -499,6 +501,7 @@ class StanModel:
         (storage is part of service time), and parallel chain times are not
         additive wall time.
         """
+        check_cancel(cancel_token)
         started_at = time.perf_counter() if profile else None
         chains = _int(chains, "chains", 1)
         threads_per_chain = _int(threads_per_chain, "threads_per_chain", 1)
@@ -550,8 +553,10 @@ class StanModel:
         library = self._service_library(
             "fixed" if fixed_param else _METRIC_SERVICES[control_options["metric"]]
         )
+        check_cancel(cancel_token)
         metadata_start = time.perf_counter() if profile else None
         metadata = library.describe(encoded, seed)
+        check_cancel(cancel_token)
         layout, nparams = _Layout.from_metadata(
             metadata,
             diagnostics,
@@ -580,8 +585,10 @@ class StanModel:
                 metric=metric_name,
                 method=initialization,
                 options=initialization_options,
+                cancel_token=cancel_token,
             )
             initialization_info["seconds"] = time.perf_counter() - init_started
+        check_cancel(cancel_token)
         initial = _inits(inits, ids, init_radius)
         initial_metrics, initial_steps, metric_json = None, None, [None] * chains
         if not fixed_param:
@@ -634,6 +641,7 @@ class StanModel:
             progress = False
         if on_draws is not None and not callable(on_draws):
             raise TypeError("on_draws must be callable")
+        check_cancel(cancel_token)
         native = _native_module()
         cancel = native.Cancel()
         reporter = ProgressReporter(
@@ -660,6 +668,7 @@ class StanModel:
         adapted_metrics, adapted_steps = [None] * chains, [None] * chains
 
         def run(index):
+            check_cancel(cancel_token)
             init_json, radius = initial[index]
             return library.run(
                 encoded,
@@ -747,7 +756,7 @@ class StanModel:
                     emitted[c] = saved
 
         try:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
+            with bind_cancel(cancel_token, cancel), ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = {pool.submit(run, c): c for c in range(chains)}
                 pending = set(futures)
                 try:
@@ -967,8 +976,20 @@ class StanModel:
         return nutpie.sample(compiled.with_data(**_json_mapping(data)), **kwargs)
 
     def _single_service(
-        self, data, seed, inits, algorithm, diagnostics, rows, options, *, threads=1, progress=False
+        self,
+        data,
+        seed,
+        inits,
+        algorithm,
+        diagnostics,
+        rows,
+        options,
+        *,
+        threads=1,
+        progress=False,
+        cancel_token=None,
     ):
+        check_cancel(cancel_token)
         seed = _seed(seed)
         input_data = _json_mapping(data)
         encoded = _encode(input_data)
@@ -983,7 +1004,9 @@ class StanModel:
             8: "pathfinder",
         }[algorithm]
         library = self._service_library(service)
+        check_cancel(cancel_token)
         metadata = library.describe(encoded, seed)
+        check_cancel(cancel_token)
         layout, nparams = _Layout.from_metadata(metadata, diagnostics)
         if not nparams:
             raise ValueError("Inference requires at least one unconstrained parameter")
@@ -1002,13 +1025,14 @@ class StanModel:
         }
         from ._progress import ProgressEvent, ProgressReporter
 
+        check_cancel(cancel_token)
         native = _native_module()
         cancel = native.Cancel()
         settings["threads_per_chain"] = _int(threads, "threads", 1)
         reporter = ProgressReporter(progress, [1], None, method=service)
         counter = native.Progress() if reporter.enabled else None
         try:
-            with ThreadPoolExecutor(max_workers=1) as pool:
+            with bind_cancel(cancel_token, cancel), ThreadPoolExecutor(max_workers=1) as pool:
                 future = pool.submit(
                     library.run, encoded, init_json, settings, output, 0, cancel, counter
                 )
@@ -1060,6 +1084,7 @@ class StanModel:
         dims=None,
         threads=1,
         progress=False,
+        cancel_token=None,
     ):
         """CmdStanPy-style point optimization with LBFGS, BFGS or Newton."""
         algorithms = {"LBFGS": 2, "BFGS": 3, "NEWTON": 4}
@@ -1079,6 +1104,7 @@ class StanModel:
             {**options, "samples": _int(iter, "iter", 1), "jacobian": int(bool(jacobian))},
             threads=threads,
             progress=progress,
+            cancel_token=cancel_token,
         )
         params, _ = _Layout.from_metadata(meta, (), parameters_only=True)
         fit = StanOptimization(
@@ -1171,6 +1197,7 @@ class StanModel:
         dims=None,
         threads=1,
         progress=False,
+        cancel_token=None,
     ):
         """Native meanfield/fullrank ADVI. Return approximate draws and variational_mean."""
         algorithm = algorithm.lower()
@@ -1197,6 +1224,7 @@ class StanModel:
             },
             threads=threads,
             progress=progress,
+            cancel_token=cancel_token,
         )
         fit = self._service_fit(result, "advi_" + algorithm, drop_first=True)
         fit._inference_settings = {
@@ -1260,12 +1288,19 @@ class StanModel:
         dims=None,
         threads=1,
         progress=False,
+        cancel_token=None,
     ):
         """Native Gaussian Laplace approximation around a compatible mode."""
+        check_cancel(cancel_token)
         if isinstance(mode, StanOptimization) and data is None:
             data = mode.data
         if mode is None:
-            mode = self.optimize(data, seed=seed, jacobian=jacobian, **(optimize_kwargs or {}))
+            options = dict(optimize_kwargs or {})
+            if cancel_token is not None:
+                if "cancel_token" in options:
+                    raise ValueError("Specify the parent cancel_token only")
+                options["cancel_token"] = cancel_token
+            mode = self.optimize(data, seed=seed, jacobian=jacobian, **options)
         if isinstance(mode, StanOptimization):
             if mode.jacobian != bool(jacobian):
                 raise ValueError("Mode and Laplace Jacobian settings must match")
@@ -1284,6 +1319,7 @@ class StanModel:
             {"jacobian": int(bool(jacobian)), "calculate_lp": int(bool(calculate_lp))},
             threads=threads,
             progress=progress,
+            cancel_token=cancel_token,
         )
         fit = self._service_fit(result, "laplace")
         fit._inference_settings = {
@@ -1316,6 +1352,7 @@ class StanModel:
         dims=None,
         threads=1,
         progress=False,
+        cancel_token=None,
     ):
         """Native single-path Pathfinder (multi-path/PSIS resampling not implemented)."""
         if num_paths != 1:
@@ -1339,6 +1376,7 @@ class StanModel:
             },
             threads=threads,
             progress=progress,
+            cancel_token=cancel_token,
         )
         fit = self._service_fit(result, "pathfinder")
         fit._inference_settings = {

@@ -1,6 +1,7 @@
 #define PS_BUILD_PLUGIN
 #include "abi.h"
 #include <cstring>
+#include <cstdio>
 #include <string>
 #include <chrono>
 #include <thread>
@@ -11,7 +12,7 @@ extern "C" const char* ps_metadata(void*) noexcept { return "P\t1\nV\tx\nC\tx\nA
 extern "C" const char* ps_adaptation(void*) noexcept { return "Step size = 1\n"; }
 extern "C" int ps_run(void*, const char*, const ps_options* o, double* out, size_t rows,
                       size_t cols, size_t stride, const size_t* selected, ps_cancel_fn cancel, void* arg,
-                      ps_progress_fn progress, void* progress_arg, char*, size_t) noexcept {
+                      ps_progress_fn progress, void* progress_arg, char* err, size_t cap) noexcept {
   if (o->tuning) {
     o->tuning->stepsize = 0.125;
     o->tuning->has_step = 1;
@@ -19,7 +20,10 @@ extern "C" int ps_run(void*, const char*, const ps_options* o, double* out, size
     o->tuning->has_metric = 1;
   }
   for (size_t r = 0; r < rows; ++r) {
-    if (cancel(arg)) return 1;
+    if (cancel(arg)) {
+      std::snprintf(err, cap, "Sampling cancelled");
+      return 1;
+    }
     if (progress) progress(progress_arg, 0, r+1);
     for (size_t c = 0; c < cols; ++c)
       out[c * stride + r] = 10000 * o->chain + 100 * (selected ? selected[c] : c) + r;

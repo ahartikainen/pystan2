@@ -455,3 +455,43 @@ def test_modern_results_and_service_progress(fake_model):
     assert events[-1].method == "variational"
     assert events[-1].saved == 6  # Stan writes the variational center first.
     assert vi.to_xarray().x.shape == (5,)
+
+
+@pytest.mark.bridge
+def test_cooperative_cancel_token(fake_model):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from pystan import CancellationToken, InferenceCancelled
+
+    token = CancellationToken()
+    token.request()
+    for method in (
+        fake_model.sample,
+        fake_model.optimize,
+        fake_model.vi,
+        fake_model.pathfinder,
+        fake_model.laplace_sample,
+    ):
+        with pytest.raises(InferenceCancelled):
+            method(cancel_token=token)
+
+    token = CancellationToken()
+    published = Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            fake_model.sample,
+            chains=2,
+            iter_warmup=0,
+            iter_sampling=100,
+            seed=991,
+            on_draws=lambda _: published.set(),
+            cancel_token=token,
+        )
+        try:
+            assert published.wait(10)
+        finally:
+            token.request()
+        with pytest.raises(InferenceCancelled):
+            future.result(timeout=10)
+    assert fake_model.sample(chains=1, iter_warmup=0, iter_sampling=2).num_draws_sampling == 2

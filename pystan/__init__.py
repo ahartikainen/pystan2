@@ -1,6 +1,7 @@
 """Experimental PyStan 2-style, in-process interface to modern Stan."""
 
 from ._build import MATH_VERSION, STAN_VERSION, BuildError, install_stan, prepare_stan, stanc
+from ._cancel import CancellationToken, InferenceCancelled
 from ._external import ExternalFunction
 from ._result_io import load_fit
 from ._tuning import SamplingTuning
@@ -20,6 +21,8 @@ __version__ = "2.2026.12.5"
 __all__ = [
     "StanModel",
     "ExternalFunction",
+    "CancellationToken",
+    "InferenceCancelled",
     "StanFit",
     "StanMCMC",
     "StanFixedParam",
