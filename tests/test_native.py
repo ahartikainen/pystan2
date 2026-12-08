@@ -23,7 +23,7 @@ for (i in 1:2) for (j in 1:3) { m[i,j] = 10*i+j; a[i,j] = 10*i+j; } }"""
 
 @pytest.fixture(scope="module")
 def models():
-    first = StanModel(model_code=NORMAL, build_jobs=2)
+    first = StanModel(model_code=NORMAL, build_jobs=2, services="all")
     config = _build._config(first._stan_home)
     common = first._stan_home / _build._common_directory(config, _build._common_source_files())
     cached = {
@@ -46,8 +46,8 @@ def models():
     } <= cached.keys()
     if config[3]:
         assert any(p.endswith((".gch", ".pch")) for p in cached)
-    second = StanModel(model_code=FIXED, build_jobs=2)
-    repeated = StanModel(model_code=NORMAL, build_jobs=2)
+    second = StanModel(model_code=FIXED, build_jobs=2, services="all")
+    repeated = StanModel(model_code=NORMAL, build_jobs=2, services="all")
     assert first.library_path == repeated.library_path
     assert cached == {
         p.name: p.stat().st_mtime_ns
@@ -367,3 +367,20 @@ def test_lto_native_density_and_sampling():
     fit = optimized.sample(chains=1, iter_warmup=20, iter_sampling=20, seed=3)
     assert np.isfinite(fit.draws()).all()
     assert optimized.build_info["service_builds"] == {}
+
+
+def test_default_nuts_and_deferred_optimization(monkeypatch):
+    monkeypatch.delenv("PYSTAN_SERVICES", raising=False)
+    model = StanModel(model_code=NORMAL, build_jobs=2)
+    assert model.build_info["service_variant"] == "nuts"
+    data = {"N": 2, "y": [0.1, 0.3]}
+    bound = model.bind(data)
+    lp = bound.log_prob([0.0])
+    fit = model.sample(data, chains=1, iter_warmup=20, iter_sampling=20, seed=13)
+    assert np.isfinite(fit.draws()).all()
+    assert model.build_info["service_builds"] == {}
+    result = model.optimize(data, seed=13)
+    assert "optimize" in model.build_info["service_builds"]
+    assert model.build_info["service_builds"]["optimize"]["model_object_reused"]
+    assert bound.log_prob([0.0]) == lp
+    assert result is not None

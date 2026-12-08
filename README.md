@@ -196,8 +196,9 @@ model = pystan.StanModel(model_code=code, build_jobs=4)
 ```
 
 `build_jobs` is the maximum GNU Make job budget for **one** model. It is not a
-batch-model API and does not change `parallel_chains`. The default is two jobs
-(or one on a single-core machine) to limit peak memory consumption. Use
+batch-model API and does not change `parallel_chains`. The default is `auto`,
+with a memory-aware limit of up to eight jobs; the CLI follows the same
+`PYSTAN_BUILD_JOBS` environment setting. Use
 `python -m pystan install --jobs 4` or `python -m pystan prepare --jobs 4`
 to precompile the reusable parts before compiling any model. The same operation
 is available as `pystan.prepare_stan(jobs=4)`.
@@ -207,7 +208,7 @@ The cached parts are:
 - The model-independent Stan/Stan Math umbrella header as a native GCC `.gch`
   or Clang `.pch` (enabled by default). This uses the same PIC, threading,
   visibility, optimization and compiler settings as the model library.
-- Four independent service objects: lifecycle/dispatch, NUTS, fixed-parameter
+- Independent service objects: lifecycle/dispatch, NUTS, fixed-parameter
   sampling, optimization, ADVI, Laplace and single-path Pathfinder. Their templates use Stan's `model_base` interface rather
   than the generated model type, so the objects are reusable.
 - The upstream TBB and Sundials dependencies and the stanc3 compiler.
@@ -688,7 +689,9 @@ threads-per-chain is not expected to accelerate its likelihood.
 
 ### Compile only the inference services you use
 
-The default `services="all"` retains the tested eager build. To minimize the
+The default `services="nuts"` builds the common density bridge and NUTS;
+other inference services compile on demand. Set `services="all"` (or
+`PYSTAN_SERVICES=all`) to retain the previous eager build. To minimize the
 first model build, use `StanModel(..., services="lazy")` (or set
 `PYSTAN_SERVICES=lazy`). This builds the model, density/metadata functions and
 parameter transforms, but no Stan inference service instantiations. The first

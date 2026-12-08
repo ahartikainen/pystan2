@@ -135,7 +135,10 @@ extern "C" __attribute__((visibility("default"))) int answer() {
     assert not (common / "pathfinder.o").exists()
     assert _build.build_model(cpp, root, jobs=3, services="density", info=info) == density
     assert info["model_cache_hit"]
-    library = _build.build_model(cpp, root, jobs=3)
+    # The public default now selects NUTS; retain coverage of eager builds.
+    monkeypatch.delenv("PYSTAN_SERVICES", raising=False)
+    assert _build.build_model(cpp, root, jobs=3) == nuts
+    library = _build.build_model(cpp, root, jobs=3, services="all")
     assert ctypes.CDLL(str(library)).answer() == 42
     assert any("-j3" in call and "ps_model" in call for call in calls)
     assert not any("ps_prepare" in call for call in calls)
@@ -153,15 +156,15 @@ extern "C" __attribute__((visibility("default"))) int answer() {
         assert "-include-pch" in (library.parent / "build.log").read_text()
     cached = {p: p.stat().st_mtime_ns for p in objects + headers}
     # New single-model build: reuse the precompiled parts and link the new model.
-    second = _build.build_model(cpp.replace("+36", "+37"), root, jobs=3)
+    second = _build.build_model(cpp.replace("+36", "+37"), root, jobs=3, services="all")
     assert second != library
     assert ctypes.CDLL(str(second)).answer() == 43
     assert cached == {p: p.stat().st_mtime_ns for p in cached}
     calls.clear()
-    assert _build.build_model(cpp, root, jobs=1) == library
+    assert _build.build_model(cpp, root, jobs=1, services="all") == library
     assert not any("ps_model" in call for call in calls)
     # Explicit preparation is also incremental.
-    _build.prepare_stan(root, jobs=3)
+    _build.prepare_stan(root, jobs=3, services="all")
     assert cached == {p: p.stat().st_mtime_ns for p in cached}
 
 
@@ -309,3 +312,22 @@ int main() {
         [compiler, "-std=c++17", "-I", str(tmp_path), str(source), "-o", str(program)], check=True
     )
     subprocess.run([str(program)], check=True)
+
+
+def test_service_default_and_cli_jobs(monkeypatch):
+    from pystan import __main__ as cli
+
+    monkeypatch.delenv("PYSTAN_SERVICES", raising=False)
+    assert _build._service_mode() == "nuts"
+    monkeypatch.setenv("PYSTAN_SERVICES", "all")
+    assert _build._service_mode() == "all"
+    assert _build._service_mode("lazy") == "lazy"
+    calls = []
+    monkeypatch.setattr(cli, "install_stan", lambda *a, **kw: calls.append(kw))
+    for args, expected in (([], None), (["--jobs", "auto"], "auto"), (["--jobs", "3"], 3)):
+        monkeypatch.setattr(sys, "argv", ["pystan", "install", *args])
+        cli.main()
+        assert calls[-1]["jobs"] == expected
+    monkeypatch.setattr(sys, "argv", ["pystan", "install", "--jobs", "0"])
+    with pytest.raises(SystemExit):
+        cli.main()

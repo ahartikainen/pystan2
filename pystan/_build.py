@@ -40,7 +40,7 @@ _SERVICE_GROUPS = {
 
 
 def _service_mode(value=None):
-    value = value if value is not None else os.environ.get("PYSTAN_SERVICES", "all")
+    value = value if value is not None else os.environ.get("PYSTAN_SERVICES", "nuts")
     if value not in ("all", "lazy", "density", *_SERVICE_GROUPS):
         raise ValueError("services must be all, lazy, density or an inference service name")
     return value
@@ -772,7 +772,7 @@ def build_model(
     build_profile=None,
     cpu_target=None,
     derivatives=None,
-    services="all",
+    services=None,
     lto=None,
     expected_model_directory=None,
     info=None,
