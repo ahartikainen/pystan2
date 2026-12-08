@@ -11,6 +11,8 @@ class Result:
         """Return a detached copy of the inference provenance."""
         from . import MATH_VERSION, STAN_VERSION, __version__
 
+        if hasattr(self, "_provenance"):
+            return deepcopy(self._provenance)
         return deepcopy(
             {
                 "method": self.method,

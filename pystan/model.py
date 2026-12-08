@@ -379,6 +379,12 @@ class StanModel:
             self.model_name,
             derivatives=getattr(self, "_derivatives", "first"),
             external_names=getattr(self, "_external_names", ()),
+            build_options={
+                "build_profile": self._build_profile,
+                "cpu_target": self._cpu_target,
+                "services": self._services,
+                "lto": self._lto,
+            },
         )
 
     @classmethod
@@ -401,6 +407,7 @@ class StanModel:
         info, files = read_bundle(path)
         if set(info.get("external_names", ())) != set(external_functions or {}):
             raise ValueError("External callbacks must match the model bundle requirements")
+        saved = info.get("build_options", {})
         root = _build._root_path(stan_home)
         result = _build._translated(
             files, info["user_header"], info["stanc_options"], info["model_name"], root, build_jobs
@@ -410,13 +417,15 @@ class StanModel:
             stanc_ret=result,
             stan_home=root,
             build_jobs=build_jobs,
-            build_profile=build_profile,
-            cpu_target=cpu_target,
+            build_profile=build_profile
+            if build_profile is not None
+            else saved.get("build_profile"),
+            cpu_target=cpu_target if cpu_target is not None else saved.get("cpu_target"),
             derivatives=derivatives
             if derivatives is not None
             else info.get("derivatives", "first"),
-            services=services,
-            lto=lto,
+            services=services if services is not None else saved.get("services"),
+            lto=lto if lto is not None else saved.get("lto"),
             external_functions=external_functions,
         )
 

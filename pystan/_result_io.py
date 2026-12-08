@@ -1,0 +1,280 @@
+"""Versioned, non-pickle persistence for inference results.
+
+The labeled groups are analysis-ready. The private archive group preserves
+all native scalar columns, even hidden legacy selections and raw diagnostics.
+"""
+
+import base64
+import json
+import math
+import tempfile
+from pathlib import Path
+
+import numpy as np
+
+_SCHEMA = 1
+_ARCHIVE = "pystan_archive"
+_FIELDS = (
+    "_coords",
+    "_dims",
+    "_group_options",
+    "_inference_settings",
+    "_parameter_names",
+    "_sampling_profile",
+    "_initialization_info",
+    "variational_mean",
+    "_source_method",
+)
+
+
+def _encode(value):
+    """Encode supported metadata without executing arbitrary Python objects."""
+    if isinstance(value, np.ndarray | np.generic):
+        arr = np.asarray(value)
+        if arr.dtype.kind not in "biufcMmSU":
+            raise TypeError(f"Unsupported metadata array dtype: {arr.dtype}")
+        return {
+            "array": base64.b64encode(arr.tobytes(order="C")).decode("ascii"),
+            "dtype": arr.dtype.str,
+            "shape": list(arr.shape),
+        }
+    if isinstance(value, dict):
+        return {"mapping": [[_encode(k), _encode(v)] for k, v in value.items()]}
+    if isinstance(value, tuple):
+        return {"tuple": [_encode(v) for v in value]}
+    if isinstance(value, list):
+        return [_encode(v) for v in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return {"float": value.hex()}
+    if value is None or isinstance(value, str | int | float | bool):
+        return value
+    raise TypeError(f"Unsupported result metadata type: {type(value).__name__}")
+
+
+def _decode(value):
+    if isinstance(value, list):
+        return [_decode(v) for v in value]
+    if not isinstance(value, dict):
+        return value
+    if set(value) == {"mapping"}:
+        return {_decode(k): _decode(v) for k, v in value["mapping"]}
+    if set(value) == {"tuple"}:
+        return tuple(_decode(v) for v in value["tuple"])
+    if set(value) == {"float"}:
+        return float.fromhex(value["float"])
+    if set(value) == {"array", "dtype", "shape"}:
+        dtype = np.dtype(value["dtype"])
+        if dtype.kind not in "biufcMmSU" or dtype.hasobject:
+            raise ValueError("Unsupported serialized metadata dtype")
+        raw = base64.b64decode(value["array"], validate=True)
+        shape = value["shape"]
+        if any(not isinstance(n, int) or n < 0 for n in shape):
+            raise ValueError("Invalid metadata shape")
+        if len(raw) != math.prod(shape) * dtype.itemsize:
+            raise ValueError("Invalid serialized metadata array size")
+        return np.frombuffer(raw, dtype=dtype).reshape(shape).copy()
+    raise ValueError("Unknown metadata encoding")
+
+
+def _layout_record(layout):
+    return {
+        "names": list(layout.variables),
+        "dims": [v.dims for v in layout.variables.values()],
+        "flat": layout.flat,
+        "diagnostics": layout.diagnostics,
+    }
+
+
+def _classes():
+    from .fit import (
+        StanFit,
+        StanFixedParam,
+        StanGeneratedQuantities,
+        StanLaplace,
+        StanMCMC,
+        StanOptimization,
+        StanPathfinder,
+        StanVariational,
+    )
+
+    return {
+        cls.__name__: cls
+        for cls in (
+            StanFit,
+            StanMCMC,
+            StanFixedParam,
+            StanOptimization,
+            StanVariational,
+            StanLaplace,
+            StanPathfinder,
+            StanGeneratedQuantities,
+        )
+    }
+
+
+def archive_tree(fit):
+    """Return a complete result tree with lossless native storage metadata."""
+    import xarray as xr
+
+    from .fit import StanOptimization
+
+    class_name = type(fit).__name__
+    if _classes().get(class_name) is not type(fit):
+        raise TypeError(f"Unsupported result type: {class_name}")
+    manifest = {
+        "version": _SCHEMA,
+        "type": class_name,
+        "layout": _layout_record(fit._layout),
+        "method": fit.method,
+        "seed": fit.seed,
+        "data": fit.data,
+        "model_code": fit.model_code,
+        "model_name": fit.model_name,
+        "messages": fit.messages,
+        "provenance": fit.metadata,
+        "fields": {name: getattr(fit, name) for name in _FIELDS if hasattr(fit, name)},
+    }
+    if isinstance(fit, StanOptimization):
+        raw = fit._output
+        manifest.update(
+            parameter_layout=_layout_record(fit._parameter_layout),
+            jacobian=fit.jacobian,
+            algorithm=fit.algorithm,
+        )
+    else:
+        raw = fit.draws(inc_warmup=True)
+        manifest.update(
+            warmup=fit.num_draws_warmup,
+            chain_ids=fit.chain_ids,
+            pars=fit._selected,
+            adaptation=fit._adaptation,
+            tuning=None if fit.tuning is None else fit.tuning.to_dict(),
+        )
+    payload = json.dumps(_encode(manifest), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    tree = fit.to_datatree()
+    tree[_ARCHIVE] = xr.DataTree(
+        xr.Dataset(
+            {
+                "native_values": (("native_row", "native_chain", "native_column"), raw),
+                "manifest": ("manifest_byte", np.frombuffer(payload, dtype=np.uint8)),
+            },
+            attrs={"pystan_schema_version": _SCHEMA},
+        )
+    )
+    tree.attrs["pystan_result_schema"] = _SCHEMA
+    return tree
+
+
+def from_archive_tree(tree):
+    """Reconstruct a detached result; no source compilation or pickle loading."""
+    from ._tuning import SamplingTuning
+    from .fit import StanOptimization, _Layout
+
+    if tree.attrs.get("pystan_result_schema") != _SCHEMA or _ARCHIVE not in tree.children:
+        raise ValueError("Not a supported PyStan result archive")
+    archive = tree[_ARCHIVE].to_dataset()
+    if archive.attrs.get("pystan_schema_version") != _SCHEMA:
+        raise ValueError("Unsupported PyStan archive schema")
+    manifest = _decode(json.loads(np.asarray(archive["manifest"], dtype=np.uint8).tobytes()))
+    if manifest.get("version") != _SCHEMA:
+        raise ValueError("Unsupported PyStan result manifest")
+    cls = _classes().get(manifest["type"])
+    if cls is None:
+        raise ValueError("Unknown PyStan result type")
+    raw = np.asarray(archive["native_values"])
+    if raw.dtype.kind != "f" or raw.dtype.itemsize != 8:
+        raise ValueError("Invalid archived native float64 buffer")
+    raw = np.array(raw, dtype=np.float64, order="F", copy=True)
+    layout = _Layout(**manifest["layout"])
+    common = {
+        key: manifest[key] for key in ("seed", "data", "model_code", "model_name", "messages")
+    }
+    if cls is StanOptimization:
+        fit = cls(
+            raw,
+            layout,
+            _Layout(**manifest["parameter_layout"]),
+            jacobian=manifest["jacobian"],
+            algorithm=manifest["algorithm"],
+            **common,
+        )
+    else:
+        fit = cls(
+            raw,
+            layout,
+            **common,
+            warmup=manifest["warmup"],
+            chain_ids=manifest["chain_ids"],
+            pars=manifest["pars"],
+            adaptation=manifest["adaptation"],
+            method=manifest["method"],
+        )
+        if manifest["tuning"] is not None:
+            fit._tuning = SamplingTuning.from_dict(manifest["tuning"])
+    for key, value in manifest["fields"].items():
+        if key not in _FIELDS:
+            raise ValueError(f"Unknown result metadata field: {key}")
+        setattr(fit, key, value)
+    fit._provenance = manifest["provenance"]
+    return fit
+
+
+def _format(path, format):
+    if format is None:
+        suffix = path.suffix.lower()
+        format = {".nc": "netcdf", ".netcdf": "netcdf", ".zarr": "zarr"}.get(suffix)
+    if format not in {"netcdf", "zarr"}:
+        raise ValueError("Use a .nc or .zarr path, or specify format explicitly")
+    return format
+
+
+def save_result(fit, path, *, format=None, engine="h5netcdf", zarr_format=3, overwrite=False):
+    """Write a complete local result, replacing only after successful serialization."""
+    path = Path(path).expanduser()
+    format = _format(path, format)
+    if path.exists() and not overwrite:
+        raise FileExistsError(path)
+    if format == "zarr" and zarr_format not in {2, 3}:
+        raise ValueError("zarr_format must be 2 or 3")
+    if format == "netcdf" and engine not in {"h5netcdf", "netcdf4"}:
+        raise ValueError("Grouped NetCDF requires h5netcdf or netcdf4")
+    tree = archive_tree(fit)
+    # The temporary store is on the same filesystem as its destination.
+    with tempfile.TemporaryDirectory(prefix=".pystan-result-", dir=path.parent) as temp:
+        staging = Path(temp) / path.name
+        if format == "netcdf":
+            tree.to_netcdf(staging, engine=engine)
+        else:
+            tree.to_zarr(staging, zarr_format=zarr_format, consolidated=False)
+        if path.exists():
+            if not overwrite:
+                raise FileExistsError(path)
+            if path.is_dir() != staging.is_dir():
+                raise ValueError("Existing destination has a different storage type")
+            if path.is_dir():
+                backup = Path(temp) / "backup"
+                # Avoid replacing a destination that was not a PyStan Zarr store.
+                if not ((path / ".zgroup").is_file() or (path / "zarr.json").is_file()):
+                    raise ValueError("Refusing to overwrite a non-Zarr directory")
+                path.rename(backup)
+                try:
+                    staging.rename(path)
+                except BaseException:
+                    backup.rename(path)
+                    raise
+            else:
+                staging.replace(path)
+        else:
+            staging.rename(path)
+    return path
+
+
+def load_fit(path, *, format=None, engine="h5netcdf"):
+    """Load a saved result into its original result class, independently of Stan."""
+    import xarray as xr
+
+    path = Path(path).expanduser()
+    format = _format(path, format)
+    options = {"engine": "zarr", "consolidated": False} if format == "zarr" else {"engine": engine}
+    with xr.open_datatree(path, **options, mask_and_scale=False) as tree:
+        return from_archive_tree(tree)

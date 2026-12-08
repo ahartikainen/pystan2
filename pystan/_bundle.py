@@ -124,7 +124,17 @@ def _metadata(files, header, options, name):
     }
 
 
-def write_bundle(path, files, header, options, name, *, derivatives="first", external_names=()):
+def write_bundle(
+    path,
+    files,
+    header,
+    options,
+    name,
+    *,
+    derivatives="first",
+    external_names=(),
+    build_options=None,
+):
     """Write atomically; no native executables, user data or absolute paths."""
     path = Path(path).expanduser()
     metadata = _metadata(files, header, options, name)
@@ -132,6 +142,8 @@ def write_bundle(path, files, header, options, name, *, derivatives="first", ext
         raise ValueError("Invalid derivative build mode")
     metadata["derivatives"] = derivatives
     metadata["external_names"] = list(external_names)
+    if build_options is not None:
+        metadata["build_options"] = _validate_build_options(build_options)
     with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".zip", delete=False) as handle:
         temp = Path(handle.name)
     try:
@@ -143,6 +155,30 @@ def write_bundle(path, files, header, options, name, *, derivatives="first", ext
     finally:
         temp.unlink(missing_ok=True)
     return path
+
+
+def _validate_build_options(options):
+    if not isinstance(options, dict) or set(options) - {
+        "build_profile",
+        "cpu_target",
+        "services",
+        "lto",
+    }:
+        raise ValueError("Invalid saved build options")
+    if "build_profile" in options and options["build_profile"] not in {
+        "default",
+        "fast-build",
+        "balanced",
+        "fast-runtime",
+    }:
+        raise ValueError("Invalid saved build profile")
+    if "cpu_target" in options and options["cpu_target"] not in {"portable", "native", "avx2"}:
+        raise ValueError("Invalid saved CPU target")
+    if "services" in options and options["services"] not in {"all", "nuts", "lazy"}:
+        raise ValueError("Invalid saved service mode")
+    if "lto" in options and not isinstance(options["lto"], bool):
+        raise ValueError("Invalid saved LTO setting")
+    return dict(options)
 
 
 def read_bundle(path):
@@ -187,4 +223,6 @@ def read_bundle(path):
             raise ValueError("Invalid external function requirements")
         if not isinstance(metadata["model_name"], str):
             raise ValueError("Invalid model name")
+        if "build_options" in metadata:
+            _validate_build_options(metadata["build_options"])
         return metadata, files
