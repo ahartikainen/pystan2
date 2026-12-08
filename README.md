@@ -1197,8 +1197,9 @@ are not all-iteration or posterior-only diagnostics when thinning is active.
 Non-MCMC services support a `threads` budget and indeterminate progress with
 native interrupt counts and saved row counts; they do not expose reliable
 optimizer iteration percentages or ELBO histories yet. ADVI's saved row count
-includes the reported variational center. No pause/continue controls are
-implemented. The HTML renderer is tested using real Jupyter kernel display
+includes the reported variational center. The synchronous Rich and tqdm
+renderers are monitors, not interactive sampler controls. The HTML renderer
+is tested using real Jupyter kernel display
 messages; actual notebook frontend rendering and the optional widget frontend
 remain separate validation tasks.
 
@@ -1206,3 +1207,126 @@ CmdStan CSV import/export, PyStan3 adapters, parallel restart collections,
 method-specific intermediate histories, disk-backed streaming, and native
 session/checkpoint restoration remain planned. The result interfaces in this
 revision are their shared foundation, not a claim that those features exist.
+
+
+### Interactive ipywidgets dashboard
+
+The synchronous `progress="rich-widget"` display above is still available.
+For clickable controls use `model.notebook()`, which submits inference to a
+background Python worker in the same process and returns control to JupyterLab.
+The existing native Stan service (including its chain/thread budget) does the
+actual computation. Widget updates are performed only on the kernel event loop.
+No custom JavaScript extension or ArviZ installation is needed.
+
+Install the existing optional extras in the notebook kernel environment:
+
+```sh
+python -m pip install -e ".[notebook]"
+```
+
+If JupyterLab itself is installed in a separate environment, install
+`jupyterlab_widgets` in that environment and `ipywidgets` in the kernel
+environment. Restart the kernel/server if the frontend widget manager changed.
+
+```python
+import pystan
+
+model = pystan.StanModel(
+    model_code="""
+parameters { real mu; }
+model { mu ~ normal(0, 1); }
+"""
+)
+
+dashboard = model.notebook(
+    method="mcmc",
+    chains=4,
+    warmup=1000,
+    draws=2000,
+    parallel_chains=4,
+    trace="mu",
+    trace_points=250,
+)
+```
+
+The widget is displayed once. Edit the iteration counts, then click **Start new
+run** (or call `dashboard.start()`); `auto_start=True` starts immediately.
+Leave the cell idle during interactive work so the frontend can deliver widget
+messages. The progress table shows each chain's phase, completed transitions,
+saved rows, and available saved-row diagnostics. Optional traces accept an
+exact scalar native column name, such as `mu`, `lp__` or `beta.1`. They retain
+only the most recent `trace_points` saved posterior rows per chain, exclude
+warmup, and never read unpublished native buffers. Tracing uses the existing
+copied draw-batch callbacks and therefore has some copy overhead. The monitor
+refreshes at most five times per second. **Freeze charts** freezes the table
+and trace, not Stan's sampler; the final display is always refreshed.
+
+After a successful run:
+
+```python
+fit = dashboard.result  # latest successful result
+fit.to_datatree()
+fit.save("posterior.zarr", zarr_format=3)
+
+# Or await the active run when you do not need to click controls:
+fit = await dashboard.wait()
+```
+
+`dashboard.state` is `idle`, `running`, `stopping`, `completed`, `cancelled`
+or `failed`; `dashboard.error` retains any exception. `progress_snapshot()`
+returns detached latest per-task events and `trace_snapshot()` returns a
+bounded scalar history. `wait()` propagates a failed/cancelled run's error.
+Cancelling an asyncio waiter does not cancel the underlying inference call.
+A failed or stopped run does not overwrite the most recent successful result.
+
+**Stop** (or `dashboard.stop()`) requests cooperative cancellation using the
+existing native interrupt callback. It is not instantaneous: compilation,
+model construction and a long native operation may have to finish before the
+request can be observed. A service that has already completed may still return
+a result. No incomplete native buffer is presented as a fit. `dashboard.close()`
+requests stop if needed, cancels display polling and closes the widget comms.
+A stopped job's bounded trace can still be inspected, but full partial fit
+recovery is not implemented. Closing a dashboard does not forcibly kill threads.
+
+**More draws (restart)** is enabled for a completed NUTS fit with stored tuning.
+It uses the displayed draw count, retained constrained last positions and the
+full-precision inverse metric/step size, with a new seed, zero warmup and
+adaptation disabled. It creates a separate fit, replaces only the dashboard's
+latest-successful result reference and does not append draws to the old fit.
+Keep a reference to the old fit if needed. This is a warm restart, not exact
+continuation, a claim of independent samples, or restored native RNG state.
+All required parameters must be retained. Use it only when the previous tuning
+and target remain suitable; a model whose transformed data uses randomness may
+construct a different target with a different seed. Draw counts follow the
+existing `iter_sampling` convention (before thinning).
+
+Optimization and approximate inference use the same controller:
+
+```python
+opt = model.notebook(method="optimize", algorithm="LBFGS", iter=2000, threads=2)
+vi = model.notebook(method="vi", algorithm="fullrank", iter=5000, draws=1000)
+# Also: method="laplace_sample" or method="pathfinder".
+```
+
+Their iteration/draw limits are editable for a new run, but their live progress
+remains indeterminate: the high-level services do not yet expose all optimizer
+iteration/ELBO state. Live scalar traces and warm restarts currently apply to
+MCMC (traces also to fixed-parameter simulation). Parallel MCMC chains use the
+existing `parallel_chains` setting. Multiple independent optimizer/VI runs,
+true native pause/continuation, and disk checkpoints remain separate work.
+The dashboard permits only one active run at a time; don't mutate its data,
+model state or external functions during inference, or assume concurrently
+running dashboards with stateful external functions are safe. User-supplied
+initialization/draw callbacks execute on the inference worker and must not
+mutate widgets. The optional libraries are imported only when needed.
+
+Cancellation is also available without a notebook:
+
+```python
+from pystan import CancellationToken
+
+stop = CancellationToken()
+# Pass cancel_token=stop to sample/optimize/vi/laplace_sample/pathfinder.
+# From another thread, stop.request() asks the native service to stop.
+# A token whose request is set cannot be reset; use a new token per run.
+```

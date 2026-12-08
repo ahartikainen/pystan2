@@ -495,3 +495,63 @@ def test_cooperative_cancel_token(fake_model):
         with pytest.raises(InferenceCancelled):
             future.result(timeout=10)
     assert fake_model.sample(chains=1, iter_warmup=0, iter_sampling=2).num_draws_sampling == 2
+
+
+@pytest.mark.bridge
+def test_notebook_native_job_and_warm_restart(fake_model):
+    import asyncio
+
+    from pystan._notebook import _Job, _restart_options
+
+    async def run():
+        options = dict(chains=2, iter_warmup=4, iter_sampling=9, seed=991, save_warmup=True, thin=2)
+        job = _Job(asyncio.get_running_loop(), fake_model.sample, {}, options, "x", 3)
+        fit = await job.wait()
+        events, tails, missing = job.snapshot()
+        assert not missing
+        for i, chain in enumerate(fit.chain_ids):
+            assert events[chain].phase == "done"
+            assert [v for _, v in tails[chain]] == list(fit.variable("x")[-3:, i])
+            assert [idx for idx, _ in tails[chain]] == [3, 4, 5]
+        opts = _restart_options(fit, options, 4)
+        assert opts["iter_warmup"] == 0 and opts["seed"] is None
+        assert opts["control"]["adapt_engaged"] is False
+        assert opts["tuning"] is fit.tuning
+        second = fake_model.sample(fit.data, **opts)
+        assert second.num_draws_sampling == 2  # thin=2
+        assert fit.num_draws_sampling == 5
+        assert second.chain_ids == fit.chain_ids
+
+    asyncio.run(run())
+
+
+@pytest.mark.bridge
+def test_widget_warm_restart_button(fake_model):
+    import asyncio
+
+    from pystan import NotebookInference
+
+    pytest.importorskip("ipywidgets")
+
+    async def run():
+        dashboard = NotebookInference(
+            fake_model, method="mcmc", chains=2, warmup=4, draws=6, seed=991, trace="x"
+        )
+        try:
+            dashboard.start_button.click()
+            first = await dashboard.wait()
+            assert first.num_draws_sampling == 6
+            assert not dashboard.more_button.disabled
+            dashboard._fields["iter_sampling"].value = 3
+            dashboard.more_button.click()
+            second = await dashboard.wait()
+            assert second is dashboard.result and second is not first
+            assert first.num_draws_sampling == 6
+            assert second.num_draws_sampling == 3 and second.num_draws_warmup == 0
+            np.testing.assert_array_equal(second.inverse_metric, first.inverse_metric)
+            assert dashboard.progress_snapshot()[1].phase == "done"
+            assert len(dashboard.trace_snapshot()[1]) == 3
+        finally:
+            dashboard.close()
+
+    asyncio.run(run())

@@ -675,3 +675,38 @@ def test_native_approximate_initialization(models, method):
     assert fit["mu"].shape == (20, 2)
     assert np.isfinite(fit.draws()).all()
     assert fit.tuning.inverse_metric.shape == (2, 1)
+
+
+def test_background_native_inference(models):
+    """The actual Stan model runs through the same asynchronous job as the dashboard."""
+    import asyncio
+
+    from pystan._notebook import _Job, _restart_options
+
+    model, _ = models
+    data = {"N": 4, "y": [0.2, 0.4, -0.3, 0.1]}
+    options = dict(chains=2, iter_warmup=100, iter_sampling=20, parallel_chains=2, seed=318)
+
+    async def run():
+        job = _Job(asyncio.get_running_loop(), model.sample, data, options, "mu", 5)
+        fit = await job.wait()
+        synchronous = model.sample(data, **options)
+        np.testing.assert_array_equal(fit.draws(), synchronous.draws())
+        events, tails, missing = job.snapshot()
+        assert not missing
+        for index, chain in enumerate(fit.chain_ids):
+            assert events[chain].phase == "done"
+            np.testing.assert_array_equal([v for _, v in tails[chain]], fit["mu"][-5:, index])
+        restart = _Job(
+            asyncio.get_running_loop(),
+            model.sample,
+            data,
+            _restart_options(fit, options, 10),
+            None,
+            5,
+        )
+        second = await restart.wait()
+        assert second.num_draws_sampling == 10 and second.num_draws_warmup == 0
+        np.testing.assert_array_equal(second.inverse_metric, fit.inverse_metric)
+
+    asyncio.run(run())

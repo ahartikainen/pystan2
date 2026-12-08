@@ -847,6 +847,25 @@ class StanModel:
                 kwargs[name] = value
         return self.sample(data, **kwargs)
 
+    def notebook(
+        self, data=None, *, method="mcmc", trace=None, trace_points=250, auto_start=False, **kwargs
+    ):
+        """Display an interactive, nonblocking Jupyter inference dashboard.
+
+        ``trace`` is an optional scalar output column (e.g. "lp__" or "beta.1").
+        Use ``await dashboard.wait()`` to retrieve the current run's result.
+        See :class:`pystan.NotebookInference` for cancellation and warm restarts.
+        """
+        from ._notebook import NotebookInference
+
+        dashboard = NotebookInference(
+            self, data, method=method, trace=trace, trace_points=trace_points, **kwargs
+        )
+        dashboard.show()
+        if auto_start:
+            dashboard.start()
+        return dashboard
+
     def sampling(
         self,
         data=None,

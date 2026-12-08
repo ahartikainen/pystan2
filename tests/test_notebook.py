@@ -1,0 +1,307 @@
+"""Notebook state, safe cancellation, and bounded trace publication."""
+
+import asyncio
+import sys
+import threading
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from pystan import CancellationToken, InferenceCancelled, NotebookInference
+from pystan._cancel import bind_cancel
+from pystan._notebook import _Job, _normalize, _progress_html, _trace_html
+from pystan._progress import DrawBatch, ProgressEvent
+
+
+def test_cancel_token():
+    native = SimpleNamespace(request=lambda: calls.append("native"))
+    calls = []
+    token = CancellationToken()
+    with pytest.raises(InferenceCancelled):
+        with bind_cancel(token, native):
+            token.request()
+            raise RuntimeError("Stan service failed: Sampling cancelled")
+    assert calls == ["native"] and token.requested
+    with pytest.raises(InferenceCancelled):
+        with bind_cancel(token, native):
+            pytest.fail("Cancelled token started a native service")
+    other = CancellationToken()
+    with pytest.raises(RuntimeError, match="different failure"):
+        with bind_cancel(other, native):
+            other.request()
+            raise RuntimeError("different failure")
+    with bind_cancel(CancellationToken(), native):
+        pass
+
+
+def test_options_and_escaped_output():
+    assert _normalize("mcmc", {"warmup": 0, "draws": 5}) == (
+        "sample",
+        {"iter_warmup": 0, "iter_sampling": 5},
+    )
+    assert _normalize("vi", {"draws": 10}) == ("variational", {"output_samples": 10})
+    with pytest.raises(TypeError, match="only one"):
+        _normalize("mcmc", {"warmup": 0, "iter_warmup": 0})
+    for options in ({"progress": False}, {"refresh": 0}, {"cancel_token": None}):
+        with pytest.raises(ValueError):
+            _normalize("mcmc", options)
+    with pytest.raises(ValueError, match="Unsupported"):
+        _normalize("bad", {})
+    markup = _progress_html({1: ProgressEvent(1, "<bad>", 2, None, 2, metrics={"msg": "<script>"})})
+    assert "&lt;bad&gt;" in markup and "&lt;script&gt;" in markup
+    assert "<progress></progress>" in markup
+    trace = _trace_html("<bad>", {1: ((1, -1.7e308), (2, np.nan), (3, 1.7e308))}, False)
+    assert "&lt;bad&gt;" in trace and "M40.00,155.00 M560.00,25.00" in trace
+    assert "nan" not in trace and "inf" not in trace
+    assert "not present" in _trace_html("missing", {}, True)
+
+
+def test_background_job_and_cancelled_waiter():
+    async def run():
+        event = threading.Event()
+        released = threading.Event()
+        caller = threading.get_ident()
+
+        def sample(data, *, progress, on_draws, cancel_token):
+            assert threading.get_ident() != caller
+            event.set()
+            while not released.wait(0.01):
+                cancel_token.check()
+            progress(ProgressEvent(2, "done", 8, 8, 8))
+            values = np.arange(8.0)[:, None]
+            on_draws(DrawBatch(2, 0, 8, 3, ("x",), values))
+            return "fit"
+
+        job = _Job(asyncio.get_running_loop(), sample, {}, {}, "x", 3)
+        try:
+            assert await asyncio.to_thread(event.wait, 5)
+            waiter = asyncio.create_task(job.wait())
+            await asyncio.sleep(0)
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            assert not job.future.cancelled()
+            released.set()
+            assert await job.wait() == "fit"
+            events, tails, missing = job.snapshot()
+            assert events[2].completed == 8
+            assert tails == {2: ((3, 5.0), (4, 6.0), (5, 7.0))}
+            assert not missing
+        finally:
+            released.set()
+            await job.wait()
+
+    asyncio.run(run())
+
+
+@pytest.fixture
+def widget_stub(monkeypatch):
+    """Exercise the controller without assuming an optional frontend package.
+
+    This is deliberately separate from the real-widget and kernel tests.
+    Enforce the important constraint that workers never mutate UI widgets.
+    """
+    caller = threading.get_ident()
+
+    class Widget:
+        def __init__(self, *children, **kwargs):
+            self.value = kwargs.pop("value", "")
+            self.disabled = False
+            self.children = children
+            self.closed = False
+            self._callback = None
+            self.__dict__.update(kwargs)
+
+        def __setattr__(self, name, value):
+            assert threading.get_ident() == caller
+            super().__setattr__(name, value)
+
+        def on_click(self, callback):
+            self._callback = callback
+
+        def click(self):
+            if not self.disabled:
+                self._callback(self)
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ipywidgets",
+        SimpleNamespace(
+            **{
+                name: Widget
+                for name in (
+                    "BoundedIntText",
+                    "Text",
+                    "Button",
+                    "Layout",
+                    "Checkbox",
+                    "HTML",
+                    "HBox",
+                    "VBox",
+                )
+            }
+        ),
+    )
+    return Widget
+
+
+class DemoModel:
+    def optimize(self, data, *, iter, progress, cancel_token):
+        for i in range(iter):
+            cancel_token.check()
+            progress(ProgressEvent(1, "running", i, None, i, method="optimize"))
+            time.sleep(0.01)
+        progress(ProgressEvent(1, "done", iter, None, iter, method="optimize"))
+        return {"iterations": iter}
+
+
+def _exercise_controller():
+    async def run():
+        dashboard = NotebookInference(DemoModel(), method="optimize", iter=80)
+        try:
+            dashboard.start_button.click()
+            assert dashboard.state == "running"
+            assert dashboard.start_button.disabled and not dashboard.stop_button.disabled
+            with pytest.raises(RuntimeError, match="already active"):
+                dashboard.start()
+            await asyncio.sleep(0.05)
+            dashboard.stop_button.click()
+            assert dashboard.state == "stopping"
+            with pytest.raises(InferenceCancelled):
+                await dashboard.wait()
+            assert dashboard.state == "cancelled" and dashboard.result is None
+            assert dashboard.stop_button.disabled and not dashboard.start_button.disabled
+            dashboard._fields["iter"].value = 2
+            dashboard.pause_updates.value = True
+            dashboard.start_button.click()
+            result = await dashboard.wait()
+            assert result == {"iterations": 2} and result is dashboard.result
+            assert dashboard.state == "completed"
+            assert "done" in dashboard.progress.value  # final refresh overrides freeze
+            # A failed run must not destroy the previous completed result.
+            dashboard._model = SimpleNamespace(
+                optimize=lambda *a, **k: (_ for _ in ()).throw(ValueError("<bad>"))
+            )
+            dashboard.start()
+            with pytest.raises(ValueError, match="bad"):
+                await dashboard.wait()
+            assert dashboard.state == "failed" and dashboard.result is result
+            assert "&lt;bad&gt;" in dashboard.status.value
+        finally:
+            dashboard.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            dashboard.start()
+
+    asyncio.run(run())
+
+
+def test_controller_state_without_frontend(widget_stub):
+    _exercise_controller()
+
+
+def test_real_widget_controller():
+    pytest.importorskip("ipywidgets")
+    _exercise_controller()
+
+
+def test_dashboard_close_during_run(widget_stub):
+    async def run():
+        dashboard = NotebookInference(DemoModel(), method="optimize", iter=100)
+        dashboard.start()
+        dashboard.close()
+        assert dashboard.widget.closed
+        with pytest.raises(InferenceCancelled):
+            await dashboard.wait()
+        assert dashboard.state == "cancelled" and dashboard._timer is None
+        dashboard.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("widgets", [False, True], ids=["async-job", "widget-comms"])
+def test_widget_comms_in_real_kernel(widgets):
+    """Verify a second kernel cell can run during an active inference job."""
+    from pathlib import Path
+    from queue import Empty
+
+    if widgets:
+        pytest.importorskip("ipywidgets")
+    pytest.importorskip("ipykernel")
+    jupyter = pytest.importorskip("jupyter_client")
+    manager = jupyter.KernelManager(kernel_name="python3")
+    client = None
+    try:
+        manager.start_kernel(cwd=str(Path(__file__).resolve().parents[1]))
+        client = manager.client()
+        client.start_channels()
+        client.wait_for_ready(timeout=30)
+
+        def execute(code):
+            msg_id = client.execute(code)
+            messages = []
+            while True:
+                try:
+                    msg = client.get_iopub_msg(timeout=30)
+                except Empty:
+                    pytest.fail("Timed out waiting for the widget kernel")
+                if msg.get("parent_header", {}).get("msg_id") != msg_id:
+                    continue
+                if msg["msg_type"] == "error":
+                    pytest.fail("\n".join(msg["content"]["traceback"]))
+                messages.append(msg)
+                if msg["msg_type"] == "status" and msg["content"]["execution_state"] == "idle":
+                    return messages
+
+        setup = (
+            "import time, asyncio\n"
+            "from pystan._notebook import _Job\n"
+            "from pystan import NotebookInference, InferenceCancelled\n"
+            "from pystan._progress import ProgressEvent\n"
+            "class Demo:\n"
+            "    def optimize(self, data, *, iter, progress, cancel_token):\n"
+            "        for i in range(iter):\n"
+            "            cancel_token.check()\n"
+            "            progress(ProgressEvent(1, 'running', i, None, i, method='optimize'))\n"
+            "            time.sleep(.02)\n"
+            "        return 42\n"
+        )
+        if widgets:
+            messages = execute(
+                setup + "dashboard = NotebookInference(Demo(), method='optimize', iter=1000)\n"
+                "dashboard.show()\n"
+                "dashboard.start_button.click()\n"
+            )
+            assert any(m["msg_type"] == "comm_open" for m in messages)
+            assert any(
+                m["msg_type"] == "display_data"
+                and "application/vnd.jupyter.widget-view+json" in m["content"]["data"]
+                for m in messages
+            )
+            stop = "assert dashboard.state == 'running'\ndashboard.stop_button.click()\n"
+            wait = "    await dashboard.wait()\n"
+            finish = "assert dashboard.state == 'cancelled'\ndashboard.close()\n"
+        else:
+            execute(
+                setup
+                + "job = _Job(asyncio.get_running_loop(), Demo().optimize, {}, {'iter': 1000}, None, 2)\n"
+            )
+            stop = "assert not job.future.done()\njob.token.request()\n"
+            wait = "    await job.wait()\n"
+            finish = "assert job.future.done()\n"
+        # A second execution proves the first cell did not block on inference.
+        execute(
+            stop + "try:\n" + wait + "except InferenceCancelled:\n"
+            "    pass\n"
+            "else:\n"
+            "    raise AssertionError('Expected cancelled run')\n" + finish
+        )
+    finally:
+        if client is not None:
+            client.stop_channels()
+        if manager.has_kernel:
+            manager.shutdown_kernel(now=True)

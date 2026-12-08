@@ -419,3 +419,54 @@ Not yet verified locally:
   addition to analysis groups. It is not a storage-minimized format or an
   executable inference checkpoint. Model bundles require the frozen source
   snapshot and external callback registration where applicable.
+
+## Interactive notebook dashboard revision
+
+Baseline: `pystan2-2.2026.12.5-result-api.zip` (f124572). The notebook
+controller reuses the existing native service and its atomic cancellation
+callback; no C++ ABI change, sampler algorithm change, or mandatory dependency
+was introduced. The new optional widget code imports ipywidgets only when a
+controller is constructed. One worker call per dashboard executes inference,
+while the kernel event loop handles controls and refreshes the bounded monitor.
+
+Executed locally (Linux, Python 3.13.5, Ruff 0.17.6):
+
+- `python -m ruff format --check .`, `python -m ruff check .`: passed.
+- `python -m pytest -q -m 'not native' --disable-warnings`:
+  **118 passed, 31 skipped, 49 deselected** in 47.38 seconds.
+- The compiled native fixture verified a stop request from another thread,
+  pre-cancelled calls for every exposed inference service, recovery after
+  cancellation, completed-row trace extraction with thinning and stored warmup,
+  and warm-restart settings/results without modifying the original fit.
+- Headless dashboard controller tests verified button state, start/stop,
+  re-running with changed iteration limits, freezing and final refresh,
+  escaping errors, retaining the most recent successful result, close during
+  inference, and restricting widget mutation to the event-loop thread.
+- Background job tests verified that cancelling an asyncio waiter does not
+  cancel the native job, bounded trace retention, and progress publication.
+- A real Jupyter kernel executed a second cell while a background job was
+  active; that cell requested cancellation and awaited its successful exit
+  with `InferenceCancelled`. The existing Rich display-ID test also passed.
+
+Limitations and remaining CI validation:
+
+- ipywidgets is not installed locally. Installation/download attempts were
+  unsuccessful; three additional tests require the real package (controller
+  state, widget comms in a real kernel, and the MCMC warm-restart button).
+  Existing CI already installs ipywidgets, ipykernel and jupyter-client. The
+  actual JupyterLab browser frontend has not been tested; the headless stub
+  verifies controller logic, not the widget's rendered appearance.
+- The 49 real-Stan cases were deselected, including a new test that compares
+  the background job with synchronous sampling at identical seeds and tests
+  tuning reuse. The local compiled bridge remains the previous pybind11 3.0.1
+  build. Other optional skips remain from the preceding revision.
+- Stop is cooperative, not a hard kill. Compilation, model preparation and
+  long native operations can delay it. Only a verified native cancellation
+  message is translated into `InferenceCancelled`; other errors are preserved.
+  No incomplete draw buffer is returned as a valid fit.
+- More draws is a distinct warm restart with a fresh seed and no adaptation;
+  it is not exact continuation and does not append to the preceding fit.
+  Full native pause/resume, checkpoint restoration, optimizer/ELBO histories,
+  parallel optimizer/VI runs, and full partial fit recovery remain unimplemented.
+  The optional live trace copies published batches and only keeps a bounded
+  recent scalar history. It can add overhead compared with a passive monitor.
