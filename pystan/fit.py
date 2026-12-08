@@ -387,35 +387,17 @@ class StanFit(Result):
         return pd.DataFrame(raw, columns=[_legacy_name(n) for n in names], copy=False)
 
     def draws_xr(self, vars=None, *, inc_warmup=False, coords=None, dims=None):
-        import xarray as xr
+        """Legacy labeled chain/draw layout, including for approximate draws."""
+        from ._result_xarray import _dataset, _labels
 
         raw = self._slice(inc_warmup)
         variables = self._selected if vars is None else _names(vars)
-        return xr.Dataset(
-            {
-                n: (
-                    (
-                        "chain",
-                        "draw",
-                        *tuple(
-                            (dims or {}).get(
-                                n,
-                                [
-                                    f"{n}_dim_{i}"
-                                    for i in range(len(self._layout.variables[n].dims))
-                                ],
-                            )
-                        ),
-                    ),
-                    self._layout.variable(n, raw).swapaxes(0, 1),
-                )
-                for n in variables
-            },
-            coords={
-                **(coords or {}),
-                "chain": list(self.chain_ids),
-                "draw": np.arange(raw.shape[0]),
-            },
+        coords, dims = _labels(self, coords, dims)
+        return _dataset(
+            {name: self._layout.variable(name, raw).swapaxes(0, 1) for name in variables},
+            coords,
+            dims,
+            {"chain": np.asarray(self.chain_ids), "draw": np.arange(raw.shape[0])},
         )
 
     def to_numpy(self, *, inc_warmup=False, concat_chains=False, copy=False):
@@ -434,7 +416,9 @@ class StanFit(Result):
 
     @property
     def posterior(self):
-        """Primary labeled result."""
+        """Labeled posterior draws; not applicable to other output groups."""
+        if self._primary_group != "posterior":
+            raise AttributeError(f"{type(self).__name__} does not represent posterior draws")
         return self.to_xarray()
 
     @cached_property
@@ -650,7 +634,7 @@ class StanFit(Result):
 
     def __repr__(self):
         return (
-            f"StanFit(model={self.model_name!r}, chains={self.chains}, "
+            f"{type(self).__name__}(model={self.model_name!r}, chains={self.chains}, "
             f"draws={self.num_draws_sampling}, saved_warmup={self._warmup}, "
             f"variables={len(self._selected)})"
         )
@@ -755,6 +739,11 @@ class StanOptimization(Result):
             "converged": self.converged,
         }
 
+    @property
+    def optimum(self):
+        """Labeled optimized point estimate."""
+        return self.to_xarray()
+
     def to_datatree(self, *, coords=None, dims=None):
         """Return the optimum and separate optimization diagnostics."""
         from ._result_xarray import optimization_tree
@@ -781,6 +770,11 @@ class StanFixedParam(StanFit):
 
     _primary_group = "fixed_param"
 
+    @property
+    def simulations(self):
+        """Labeled fixed-parameter simulation output."""
+        return self.to_xarray()
+
 
 class StanVariational(StanFit):
     """Approximate ADVI draws and the reported variational center."""
@@ -798,3 +792,8 @@ class StanGeneratedQuantities(StanFit):
     """Generated quantities associated with an existing result."""
 
     _primary_group = "generated_quantities"
+
+    @property
+    def generated_quantities(self):
+        """Labeled generated output, in the source result's sample layout."""
+        return self.to_xarray()

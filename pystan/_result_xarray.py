@@ -52,6 +52,11 @@ def _attrs(fit):
         "inference_library": "stan",
         "inference_library_version": metadata["stan_version"],
         "inference_method": fit.method,
+        **{
+            key: metadata[key]
+            for key in ("model_fingerprint", "data_fingerprint")
+            if key in metadata
+        },
     }
 
 
@@ -162,6 +167,16 @@ def draw_tree(fit, *, coords=None, dims=None, save_warmup=True, **kwargs):
         result["profiling"] = profile
     for ds in result.values():
         ds.attrs.update(_attrs(fit))
+    if fit.method == "sample" or fit.method in _APPROXIMATE:
+        sampled = [
+            name
+            for name in getattr(fit, "_parameter_names", ())
+            if name in result[fit._primary_group].data_vars
+        ]
+        if sampled:
+            result[fit._primary_group].attrs["sampled_variables"] = sampled
+            if "warmup_posterior" in result:
+                result["warmup_posterior"].attrs["sampled_variables"] = sampled
     return xr.DataTree.from_dict({"/": xr.Dataset(attrs=_attrs(fit)), **result})
 
 

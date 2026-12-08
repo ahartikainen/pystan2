@@ -92,6 +92,10 @@ class _RichRenderer:
 
                 self.html = HTML
                 self.handle = display(HTML(self._render_html()), display_id=True)
+                if self.handle is None:
+                    raise RuntimeError(
+                        "rich-notebook requires an IPython display supporting display IDs"
+                    )
             else:
                 self.progress.start()
                 self.started = True
@@ -106,7 +110,12 @@ class _RichRenderer:
         # display ID is updated. This does not require the widgets extension.
         output = io.StringIO()
         console = Console(
-            file=output, record=True, force_terminal=True, color_system="truecolor", width=110
+            file=output,
+            record=True,
+            force_terminal=True,
+            force_jupyter=False,
+            color_system="truecolor",
+            width=110,
         )
         console.print(self.progress.get_renderable())
         return console.export_html(

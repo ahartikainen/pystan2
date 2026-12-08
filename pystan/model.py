@@ -429,6 +429,29 @@ class StanModel:
             external_functions=external_functions,
         )
 
+    def _record_result_provenance(self, fit):
+        """Record native model/data identities independently of result type."""
+        tuning = getattr(fit, "tuning", None)
+        if tuning is None:
+            model_fingerprint = _build._hash(
+                self.model_code,
+                getattr(self, "_cppcode", ""),
+                *(item for pair in sorted(getattr(self, "_headers", {}).items()) for item in pair),
+            )
+            data_fingerprint = _build._hash(json.dumps(fit.data, sort_keys=True, allow_nan=False))
+        else:
+            model_fingerprint, data_fingerprint = tuning.model_fingerprint, tuning.data_fingerprint
+        fit._result_fingerprints = {
+            "model_fingerprint": model_fingerprint,
+            "data_fingerprint": data_fingerprint,
+        }
+        fit._result_build_options = {
+            key: getattr(self, "_" + key)
+            for key in ("build_profile", "cpu_target", "derivatives", "services", "lto")
+            if hasattr(self, "_" + key)
+        }
+        return fit
+
     def get_cppcode(self):
         return self._cppcode
 
@@ -774,12 +797,14 @@ class StanModel:
         )._attach_library(library)
         fit.set_labels(coords=coords, dims=dims)
         fit._inference_settings = {
+            **control_options,
             "iter_warmup": warmup,
             "iter_sampling": samples,
             "thin": thin,
             "save_warmup": bool(save_warmup),
             "parallel_chains": workers,
             "threads_per_chain": threads_per_chain,
+            "init_radius": init_radius,
             "save_generated": bool(save_generated),
             "save_transformed": bool(save_transformed),
             "metric": None if fixed_param else metric_name,
@@ -802,7 +827,7 @@ class StanModel:
                 "metadata_seconds": metadata_seconds,
                 "chains": dict(zip(ids, timings, strict=True)),
             }
-        return fit
+        return self._record_result_provenance(fit)
 
     def mcmc(self, data=None, *, warmup=None, draws=None, **kwargs):
         """Alias for sample with optional concise iteration names."""
@@ -859,6 +884,8 @@ class StanModel:
         save_transformed = kwargs.pop("save_transformed", True)
         save_generated = kwargs.pop("save_generated", True)
         threads_per_chain = kwargs.pop("threads_per_chain", 1)
+        coords = kwargs.pop("coords", None)
+        dims = kwargs.pop("dims", None)
         kwargs.pop("check_hmc_diagnostics", None)
         if kwargs:
             raise NotImplementedError(f"Unsupported sampling arguments: {', '.join(kwargs)}")
@@ -889,6 +916,8 @@ class StanModel:
             on_draws=on_draws,
             refresh=refresh,
             profile=profile,
+            coords=coords,
+            dims=dims,
             save_transformed=save_transformed,
             save_generated=save_generated,
         )
@@ -1071,7 +1100,7 @@ class StanModel:
             "iter": iter,
         }
         fit._inference_settings["threads"] = _int(threads, "threads", 1)
-        return fit.set_labels(coords=coords, dims=dims)
+        return self._record_result_provenance(fit.set_labels(coords=coords, dims=dims))
 
     def optimizing(
         self,
@@ -1098,7 +1127,7 @@ class StanModel:
         )
 
     def _service_fit(self, result, method, *, drop_first=False):
-        raw, layout, _, data, seed, messages = result
+        raw, layout, metadata, data, seed, messages = result
         result_type = (
             StanVariational
             if method.startswith("advi_")
@@ -1116,6 +1145,8 @@ class StanModel:
             messages=[messages],
             method=method,
         )
+        param_layout, _ = _Layout.from_metadata(metadata, (), parameters_only=True)
+        fit._parameter_names = tuple(param_layout.variables)
         if drop_first:
             fit.variational_mean = {n: layout.variable(n, raw)[0, 0] for n in layout.variables}
         return fit._attach_library(self._library)
@@ -1181,7 +1212,7 @@ class StanModel:
             "eval_elbo": eval_elbo,
         }
         fit._inference_settings["threads"] = _int(threads, "threads", 1)
-        return fit.set_labels(coords=coords, dims=dims)
+        return self._record_result_provenance(fit.set_labels(coords=coords, dims=dims))
 
     def vi(self, data=None, *, draws=None, **kwargs):
         """Alias for variational with an optional concise draw count."""
@@ -1261,7 +1292,7 @@ class StanModel:
             "calculate_lp": bool(calculate_lp),
         }
         fit._inference_settings["threads"] = _int(threads, "threads", 1)
-        return fit.set_labels(coords=coords, dims=dims)
+        return self._record_result_provenance(fit.set_labels(coords=coords, dims=dims))
 
     def pathfinder(
         self,
@@ -1319,7 +1350,7 @@ class StanModel:
             "calculate_lp": bool(calculate_lp),
         }
         fit._inference_settings["threads"] = _int(threads, "threads", 1)
-        return fit.set_labels(coords=coords, dims=dims)
+        return self._record_result_provenance(fit.set_labels(coords=coords, dims=dims))
 
     def generate_quantities(self, data=None, *, previous_fit, seed=None):
         """Evaluate transformed parameters and generated quantities on existing draws."""
@@ -1351,9 +1382,13 @@ class StanModel:
             model_code=self.model_code,
             method="generate_quantities",
         )._attach_library(self._library)
-        fit._source_method = previous_fit.method
-        return fit.set_labels(
-            coords=getattr(previous_fit, "_coords", None), dims=getattr(previous_fit, "_dims", None)
+        fit._source_method = getattr(previous_fit, "_source_method", previous_fit.method)
+        fit._inference_settings = {"thin": previous_fit.metadata["settings"].get("thin", 1)}
+        return self._record_result_provenance(
+            fit.set_labels(
+                coords=getattr(previous_fit, "_coords", None),
+                dims=getattr(previous_fit, "_dims", None),
+            )
         )
 
     def __getstate__(self):

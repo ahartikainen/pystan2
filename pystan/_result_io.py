@@ -7,8 +7,10 @@ all native scalar columns, even hidden legacy selections and raw diagnostics.
 import base64
 import json
 import math
+import shutil
 import tempfile
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 
@@ -161,6 +163,8 @@ def archive_tree(fit):
             attrs={"pystan_schema_version": _SCHEMA},
         )
     )
+    tree[_ARCHIVE]["native_values"].encoding["_FillValue"] = None
+    tree[_ARCHIVE]["manifest"].encoding["_FillValue"] = None
     tree.attrs["pystan_result_schema"] = _SCHEMA
     return tree
 
@@ -252,8 +256,8 @@ def save_result(fit, path, *, format=None, engine="h5netcdf", zarr_format=3, ove
             if path.is_dir() != staging.is_dir():
                 raise ValueError("Existing destination has a different storage type")
             if path.is_dir():
-                backup = Path(temp) / "backup"
-                # Avoid replacing a destination that was not a PyStan Zarr store.
+                backup = path.with_name(f".{path.name}.backup-{uuid4().hex}")
+                # Do not replace an arbitrary unrelated directory.
                 if not ((path / ".zgroup").is_file() or (path / "zarr.json").is_file()):
                     raise ValueError("Refusing to overwrite a non-Zarr directory")
                 path.rename(backup)
@@ -262,6 +266,8 @@ def save_result(fit, path, *, format=None, engine="h5netcdf", zarr_format=3, ove
                 except BaseException:
                     backup.rename(path)
                     raise
+                else:
+                    shutil.rmtree(backup)
             else:
                 staging.replace(path)
         else:

@@ -364,3 +364,58 @@ has been measured for this revision. The benchmark separates profiled and
 unprofiled runs; reverse-mode sweep, tree construction, and metric
 adaptation are not independently timed. OpenCL, shared model contexts,
 model-specific service instantiation, PGO, and PosteriorDB remain future work.
+
+## Result API and notebook progress revision
+
+Baseline: `pystan2-2.2026.12.5-sampling-performance.zip`. No Stan C++ service
+algorithm or native ABI changes were made. The core dependency list remains
+NumPy, filelock and platformdirs. New result types retain legacy `StanFit`
+accessors, while modern labeled exports distinguish posterior samples,
+approximate samples, optimized points, fixed simulation and generated output.
+
+Executed locally (Linux x86-64, Python 3.13.5, NumPy 2.3.5, xarray 2026.4.0,
+Rich 15.0.0, IPython 9.14.0, ipykernel 7.2.0, Ruff 0.17.6):
+
+- `python -m ruff format --check .` and `python -m ruff check .`: passed.
+- Compiled `cpp/bindings.cpp` with GCC against the locally available pybind11
+  3.0.1 headers bundled with PyTorch (not the pinned 3.1.0 package).
+- `python -m pytest -q -m 'not native' --disable-warnings`:
+  **110 passed, 28 skipped, 48 deselected**, 46.08 seconds.
+- In-memory archive round trips passed for all eight tested result classes,
+  including legacy StanFit, hidden columns, non-affine matrix ordering,
+  zero-length variables, float64 bit-pattern comparisons, metadata,
+  coordinate labels, dense tuning and profiling.
+- Direct labeled conversions succeeded with imports of ArviZ and arviz-base
+  deliberately blocked. Existing current-ArviZ analysis interoperability test
+  also passed using the installed ArviZ 1.1.0 (not the CI-pinned 1.3+).
+- Real IPython/Jupyter kernel test passed: exactly one HTML `display_data`
+  message and two `update_display_data` messages with the same display ID.
+  The actual kernel exposed a redundant-output bug which was fixed by forcing
+  the Rich HTML export console's `force_jupyter=False`. Terminal and simulated
+  display-handle tests also passed.
+- Compiled native fixture tests passed for MCMC/VI aliases, method-specific
+  result types, non-MCMC progress events and the requested thread budget.
+- Model source-bundle tests passed, including retention of build profile,
+  service mode and LTO settings.
+
+Not yet verified locally:
+
+- All 24 physical storage round-trip cases (eight result types, NetCDF, Zarr
+  v2 and Zarr v3) were skipped because h5netcdf and Zarr could not be installed
+  in the offline environment. The existing ArviZ NetCDF test was also skipped;
+  the remaining skips are optional Eigen fixtures and the legacy ArviZ test.
+  CI explicitly installs the storage libraries and runs the disk tests.
+- The 48 real-Stan tests were deselected because the pinned Stan source tree
+  was unavailable; existing optimize and ADVI tests now exercise the new
+  progress, thread and result interfaces, including a real optimization
+  NetCDF round trip in CI.
+- JupyterLab browser rendering and native `rich-widget` rendering with
+  ipywidgets are not locally verified (ipywidgets is absent). The successful
+  kernel protocol test verifies the HTML display-ID mode, not frontend widgets.
+- Exact continuation, persistent native checkpoints, multiple independent
+  optimization/VI runs, optimizer and ELBO histories, streaming disk output,
+  CmdStan CSV and PyStan3 compatibility adapters remain future work.
+- The lossless result archive deliberately duplicates the raw draw buffer in
+  addition to analysis groups. It is not a storage-minimized format or an
+  executable inference checkpoint. Model bundles require the frozen source
+  snapshot and external callback registration where applicable.

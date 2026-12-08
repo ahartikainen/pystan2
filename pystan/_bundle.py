@@ -174,7 +174,12 @@ def _validate_build_options(options):
         raise ValueError("Invalid saved build profile")
     if "cpu_target" in options and options["cpu_target"] not in {"portable", "native", "avx2"}:
         raise ValueError("Invalid saved CPU target")
-    if "services" in options and options["services"] not in {"all", "nuts", "lazy"}:
+    if "services" in options and options["services"] not in {
+        "all",
+        "lazy",
+        "density",
+        *_build._SERVICE_GROUPS,
+    }:
         raise ValueError("Invalid saved service mode")
     if "lto" in options and not isinstance(options["lto"], bool):
         raise ValueError("Invalid saved LTO setting")

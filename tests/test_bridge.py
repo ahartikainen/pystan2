@@ -428,3 +428,30 @@ def test_tuning_roundtrip(fake_model, tmp_path, metric):
         fake_model.sample(chains=1, iter_warmup=0, iter_sampling=2, tuning=restored)
     with pytest.raises(ValueError, match="combined"):
         fake_model.sample(chains=2, iter_warmup=0, iter_sampling=2, tuning=restored, step_size=0.1)
+
+
+@pytest.mark.bridge
+def test_modern_results_and_service_progress(fake_model):
+    from pystan import StanMCMC, StanOptimization, StanVariational
+
+    events = []
+    fit = fake_model.mcmc(chains=1, warmup=0, draws=3, progress=events.append)
+    assert isinstance(fit, StanMCMC)
+    assert events[-1].phase == "done"
+    assert events[-1].method == "sample"
+    assert fit.to_dict()["x"].shape == (3, 1)
+    with pytest.raises(TypeError):
+        fake_model.mcmc(warmup=0, iter_warmup=0)
+    events.clear()
+    opt = fake_model.optimize(threads=2, progress=events.append)
+    assert isinstance(opt, StanOptimization)
+    assert opt.metadata["settings"]["threads"] == 2
+    assert events[0].method == "optimize"
+    assert events[-1].phase == "done"
+    assert events[-1].total is None
+    events.clear()
+    vi = fake_model.vi(draws=5, threads=2, progress=events.append)
+    assert isinstance(vi, StanVariational)
+    assert events[-1].method == "variational"
+    assert events[-1].saved == 6  # Stan writes the variational center first.
+    assert vi.to_xarray().x.shape == (5,)

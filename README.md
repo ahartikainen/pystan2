@@ -6,7 +6,7 @@ This is an experimental, source-level replacement of the older PyStan 2 developm
 repository. It retains a small PyStan 2-style Python interface while replacing the
 Cython model extensions, bundled historical Stan tree, distutils builds and in-package
 statistical analysis with a native in-process bridge, pinned modern Stan sources and
-ArviZ. The original PyStan project and Stan contributors deserve credit for the
+direct xarray-compatible results. The original PyStan project and Stan contributors deserve credit for the
 interface and underlying inference algorithms. See [LICENSE](LICENSE).
 
 **Status:** real Stan 2.40.0 compilation and eight of nine native tests passed on
@@ -26,7 +26,7 @@ not a validated inference engine. See [VALIDATION.md](VALIDATION.md).
 | Python native binding | pybind11 3.1.0, CMake 3.24+, scikit-build-core |
 | Model toolchain | C++17; GNU Make + GCC/Clang on Unix, native clang-cl/MSVC on Windows |
 | Draw storage | NumPy 2, native float64, Fortran-order |
-| Analysis | ArviZ 1.3+ / arviz-base 1.3.1+; optional legacy ArviZ 0.x |
+| Labeled results | Optional xarray; optional ArviZ interoperability, not required |
 
 Inspired by httpstan's reuse of model-independent compilation units and CmdStanPy's
 in-memory draw access interface, but without an HTTP server or per-chain CmdStan
@@ -63,7 +63,7 @@ Use a new virtual environment. This project has the same distribution/import nam
 as official PyStan, so do not install them together.
 
 ```sh
-python -m pip install -e ".[analysis,test]"
+python -m pip install -e ".[analysis,test,interop]"
 python -m pystan install --jobs 2
 ```
 
@@ -126,7 +126,7 @@ For an existing portable compiler, from the repository root in cmd.exe:
 set "PYSTAN_WINDOWS_PROFILE=portable-clang-cl"
 set "PYSTAN_STAN_HOME=C:\stan\cmdstan-2.40.0"
 python -m pip install ninja
-python pystan\_toolchain.py --profile portable-clang-cl -- python -m pip install -e ".[analysis,test]"
+python pystan\_toolchain.py --profile portable-clang-cl -- python -m pip install -e ".[analysis,test,interop]"
 python -m pystan install --jobs 4
 ```
 
@@ -253,7 +253,7 @@ or selecting noncontiguous columns can allocate. All rectangular scalar/vector/m
 array outputs are represented as float64; the conversion layer can cast selected
 variables via `dtypes`. Complex and tuple outputs are explicitly unsupported.
 
-### ArviZ (recommended)
+### Labeled results and optional ArviZ analysis
 
 ```python
 import arviz as az
@@ -267,12 +267,13 @@ idata = fit.to_datatree(
 print(az.summary(idata))
 ```
 
-The DataTree uses `arviz_base.from_dict` with named groups including `posterior`,
-`sample_stats`, `log_likelihood`, `posterior_predictive`, `predictions`, observed
-and constant data. Use `save_warmup=True` both when sampling and converting if
-warmup groups are needed. `log_likelihood` maps the target group variable name to
-a Stan output variable name. `log_lik` is detected by default; pass `False` to
-keep it in the posterior. All MCMC analysis and visualization belongs in ArviZ.
+The DataTree is constructed directly with xarray (no ArviZ import) and named
+inference groups. Stored warmup is exported by default; pass `save_warmup=False`
+to omit it from an analysis tree. `log_likelihood` maps the target group variable
+name to a Stan output variable name. Explicit mappings are recommended: the
+modern converter does not automatically classify `log_lik` or predictions by
+name. Pass `log_likelihood=True` to opt into the old `log_lik` convention.
+ArviZ is an optional analysis consumer.
 ArviZ 1.x does not currently implement direct `az.from_pystan(fit)` dispatch.
 Keep the PyStan 2.x API for sampling and extraction, but use the explicit
 DataTree conversion for current ArviZ. No monkey-patching of ArviZ is needed.
@@ -284,7 +285,7 @@ with az.from_netcdf("fit.nc", engine="h5netcdf") as restored:
     print(az.summary(restored, var_names=["mu"]))
 ```
 
-The `analysis` extra includes a NetCDF backend. CI verifies the round trip of
+The `analysis` extra includes a NetCDF backend; install `interop` for optional ArviZ tests. CI verifies the round trip of
 posterior, statistics, log likelihood, predictive/observed data and warmup groups.
 ArviZ 0.x is optional; the `to_inference_data` adapter and lazy `sim` shim are
 best-effort compatibility for old consumers, not the primary analysis API.
@@ -1043,7 +1044,7 @@ Neither option automatically reduces warmup or claims a speedup.
 ### Sampling benchmark
 
 ```sh
-python -m pip install -e ".[analysis]"
+python -m pip install -e ".[analysis,interop]"
 python -m benchmarks.sampling --output sampling.json
 ```
 
@@ -1066,3 +1067,142 @@ git push origin HEAD:refs/heads/benchmark/windows/sampling/run-01
 
 The corresponding artifact is `paired-Windows-sampling.zip`. Actual real-Stan
 performance remains to be measured with this revision.
+
+
+## Method-specific results and persistence
+
+The common result API is deliberately independent of ArviZ. `StanMCMC`,
+`StanFixedParam`, `StanVariational`, `StanLaplace`, `StanPathfinder`, and
+`StanGeneratedQuantities` are distinct draw-result classes that retain the
+legacy `StanFit` interface. `StanOptimization` represents a single optimized
+point. All are available from `pystan` and `pystan.results`.
+
+```python
+fit = model.mcmc(
+    data=data,
+    chains=4,
+    warmup=1000,
+    draws=2000,
+    coords={"element": ["Fe", "Cu"]},
+    dims={"beta": ["element"]},
+    save_warmup=True,
+    progress="rich",
+)
+fit.variable("beta")  # (draw, chain, ...) read-only where possible
+fit.to_dict()  # structured variables, no permutation
+fit.to_numpy()  # scalar column buffer, including native diagnostics
+fit.to_pandas()  # chain-major scalar table
+fit.to_xarray()  # primary Dataset (chain, draw, ...)
+fit.to_datatree()  # complete labeled analysis tree
+fit.metadata  # inference/build provenance and settings
+fit.diagnostics  # retained native diagnostics
+fit.profile  # timings if available
+```
+
+`mcmc` aliases `sample`; `vi` aliases `variational`. The short `warmup`,
+`draws` names on the aliases cannot be combined with their long spellings.
+`set_labels(coords=..., dims=...)` and `set_groups(...)` retain explicit
+labels and analysis grouping selections for future exports and saved fits.
+Groups such as `posterior_predictive`, `log_likelihood`, `observed_data` and
+`constant_data` are opt-in. Coordinates for chain/draw/sample are owned by the
+inference result. Labeled export rejects conflicting variable/dimension names;
+use explicit `dims` to resolve these. DataTree exports include all saved warmup
+by default. Use legacy `draws_xr()` if a chain/draw layout is needed for an
+approximation; the modern ADVI, Laplace and Pathfinder outputs have a `sample`
+dimension. Optimization has no artificial sampling axes. Fixed-parameter
+output uses `fixed_param`, not `posterior`, because it need not represent a
+posterior or prior. Generated-quantity results retain the source's sampling
+axes in their `generated_quantities` group.
+
+```python
+opt = model.optimize(data, threads=2, progress="rich")
+opt.to_xarray()  # optimum, no chain/draw dimensions
+opt.to_datatree()  # optimum and optimization_stats
+vi = model.vi(data, draws=2000, threads=2, progress="rich")
+vi.to_xarray()  # approximate samples, not Markov chains
+vi.to_datatree()  # includes reported variational_center
+```
+
+The reported ADVI center is not necessarily the constrained posterior mean.
+ArviZ statistical diagnostics such as R-hat must not be interpreted as MCMC
+diagnostics for these approximate samples. Existing native services still run
+to completion; multi-run optimization/VI, intermediate parameter and ELBO
+history capture, native sessions, exact continuation and checkpoints are
+separate future work.
+
+### Saving and loading
+
+Install only the optional dependencies you need:
+
+```sh
+python -m pip install -e ".[xarray,netcdf,zarr,pandas]"
+```
+
+```python
+import pystan
+
+model.save("model.zip")  # trusted portable source bundle
+restored_model = pystan.load_model("model.zip")
+fit.to_netcdf("fit.nc")  # grouped NetCDF4 via h5netcdf
+fit.to_zarr("fit-v2.zarr", zarr_format=2)
+fit.to_zarr("fit-v3.zarr", zarr_format=3)
+restored = pystan.load_fit("fit.nc")
+restored = pystan.load_fit("fit-v3.zarr")
+```
+
+`save` selects NetCDF or Zarr by suffix. The model ZIP now retains its build
+profile, CPU target, service mode and LTO option alongside the existing
+source/includes and derivative settings. Override host-specific settings when
+loading on a different machine. Native function pointers still need registration.
+
+A result archive contains both ordinary labeled analysis groups and a private
+`pystan_archive` group with the complete original float64 scalar-column buffer
+and a versioned UTF-8 metadata manifest. This guarantees reconstruction of
+hidden legacy-selected variables, native diagnostic columns, parameter ordering,
+coordinates, messages, tuning and metadata without pickles or a compiled model.
+**Storage trade-off:** the archive duplicates model draw values in the analysis
+and native groups, so it can require roughly twice the uncompressed draw storage.
+For analysis-only output, use `fit.to_datatree().to_netcdf(...)` or
+`.to_zarr(...)` directly; such files do not reconstruct a PyStan result class.
+Editing the labeled groups in a result archive does not alter its canonical
+native buffer. Archived models/fits are separate objects, not a native RNG or
+optimizer checkpoint. `load_fit` eagerly loads the native buffer; it does not
+execute model source. Unsupported metadata types are rejected, not pickled.
+Results do not contain registered external callback addresses. Overwriting is
+opt-in, and output is staged on the destination filesystem before replacement.
+NetCDF/Zarr storage backends are optional. Zarr v2 and v3 are written using a
+compatible Zarr 3 Python library, with non-consolidated metadata.
+
+### Progress in JupyterLab and terminals
+
+```sh
+python -m pip install -e ".[rich,notebook]"
+```
+
+- `progress="rich"`: Rich terminal display; automatically chooses a single
+  updating HTML display in an IPython/Jupyter kernel.
+- `progress="rich-notebook"`: explicitly use Rich-rendered HTML with one
+  IPython display ID; no ipywidgets frontend is needed for this mode.
+- `progress="rich-widget"`: use Rich Live's native ipywidgets Output widget
+  with explicit refreshes. The notebook and widget manager must be installed.
+- `progress="notebook"`: tqdm's widget renderer; `"auto"`, `"tqdm"`,
+  `"console"`, `"html"`, `"plain"`, `"logging"`, a callback, and `False`
+  are also supported.
+
+Native workers never call the Python display functions. The caller polls
+native counters, reads only complete published rows and refreshes the display.
+The MCMC metrics `last_saved_acceptance`, `last_saved_leapfrog` and
+`saved_divergences` refer **only to saved rows**, including stored warmup; these
+are not all-iteration or posterior-only diagnostics when thinning is active.
+Non-MCMC services support a `threads` budget and indeterminate progress with
+native interrupt counts and saved row counts; they do not expose reliable
+optimizer iteration percentages or ELBO histories yet. ADVI's saved row count
+includes the reported variational center. No pause/continue controls are
+implemented. The HTML renderer is tested using real Jupyter kernel display
+messages; actual notebook frontend rendering and the optional widget frontend
+remain separate validation tasks.
+
+CmdStan CSV import/export, PyStan3 adapters, parallel restart collections,
+method-specific intermediate histories, disk-backed streaming, and native
+session/checkpoint restoration remain planned. The result interfaces in this
+revision are their shared foundation, not a claim that those features exist.

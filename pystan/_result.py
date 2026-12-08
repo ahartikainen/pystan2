@@ -2,6 +2,8 @@
 
 from copy import deepcopy
 
+import numpy as np
+
 
 class Result:
     """Common result protocol; optional libraries are imported on demand."""
@@ -13,6 +15,13 @@ class Result:
 
         if hasattr(self, "_provenance"):
             return deepcopy(self._provenance)
+        tuning = getattr(self, "tuning", None)
+        fingerprints = getattr(self, "_result_fingerprints", {})
+        if not fingerprints and tuning is not None:
+            fingerprints = {
+                "model_fingerprint": tuning.model_fingerprint,
+                "data_fingerprint": tuning.data_fingerprint,
+            }
         return deepcopy(
             {
                 "method": self.method,
@@ -22,6 +31,8 @@ class Result:
                 "stan_version": STAN_VERSION,
                 "stan_math_version": MATH_VERSION,
                 "settings": getattr(self, "_inference_settings", {}),
+                **fingerprints,
+                "build_options": getattr(self, "_result_build_options", {}),
             }
         )
 
@@ -35,8 +46,19 @@ class Result:
         dims : mapping, optional
             Variable names mapped to their nonsampling dimension names.
         """
-        self._coords = deepcopy(dict(coords or {}))
-        self._dims = deepcopy(dict(dims or {}))
+        labels = {name: np.array(values, copy=True) for name, values in (coords or {}).items()}
+        # Pandas string indexes can arrive as object arrays. Normalize only
+        # homogeneous strings; arbitrary objects are not portable metadata.
+        for name, values in labels.items():
+            if values.dtype.kind == "O" and all(isinstance(v, str) for v in values.flat):
+                labels[name] = values.astype(str)
+        if any(values.ndim != 1 for values in labels.values()):
+            raise ValueError("Coordinates must be one-dimensional")
+        self._coords = labels
+        self._dims = {
+            name: [axes] if isinstance(axes, str) else list(axes)
+            for name, axes in (dims or {}).items()
+        }
         return self
 
     def set_groups(self, **groups):

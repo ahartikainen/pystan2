@@ -5,7 +5,7 @@ import os
 import numpy as np
 import pytest
 
-from pystan import StanModel, _build
+from pystan import StanModel, StanOptimization, StanVariational, _build, load_fit
 
 pytestmark = [
     pytest.mark.native,
@@ -90,11 +90,22 @@ def test_fixed(models):
     np.testing.assert_array_equal(fit.stan_variable("a"), target)
 
 
-def test_optimize(models):
+def test_optimize(models, tmp_path):
     model, _ = models
-    output = model.optimize(data={"N": 3, "y": [1.0, 1.0, 1.0]}, seed=2)
+    events = []
+    output = model.optimize(
+        data={"N": 3, "y": [1.0, 1.0, 1.0]}, seed=2, threads=2, progress=events.append
+    )
+    assert isinstance(output, StanOptimization)
     assert output["par"]["mu"] == pytest.approx(0.75, abs=1e-5)
     assert np.isfinite(output["value"])
+    assert events[-1].phase == "done" and events[-1].total is None
+    assert output.to_xarray().mu.ndim == 0
+    path = output.to_netcdf(tmp_path / "optimization.nc")
+    restored = load_fit(path)
+    assert isinstance(restored, StanOptimization)
+    np.testing.assert_array_equal(restored.to_numpy(), output.to_numpy())
+    assert restored.metadata == output.metadata
 
 
 def test_arviz_native_file(models, tmp_path):
@@ -175,9 +186,18 @@ def test_laplace(models):
 @pytest.mark.parametrize("algorithm", ["meanfield", "fullrank"])
 def test_native_advi(models, algorithm):
     model, _ = models
-    fit = model.variational(
-        {"N": 3, "y": [1.0, 1.0, 1.0]}, algorithm=algorithm, iter=1000, output_samples=50, seed=11
+    events = []
+    fit = model.vi(
+        {"N": 3, "y": [1.0, 1.0, 1.0]},
+        algorithm=algorithm,
+        iter=1000,
+        draws=50,
+        seed=11,
+        threads=2,
+        progress=events.append,
     )
+    assert isinstance(fit, StanVariational)
+    assert events[-1].saved == 51 and events[-1].phase == "done"
     assert fit.draws().shape == (50, 1, 7)
     assert np.isfinite(fit.stan_variable("mu")).all()
     assert fit.to_datatree().posterior.mu.shape == (50,)

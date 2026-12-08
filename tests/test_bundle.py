@@ -69,13 +69,18 @@ def test_translation_cache_and_load(tmp_path, monkeypatch):
     inc = tmp_path / "body.stan"
     inc.write_text("parameters { real x; }", encoding="utf-8")
     source.write_text('#include "body.stan"\nmodel { x ~ normal(0, 1); }', encoding="utf-8")
-    model = StanModel(file=source, stan_home=root)
+    model = StanModel(
+        file=source, stan_home=root, build_profile="balanced", services="lazy", lto=True
+    )
     bundle = model.save(tmp_path / "saved.zip")
     source.unlink()
     inc.unlink()
     restored = StanModel.load(bundle, stan_home=root)
     assert restored.model_code == model.model_code
     assert restored.get_cppcode() == model.get_cppcode()
+    assert restored._build_profile == "balanced"
+    assert restored._services == "lazy"
+    assert restored._lto is True
     assert len(calls) == 1
     assert model.build_info["translation"]["translation_cache_hit"] is False
     assert restored.build_info["translation"]["translation_cache_hit"] is True
