@@ -555,3 +555,42 @@ def test_widget_warm_restart_button(fake_model):
             dashboard.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.bridge
+@pytest.mark.parametrize("algorithm", ["LBFGS", "BFGS", "Newton"])
+def test_optimizer_history(fake_model, algorithm):
+    fit = fake_model.optimize(algorithm=algorithm, iter=10, save_history=True, seed=3)
+    plain = fake_model.optimize(algorithm=algorithm, iter=10, seed=3)
+    assert plain.history is None
+    assert fit.history_array.shape == (3, 3)
+    assert fit.history_columns == fit.column_names
+    assert not fit.history_array.flags.writeable
+    np.testing.assert_array_equal(fit.history_array[-1], plain.to_numpy())
+    np.testing.assert_array_equal(fit.history.x, fit.history_array[:, -1])
+    assert fit.history.iteration.values.tolist() == [0, 1, 2]
+    assert fit.metadata["settings"]["save_history"] is True
+    assert "optimization_history" in fit.to_datatree().children
+
+
+@pytest.mark.bridge
+@pytest.mark.parametrize("algorithm", ["meanfield", "fullrank"])
+def test_advi_history(fake_model, algorithm):
+    fit = fake_model.vi(algorithm=algorithm, iter=21, eval_elbo=10, draws=5, seed=3)
+    plain = fake_model.vi(
+        algorithm=algorithm, iter=21, eval_elbo=10, draws=5, seed=3, save_history=False
+    )
+    assert plain.history_array is None
+    np.testing.assert_array_equal(fit.draws(), plain.draws())
+    assert fit.history_array.shape == (2, 3)
+    assert not fit.history_array.flags.writeable
+    assert fit.history.iteration.values.tolist() == [10, 20]
+    assert fit.history.elbo.values[0] == -1.234567890123 / 10
+    assert "variational_history" in fit.to_datatree().children
+    empty = fake_model.vi(algorithm=algorithm, iter=3, eval_elbo=10, draws=2)
+    assert empty.history_array.shape == (0, 3)
+    assert empty.history.sizes["iteration"] == 0
+    from pystan._result_io import archive_tree, from_archive_tree
+
+    restored = from_archive_tree(archive_tree(empty))
+    assert restored.history_array.shape == (0, 3)

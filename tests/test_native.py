@@ -710,3 +710,39 @@ def test_background_native_inference(models):
         np.testing.assert_array_equal(second.inverse_metric, fit.inverse_metric)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("algorithm", ["LBFGS", "BFGS", "Newton"])
+def test_native_optimizer_history(models, algorithm):
+    model, _ = models
+    data = {"N": 3, "y": [1.0, 1.0, 1.0]}
+    kwargs = dict(data=data, algorithm=algorithm, seed=11, jacobian=True, iter=30)
+    fit = model.optimize(**kwargs, save_history=True)
+    plain = model.optimize(**kwargs)
+    assert 2 <= len(fit.history_array) <= 31
+    np.testing.assert_array_equal(fit.history_array[-1], fit.to_numpy())
+    np.testing.assert_array_equal(fit.to_numpy(), plain.to_numpy())
+    assert fit.history.mu.isel(iteration=-1).item() == fit.variable("mu")
+    assert fit.history.lp__.isel(iteration=-1).item() == fit.lp
+
+
+@pytest.mark.parametrize("algorithm", ["meanfield", "fullrank"])
+def test_native_advi_history(models, algorithm):
+    model, _ = models
+    kwargs = dict(
+        data={"N": 3, "y": [1.0, 1.0, 1.0]},
+        algorithm=algorithm,
+        iter=60,
+        eval_elbo=10,
+        adapt_engaged=False,
+        draws=10,
+        seed=11,
+    )
+    fit = model.vi(**kwargs)
+    plain = model.vi(**kwargs, save_history=False)
+    assert 1 <= len(fit.history_array) <= 6
+    np.testing.assert_array_equal(
+        fit.history.iteration, np.arange(1, len(fit.history_array) + 1) * 10
+    )
+    assert np.isfinite(fit.history.elbo).all()
+    np.testing.assert_array_equal(fit.draws(), plain.draws())

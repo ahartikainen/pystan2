@@ -43,6 +43,28 @@ struct Progress {
   }
 };
 
+// Only the native service thread writes this sink. No Python calls or C++
+// allocations owned by the model plugin escape across the ABI.
+struct History {
+  size_t width = 0, max_rows = 0, count = 0;
+  std::vector<double> values;
+  static int append(void* arg, const double* row, size_t n) noexcept {
+    auto& h = *static_cast<History*>(arg);
+    if (!row || n != h.width || h.count >= h.max_rows) return 1;
+    try {
+      h.values.insert(h.values.end(), row, row+n);
+      ++h.count;
+      return 0;
+    } catch (...) { return 1; }
+  }
+  py::array_t<double> array() const {
+    py::array_t<double> out(py::array::ShapeContainer{
+        static_cast<py::ssize_t>(count), static_cast<py::ssize_t>(width)});
+    if (!values.empty()) std::copy(values.begin(), values.end(), out.mutable_data());
+    return out;
+  }
+};
+
 using Model = std::unique_ptr<void, decltype(&ps_destroy)>;
 using Vector = py::array_t<double, py::array::c_style | py::array::forcecast>;
 
@@ -407,6 +429,25 @@ class Library {
       selected.reserve(cols);
       for (auto item : seq) selected.push_back(item.cast<size_t>());
     }
+    History history;
+    const bool save_history = settings.contains("save_history") && settings["save_history"].cast<bool>();
+    if (save_history) {
+      if (o.algorithm >= 2 && o.algorithm <= 4) {
+        if (rows != 1 || !selected.empty() || o.samples < 1)
+          throw py::value_error("Optimizer history requires a complete point output and positive iteration limit");
+        history.width = cols;
+        history.max_rows = static_cast<size_t>(o.samples) + 1;
+      } else if (o.algorithm == 5 || o.algorithm == 6) {
+        if (o.iterations < 1 || o.eval_elbo < 1)
+          throw py::value_error("ADVI history requires positive iteration and ELBO evaluation limits");
+        history.width = 3;
+        history.max_rows = static_cast<size_t>(o.iterations / o.eval_elbo);
+      } else {
+        throw py::value_error("History capture is not supported by this service");
+      }
+      o.history = &History::append;
+      o.history_arg = &history;
+    }
     std::array<char, 65536> error{};
     int code;
     std::string adaptation;
@@ -448,8 +489,9 @@ class Library {
       if (code == 0) adaptation = adaptation_(m.get());
     }
     if (code != 0) throw std::runtime_error("Stan service failed (" + std::to_string(code) + "): " + error.data());
-    if (profile || return_tuning) {
+    if (profile || return_tuning || save_history) {
       py::dict result;
+      if (save_history) result["history"] = history.array();
       if (profile) {
 #define PS_TIME(x) result[#x] = timing.x
       PS_TIME(construction_seconds); PS_TIME(service_seconds); PS_TIME(initialization_seconds);

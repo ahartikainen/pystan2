@@ -470,3 +470,41 @@ Limitations and remaining CI validation:
   parallel optimizer/VI runs, and full partial fit recovery remain unimplemented.
   The optional live trace copies published batches and only keeps a bounded
   recent scalar history. It can add overhead compared with a passive monitor.
+
+## Native optimizer and ADVI history capture (2026-12-08)
+
+Base: recovered `pystan2-2.2026.12.5-ipywidgets-dashboard.zip` (archive commit
+`1416e2bf9c0e65fc7c8e39fa05cb8f6cdf268636`).
+
+- Private plugin ABI 11 adds an optional numerical history sink; the shared
+  service cache hashes the changed ABI header and source files. Rebuild the
+  Python extension and model libraries when updating from ABI 10.
+- Optimizers opt in to native `save_iterations` rows; ADVI captures the
+  diagnostic writer's iteration, elapsed time and ELBO by default. Rows are
+  retained separately from the optimum or approximate posterior draws. No
+  rounded text parsing or extra ELBO evaluations are used.
+- The bridge was compiled locally with GCC, CPython 3.13 and the available
+  pybind11 3.0.1 headers (not the pinned 3.1.0); the synthetic native plugin
+  was built using the changed ABI. It verifies history transport and output
+  schemas, not Stan's numerical algorithms.
+- Ruff 0.17.6 `format --check` and `check`: passed.
+- `python -m pytest -q -m 'not native' --disable-warnings`: **131 passed,
+  31 skipped, 54 deselected**. This includes actual bridge/fixture calls for
+  all three optimizer names and both ADVI names, raw float64 history values,
+  empty ADVI history, labeled history, disabled capture, archive reconstruction,
+  and backward reading of schema-1 result archives. In-memory history storage
+  and restoration preserve the native float64 bits in the test fixtures.
+- New native Stan tests compare deterministic optimization output with and
+  without history and ADVI draws with and without history. They are **not
+  executed here**: the pinned Stan/Math build tree is unavailable. The
+  actual Stan service source changes therefore still need native CI on Linux,
+  macOS and Windows. NetCDF/Zarr disk round trips (including the new histories)
+  remain unexecuted here because h5netcdf and zarr are not installed; the
+  in-memory xarray DataTree round trips passed. ipywidgets is also unavailable.
+- Capture is not live monitoring or an optimizer checkpoint. Opting in to
+  optimizer iteration output can evaluate additional generated quantities,
+  consume output RNG, and increase runtime and memory; the final generated
+  quantities may differ from a final-only run. ADVI diagnostics do not include
+  internal variational parameter/gradient trajectories. Pathfinder, Laplace
+  Hessian records, live history streaming and exact continuation are still
+  separate tasks. No WASM implementation or browser validation is included.

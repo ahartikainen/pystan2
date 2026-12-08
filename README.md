@@ -373,8 +373,9 @@ gq = model.generate_quantities(data, previous_fit=vi, seed=42)
 ```
 
 Optimization supports LBFGS, BFGS and Newton, including Jacobian adjustment and
-termination codes. Only the final point is stored; optimizer convergence must
-be checked by the caller. Stan's convergence tolerances apply to objective,
+termination codes. By default only the final point is stored; opt in with
+`save_history=True` to retain the native iteration rows. Optimizer convergence
+must be checked by the caller. Stan's convergence tolerances apply to objective,
 gradient and step changes, not a guaranteed absolute error in every parameter.
 LBFGS and BFGS expose their tolerance settings; Newton uses Stan's own stopping rule. Native ADVI supports meanfield and fullrank and
 separates the initial variational-mean row from approximate posterior draws.
@@ -1115,20 +1116,51 @@ posterior or prior. Generated-quantity results retain the source's sampling
 axes in their `generated_quantities` group.
 
 ```python
-opt = model.optimize(data, threads=2, progress="rich")
+opt = model.optimize(data, threads=2, progress="rich", save_history=True)
 opt.to_xarray()  # optimum, no chain/draw dimensions
-opt.to_datatree()  # optimum and optimization_stats
-vi = model.vi(data, draws=2000, threads=2, progress="rich")
+opt.to_datatree()  # optimum, optimization_stats, optimization_history
+opt.history.lp__.plot()  # native log objective at saved optimizer states
+opt.history_array  # (saved states, native scalar columns), NumPy float64
+opt.history_columns  # column names, in native order
+vi = model.vi(data, draws=2000, threads=2, progress="rich", eval_elbo=10)
 vi.to_xarray()  # approximate samples, not Markov chains
-vi.to_datatree()  # includes reported variational_center
+vi.to_datatree()  # includes variational_center and variational_history
+vi.history.elbo.plot()  # actual evaluation iteration coordinates
+vi.history_array  # (ELBO evaluations, 3): iteration, elapsed_seconds, elbo
 ```
 
 The reported ADVI center is not necessarily the constrained posterior mean.
 ArviZ statistical diagnostics such as R-hat must not be interpreted as MCMC
 diagnostics for these approximate samples. Existing native services still run
-to completion; multi-run optimization/VI, intermediate parameter and ELBO
-history capture, native sessions, exact continuation and checkpoints are
-separate future work.
+to completion; multi-run optimization/VI, live optimizer/ELBO plots, native
+sessions, exact continuation and checkpoints are separate future work.
+
+### Native inference histories
+
+LBFGS, BFGS and Newton use Stan's `save_iterations` service option when
+`save_history=True`. `optimization_history` contains the initial state, each
+emitted optimizer state, the objective (`lp__`), the raw termination code
+(`converged__`), and the native constrained parameters, transformed parameters
+and generated quantities. The final row is the returned optimum, not an extra
+posterior draw. The history is allocated as rows arrive rather than as an array
+sized by the maximum iteration count. Capture is opt-in: evaluating transformed
+parameters and generated quantities on intermediate states costs time and memory,
+may fail for some models, and consumes the output RNG. In particular stochastic
+generated quantities at the final point can differ from a final-only run even
+when the optimum is the same. `history_size` still means the L-BFGS memory
+parameter, not the number of retained output rows.
+
+ADVI (`meanfield` and `fullrank`) retains its native diagnostic rows by default;
+use `save_history=False` to discard them. `variational_history` has the actual
+iteration coordinate, elapsed seconds and ELBO. Only iterations evaluated by
+Stan at the requested `eval_elbo` interval are present, including an empty
+history if none was evaluated. This records neither adaptation-phase ELBOs nor
+all variational parameters or stochastic-gradient states. These histories are
+not parsed from the logger and do not require ArviZ. `history` is an optional
+xarray Dataset; `history_array` and `history_columns` need only NumPy. Both
+`history` and `history_array` return `None` when capture was disabled. MCMC
+warmup and sampling retain their existing separate groups; Pathfinder and Laplace
+internal diagnostics are not yet captured. No history is a resumable checkpoint.
 
 ### Saving and loading
 
@@ -1159,7 +1191,8 @@ A result archive contains both ordinary labeled analysis groups and a private
 `pystan_archive` group with the complete original float64 scalar-column buffer
 and a versioned UTF-8 metadata manifest. This guarantees reconstruction of
 hidden legacy-selected variables, native diagnostic columns, parameter ordering,
-coordinates, messages, tuning and metadata without pickles or a compiled model.
+coordinates, messages, tuning, numerical histories and metadata without pickles or a compiled model.
+The archive schema is now 2; schema-1 result archives remain readable.
 **Storage trade-off:** the archive duplicates model draw values in the analysis
 and native groups, so it can require roughly twice the uncompressed draw storage.
 For analysis-only output, use `fit.to_datatree().to_netcdf(...)` or
@@ -1196,7 +1229,8 @@ The MCMC metrics `last_saved_acceptance`, `last_saved_leapfrog` and
 are not all-iteration or posterior-only diagnostics when thinning is active.
 Non-MCMC services support a `threads` budget and indeterminate progress with
 native interrupt counts and saved row counts; they do not expose reliable
-optimizer iteration percentages or ELBO histories yet. ADVI's saved row count
+optimizer iteration percentages or live ELBO traces yet. Completed histories
+are available through the result API described above. ADVI's saved row count
 includes the reported variational center. The synchronous Rich and tqdm
 renderers are monitors, not interactive sampler controls. The HTML renderer
 is tested using real Jupyter kernel display
@@ -1204,7 +1238,7 @@ messages; actual notebook frontend rendering and the optional widget frontend
 remain separate validation tasks.
 
 CmdStan CSV import/export, PyStan3 adapters, parallel restart collections,
-method-specific intermediate histories, disk-backed streaming, and native
+Pathfinder/Laplace internal histories, live optimizer/VI traces, disk-backed streaming, and native
 session/checkpoint restoration remain planned. The result interfaces in this
 revision are their shared foundation, not a claim that those features exist.
 
@@ -1310,7 +1344,8 @@ vi = model.notebook(method="vi", algorithm="fullrank", iter=5000, draws=1000)
 
 Their iteration/draw limits are editable for a new run, but their live progress
 remains indeterminate: the high-level services do not yet expose all optimizer
-iteration/ELBO state. Live scalar traces and warm restarts currently apply to
+iteration/ELBO state live. Completed optimizer/VI histories are accessible from
+`dashboard.result` when capture is enabled. Live scalar traces and warm restarts currently apply to
 MCMC (traces also to fixed-parameter simulation). Parallel MCMC chains use the
 existing `parallel_chains` setting. Multiple independent optimizer/VI runs,
 true native pause/continuation, and disk checkpoints remain separate work.

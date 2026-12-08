@@ -149,6 +149,8 @@ struct ArrayWriter final : stan::callbacks::writer {
   void* progress_arg;
   ps_profile* profile;
   bool header = false;
+  ps_history_fn history = nullptr;
+  void* history_arg = nullptr;
   size_t metric_lines = 0, dimension;
   std::string adaptation;
   ArrayWriter(double* p, size_t r, size_t c, size_t s, Names e, const size_t* sel, ps_progress_fn f, void* a, ps_profile* timing, size_t dim)
@@ -158,13 +160,18 @@ struct ArrayWriter final : stan::callbacks::writer {
     header = true;
   }
   void append(const double* values, size_t n) {
-    if (!header || count >= rows || n != expected.size())
+    if (!header || (!history && count >= rows) || n != expected.size())
       throw std::runtime_error("Stan output buffer size mismatch");
+    if (history && history(history_arg, values, n))
+      throw std::runtime_error("Optimizer history sink rejected a row");
+    const size_t row = history ? 0 : count;
     auto start = profile ? Clock::now() : Clock::time_point{};
-    for (size_t c = 0; c < cols; ++c) dst[c * stride + count] = values[selected ? selected[c] : c];
+    for (size_t c = 0; c < cols; ++c) dst[c * stride + row] = values[selected ? selected[c] : c];
     if (profile) profile->storage_seconds += seconds(start, Clock::now());
     ++count;
-    if (progress) progress(progress_arg, 1, count);
+    // The single optimum slot can change until the service returns. Never
+    // publish it as an immutable saved draw while collecting history.
+    if (progress && !history) progress(progress_arg, 1, count);
   }
   void operator()(const std::vector<double>& values) override { append(values.data(), values.size()); }
   void operator()(const Eigen::VectorXd& values) override { append(values.data(), values.size()); }
@@ -186,6 +193,26 @@ struct ArrayWriter final : stan::callbacks::writer {
       adaptation += value + '\n';
       metric_lines = value == "Elements of inverse mass matrix:" ? dimension : 1;
     }
+  }
+  bool is_valid() const noexcept override { return true; }
+};
+
+// ADVI emits a full-precision numerical diagnostic vector at each eval_elbo
+// interval; unlike logger messages these are not rounded or truncated.
+struct VariationalHistory final : stan::callbacks::writer {
+  ps_history_fn sink;
+  void* arg;
+  bool header = false;
+  explicit VariationalHistory(const ps_options& o) : sink(o.history), arg(o.history_arg) {}
+  void operator()(const std::string& value) override {
+    if (value == "iter,time_in_seconds,ELBO") header = true;
+  }
+  void operator()(const Names& names) override {
+    if (names == Names{"iter", "time_in_seconds", "ELBO"}) header = true;
+  }
+  void operator()(const std::vector<double>& values) override {
+    if (!header || values.size() != 3 || sink(arg, values.data(), values.size()))
+      throw std::runtime_error("ADVI history sink rejected a diagnostic row");
   }
   bool is_valid() const noexcept override { return true; }
 };
@@ -258,6 +285,13 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
             throw std::invalid_argument("Output column indices must be unique, ordered and in range");
       }
       ArrayWriter writer(out, rows, cols, stride, std::move(names), selected, progress, progress_arg, o->profile, model.num_params_r());
+      const bool optimizer_history = o->history && o->algorithm >= 2 && o->algorithm <= 4;
+      if (optimizer_history) {
+        if (rows != 1 || selected) throw std::invalid_argument("Invalid optimizer history output");
+        writer.history = o->history;
+        writer.history_arg = o->history_arg;
+      }
+      VariationalHistory vi_history(*o);
       int code;
       if (o->algorithm == 1) {
         code = ps::fixed(sampling_model, init, *o, interrupt, logger, init_writer, writer,
@@ -266,7 +300,7 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
         code = ps::optimize(model, init, *o, interrupt, logger, init_writer, writer);
       } else if (o->algorithm == 5 || o->algorithm == 6) {
         code = ps::variational(model, init, *o, interrupt, logger, init_writer, writer,
-                               diagnostic_writer);
+                               o->history ? static_cast<stan::callbacks::writer&>(vi_history) : diagnostic_writer);
       } else if (o->algorithm == 7) {
         code = ps::laplace(model, init, *o, interrupt, logger, writer);
       } else if (o->algorithm == 8) {
@@ -285,7 +319,10 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
       if (code != 0) return code;
       interrupt.finish();
       state.adaptation = std::move(writer.adaptation);
-      if (writer.count != rows) throw std::runtime_error("Unexpected number of saved draws");
+      if (optimizer_history) {
+        if (!writer.count) throw std::runtime_error("Missing optimizer history and final point");
+        if (progress) progress(progress_arg, 1, 1);
+      } else if (writer.count != rows) throw std::runtime_error("Unexpected number of saved draws");
       return 0;
     });
   } catch (const std::exception& e) { message(err, cap, e.what()); }

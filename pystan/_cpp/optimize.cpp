@@ -10,14 +10,14 @@ int run(ps::Model& model, ps::Context& init, const ps_options& o, ps::Interrupt&
         ps::Logger& logger, ps::Writer& init_writer, ps::Writer& writer) {
   if (o.algorithm == 4)
     return stan::services::optimize::newton<ps::Model, Jacobian>(model, init, o.seed,
-        o.chain, o.init_radius, o.samples, false, interrupt, logger, init_writer, writer);
+        o.chain, o.init_radius, o.samples, o.history != nullptr, interrupt, logger, init_writer, writer);
   if (o.algorithm == 3)
     return stan::services::optimize::bfgs<ps::Model, Jacobian>(model, init, o.seed,
         o.chain, o.init_radius, o.init_alpha, o.tol_obj, o.tol_rel_obj, o.tol_grad,
-        o.tol_rel_grad, o.tol_param, o.samples, false, 0, interrupt, logger, init_writer, writer);
+        o.tol_rel_grad, o.tol_param, o.samples, o.history != nullptr, 0, interrupt, logger, init_writer, writer);
   return stan::services::optimize::lbfgs<ps::Model, Jacobian>(model, init, o.seed,
       o.chain, o.init_radius, o.history_size, o.init_alpha, o.tol_obj, o.tol_rel_obj,
-      o.tol_grad, o.tol_rel_grad, o.tol_param, o.samples, false, 0, interrupt, logger,
+      o.tol_grad, o.tol_rel_grad, o.tol_param, o.samples, o.history != nullptr, 0, interrupt, logger,
       init_writer, writer);
 }
 }

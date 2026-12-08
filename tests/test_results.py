@@ -98,7 +98,13 @@ def result(request):
             "chains": {2: {"forward_seconds": 0.2}, 4: {"forward_seconds": 0.3}},
         }
         fit._initialization_info = {"condition": np.inf}
+    if cls is StanOptimization:
+        history = np.vstack([fit.to_numpy(), fit.to_numpy()])
+        history[0, 0] = -12.3456789012345
+        history[0, 1] = 0
+        fit._set_history(history)
     if cls is StanVariational:
+        fit._set_history(np.array([[10, 0.012, -1.234567890123], [20, 0.024, -1.01]]))
         fit.variational_mean = {
             "x": np.float64(1.0),
             "matrix": np.eye(2),
@@ -159,6 +165,13 @@ def _compare(result, restored):
     # Raw bit equality, including negative zero and NaNs.
     np.testing.assert_array_equal(before.view(np.uint64), after.view(np.uint64))
     assert not after.flags.writeable
+    if result.history_array is not None:
+        np.testing.assert_array_equal(
+            result.history_array.view(np.uint64), restored.history_array.view(np.uint64)
+        )
+        assert not restored.history_array.flags.writeable
+    else:
+        assert restored.history_array is None
     assert result.metadata == restored.metadata
     assert result.messages == restored.messages
     assert restored.model_code == "source"
@@ -198,3 +211,24 @@ def test_invalid_archive(result):
         from_archive_tree(result.to_datatree())
     with pytest.raises(ValueError, match="Coordinate"):
         result.to_xarray(coords={"row": [1]})
+
+
+def test_read_schema_one(result):
+    # Emulate an older archive, which has no native history variable.
+    import json
+
+    from pystan._result_io import _decode, _encode
+
+    tree = archive_tree(result)
+    archive = tree["pystan_archive"].to_dataset()
+    manifest = _decode(json.loads(np.asarray(archive["manifest"], dtype=np.uint8).tobytes()))
+    manifest["version"] = 1
+    payload = json.dumps(_encode(manifest), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    archive = archive.drop_vars(["manifest", "history_values"], errors="ignore")
+    archive["manifest"] = ("manifest_byte", np.frombuffer(payload, dtype=np.uint8))
+    archive.attrs["pystan_schema_version"] = 1
+    tree["pystan_archive"] = archive
+    tree.attrs["pystan_result_schema"] = 1
+    restored = from_archive_tree(tree)
+    assert restored.history_array is None
+    assert type(restored) is type(result)

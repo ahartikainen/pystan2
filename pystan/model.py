@@ -1007,6 +1007,7 @@ class StanModel:
         threads=1,
         progress=False,
         cancel_token=None,
+        save_history=False,
     ):
         check_cancel(cancel_token)
         seed = _seed(seed)
@@ -1041,6 +1042,7 @@ class StanModel:
             "algorithm": algorithm,
             "init_radius": radius,
             **options,
+            "save_history": bool(save_history),
         }
         from ._progress import ProgressEvent, ProgressReporter
 
@@ -1073,7 +1075,9 @@ class StanModel:
                             if event != previous:
                                 reporter.update(event)
                                 previous = event
-                    messages, _ = future.result()
+                    native_result = future.result()
+                    messages = native_result[0]
+                    history = native_result[2]["history"] if save_history else None
                     if reporter.enabled:
                         reporter.update(ProgressEvent(1, "done", rows, None, rows, method=service))
                 except BaseException:
@@ -1081,7 +1085,7 @@ class StanModel:
                     raise
         finally:
             reporter.close()
-        return output, layout, metadata, input_data, seed, messages
+        return output, layout, metadata, input_data, seed, messages, history
 
     def optimize(
         self,
@@ -1104,6 +1108,7 @@ class StanModel:
         threads=1,
         progress=False,
         cancel_token=None,
+        save_history=False,
     ):
         """CmdStanPy-style point optimization with LBFGS, BFGS or Newton."""
         algorithms = {"LBFGS": 2, "BFGS": 3, "NEWTON": 4}
@@ -1113,7 +1118,7 @@ class StanModel:
         options = _optimizer_options(
             history_size, init_alpha, tol_obj, tol_rel_obj, tol_grad, tol_rel_grad, tol_param
         )
-        raw, layout, meta, data, seed, messages = self._single_service(
+        raw, layout, meta, data, seed, messages, history = self._single_service(
             data,
             seed,
             inits,
@@ -1124,6 +1129,7 @@ class StanModel:
             threads=threads,
             progress=progress,
             cancel_token=cancel_token,
+            save_history=save_history,
         )
         params, _ = _Layout.from_metadata(meta, (), parameters_only=True)
         fit = StanOptimization(
@@ -1138,8 +1144,10 @@ class StanModel:
             model_name=self.model_name,
             model_code=self.model_code,
         )
+        fit._set_history(history)
         fit._inference_settings = {
             **options,
+            "save_history": bool(save_history),
             "algorithm": algorithm,
             "jacobian": bool(jacobian),
             "iter": iter,
@@ -1172,7 +1180,7 @@ class StanModel:
         )
 
     def _service_fit(self, result, method, *, drop_first=False):
-        raw, layout, metadata, data, seed, messages = result
+        raw, layout, metadata, data, seed, messages, history = result
         result_type = (
             StanVariational
             if method.startswith("advi_")
@@ -1194,6 +1202,8 @@ class StanModel:
         fit._parameter_names = tuple(param_layout.variables)
         if drop_first:
             fit.variational_mean = {n: layout.variable(n, raw)[0, 0] for n in layout.variables}
+        if history is not None:
+            fit._set_history(history)
         return fit._attach_library(self._library)
 
     def variational(
@@ -1217,6 +1227,7 @@ class StanModel:
         threads=1,
         progress=False,
         cancel_token=None,
+        save_history=True,
     ):
         """Native meanfield/fullrank ADVI. Return approximate draws and variational_mean."""
         algorithm = algorithm.lower()
@@ -1244,10 +1255,12 @@ class StanModel:
             threads=threads,
             progress=progress,
             cancel_token=cancel_token,
+            save_history=save_history,
         )
         fit = self._service_fit(result, "advi_" + algorithm, drop_first=True)
         fit._inference_settings = {
             "algorithm": algorithm,
+            "save_history": bool(save_history),
             "iter": iter,
             "output_samples": draws,
             "grad_samples": grad_samples,

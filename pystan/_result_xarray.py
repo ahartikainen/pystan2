@@ -80,6 +80,43 @@ def _profile_dataset(fit):
     return xr.Dataset(values, coords={"profile_chain": list(chains)} if chains else {})
 
 
+def history_dataset(fit, *, coords=None, dims=None):
+    """Build method-specific numerical histories, not posterior samples."""
+    import xarray as xr
+
+    raw = fit.history_array
+    if raw is None:
+        return None
+    if fit.method == "optimize":
+        coords, dims = _labels(fit, coords, dims)
+        values = {
+            name: fit._layout.variable(name, raw[:, None, :])[:, 0]
+            for name in fit._layout.variables
+        }
+        # Diagnostic names ending in __ are reserved by Stan.
+        values["lp__"] = raw[:, 0]
+        values["converged__"] = raw[:, 1].astype(np.int64)
+        used = set(values) | set(coords) | {axis for axes in dims.values() for axis in axes}
+        axis = "iteration" if "iteration" not in used else "iteration__"
+        while axis in used:
+            axis += "_"
+        # Raw diagnostic columns are scalars regardless of user variable labels.
+        dims = {k: v for k, v in dims.items() if k not in {"lp__", "converged__"}}
+        ds = _dataset(values, coords, dims, {axis: np.arange(len(raw))})
+        ds.attrs.pop("sample_dims", None)
+        ds.attrs["description"] = (
+            "Native optimizer states, including initialization and the final point"
+        )
+    else:
+        ds = xr.Dataset(
+            {"elapsed_seconds": ("iteration", raw[:, 1]), "elbo": ("iteration", raw[:, 2])},
+            coords={"iteration": raw[:, 0].astype(np.int64)},
+            attrs={"description": "ADVI ELBO evaluations during stochastic gradient ascent"},
+        )
+    ds.attrs.update(_attrs(fit))
+    return ds
+
+
 def draw_tree(fit, *, coords=None, dims=None, save_warmup=True, **kwargs):
     """Translate native draw arrays into method-appropriate inference groups."""
     import xarray as xr
@@ -140,6 +177,8 @@ def draw_tree(fit, *, coords=None, dims=None, save_warmup=True, **kwargs):
         result["variational_center"].attrs["description"] = (
             "Stan-reported transformed variational center, not necessarily E[parameter]"
         )
+    if fit.history_array is not None:
+        result[fit._history_group] = history_dataset(fit, coords=coords, dims=dims)
     tuning = fit.tuning
     if tuning is not None:
         axes = ("chain", "unconstrained_parameter")
@@ -196,6 +235,8 @@ def optimization_tree(fit, *, coords=None, dims=None):
             keys = [keys]
         if keys is not None:
             groups[name] = _dataset({key: fit.data[key] for key in keys}, coords, dims)
+    if fit.history_array is not None:
+        groups[fit._history_group] = history_dataset(fit, coords=coords, dims=dims)
     for ds in groups.values():
         ds.attrs.update(_attrs(fit))
     return xr.DataTree.from_dict({"/": xr.Dataset(attrs=_attrs(fit)), **groups})

@@ -14,7 +14,8 @@ from uuid import uuid4
 
 import numpy as np
 
-_SCHEMA = 1
+_SCHEMA = 2
+_READABLE_SCHEMAS = {1, 2}
 _ARCHIVE = "pystan_archive"
 _FIELDS = (
     "_coords",
@@ -163,6 +164,11 @@ def archive_tree(fit):
             attrs={"pystan_schema_version": _SCHEMA},
         )
     )
+    if fit.history_array is not None:
+        tree[_ARCHIVE]["history_values"] = xr.DataArray(
+            fit.history_array, dims=("history_row", "history_column")
+        )
+        tree[_ARCHIVE]["history_values"].encoding["_FillValue"] = None
     tree[_ARCHIVE]["native_values"].encoding["_FillValue"] = None
     tree[_ARCHIVE]["manifest"].encoding["_FillValue"] = None
     tree.attrs["pystan_result_schema"] = _SCHEMA
@@ -174,13 +180,14 @@ def from_archive_tree(tree):
     from ._tuning import SamplingTuning
     from .fit import StanOptimization, _Layout
 
-    if tree.attrs.get("pystan_result_schema") != _SCHEMA or _ARCHIVE not in tree.children:
+    schema = tree.attrs.get("pystan_result_schema")
+    if schema not in _READABLE_SCHEMAS or _ARCHIVE not in tree.children:
         raise ValueError("Not a supported PyStan result archive")
     archive = tree[_ARCHIVE].to_dataset()
-    if archive.attrs.get("pystan_schema_version") != _SCHEMA:
+    if archive.attrs.get("pystan_schema_version") != schema:
         raise ValueError("Unsupported PyStan archive schema")
     manifest = _decode(json.loads(np.asarray(archive["manifest"], dtype=np.uint8).tobytes()))
-    if manifest.get("version") != _SCHEMA:
+    if manifest.get("version") != schema:
         raise ValueError("Unsupported PyStan result manifest")
     cls = _classes().get(manifest["type"])
     if cls is None:
@@ -220,6 +227,13 @@ def from_archive_tree(tree):
             raise ValueError(f"Unknown result metadata field: {key}")
         setattr(fit, key, value)
     fit._provenance = manifest["provenance"]
+    if "history_values" in archive:
+        if schema < 2 or not hasattr(fit, "_history_group"):
+            raise ValueError("Unexpected archived inference history")
+        values = np.asarray(archive["history_values"])
+        if values.dtype.kind != "f" or values.dtype.itemsize != 8:
+            raise ValueError("Invalid archived history float64 buffer")
+        fit._set_history(np.array(values, dtype=np.float64, copy=True))
     return fit
 
 

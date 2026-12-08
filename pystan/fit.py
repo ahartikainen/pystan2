@@ -645,6 +645,12 @@ class StanOptimization(Result):
 
     method = "optimize"
     _primary_group = "optimum"
+    _history_group = "optimization_history"
+
+    @property
+    def history_columns(self):
+        """Scalar native optimizer output columns, including lp__ and converged__."""
+        return self.column_names
 
     def __init__(
         self,
@@ -778,6 +784,13 @@ class StanFixedParam(StanFit):
 
 class StanVariational(StanFit):
     """Approximate ADVI draws and the reported variational center."""
+
+    _history_group = "variational_history"
+
+    @property
+    def history_columns(self):
+        """Native ADVI diagnostic columns in row order."""
+        return ("iteration", "elapsed_seconds", "elbo")
 
 
 class StanLaplace(StanFit):

@@ -89,6 +89,52 @@ class Result:
         return self.variables(names, **kwargs)
 
     @property
+    def history_array(self):
+        """Read-only float64 native iteration/diagnostic rows, or None."""
+        return getattr(self, "_history", None)
+
+    @property
+    def history_columns(self):
+        """Scalar column order of history_array, or an empty tuple."""
+        return ()
+
+    def _set_history(self, values):
+        if values is None:
+            return
+        raw = np.asarray(values)
+        if (
+            raw.dtype != np.float64
+            or raw.ndim != 2
+            or raw.shape[1] != len(self.history_columns)
+            or not self.history_columns
+        ):
+            raise ValueError("Invalid native inference history shape or dtype")
+        if self.method == "optimize" and (
+            not len(raw) or not np.array_equal(raw[-1], self.optimized_params_np, equal_nan=True)
+        ):
+            raise ValueError("Optimizer history does not end at the returned optimum")
+        if self.method.startswith("advi_"):
+            iteration = raw[:, 0]
+            if (
+                not np.isfinite(iteration).all()
+                or np.any(iteration <= 0)
+                or np.any(iteration != np.floor(iteration))
+                or np.any(np.diff(iteration) <= 0)
+            ):
+                raise ValueError("Invalid ADVI diagnostic iteration coordinates")
+        raw.setflags(write=False)
+        self._history = raw
+
+    @property
+    def history(self):
+        """Labeled inference history, or None if not captured; requires xarray."""
+        if self.history_array is None:
+            return None
+        from ._result_xarray import history_dataset
+
+        return history_dataset(self)
+
+    @property
     def profile(self):
         """Available profiling measurements, or None."""
         return getattr(self, "_sampling_profile", None)

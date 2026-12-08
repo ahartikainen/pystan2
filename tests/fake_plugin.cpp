@@ -5,6 +5,7 @@
 #include <string>
 #include <chrono>
 #include <thread>
+#include <vector>
 extern "C" int ps_abi_version() noexcept { return PS_ABI_VERSION; }
 extern "C" void* ps_create(const char*, uint32_t, char*, size_t) noexcept { return new int(0); }
 extern "C" void ps_destroy(void* p) noexcept { delete static_cast<int*>(p); }
@@ -13,6 +14,24 @@ extern "C" const char* ps_adaptation(void*) noexcept { return "Step size = 1\n";
 extern "C" int ps_run(void*, const char*, const ps_options* o, double* out, size_t rows,
                       size_t cols, size_t stride, const size_t* selected, ps_cancel_fn cancel, void* arg,
                       ps_progress_fn progress, void* progress_arg, char* err, size_t cap) noexcept {
+  if (o->history) {
+    if (o->algorithm >= 2 && o->algorithm <= 4) {
+      std::vector<double> history_row(cols);
+      // Synthetic initialization and one or two steps, ending in the exact
+      // point written by this fixture below. No claims about Stan inference.
+      const size_t n = o->samples > 1 ? 3 : 2;
+      for (size_t r = 0; r < n; ++r) {
+        for (size_t c = 0; c < cols; ++c)
+          history_row[c] = 10000 * o->chain + 100 * c - static_cast<double>(n-1-r);
+        if (o->history(o->history_arg, history_row.data(), cols)) return 1;
+      }
+    } else if (o->algorithm == 5 || o->algorithm == 6) {
+      for (int64_t iter = o->eval_elbo; iter <= o->iterations && iter <= 2LL*o->eval_elbo; iter += o->eval_elbo) {
+        double row[] = {static_cast<double>(iter), 0.001234567890123 * iter, -1.234567890123 / iter};
+        if (o->history(o->history_arg, row, 3)) return 1;
+      }
+    }
+  }
   if (o->tuning) {
     o->tuning->stepsize = 0.125;
     o->tuning->has_step = 1;
