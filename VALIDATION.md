@@ -542,3 +542,35 @@ Base: recovered `pystan2-2.2026.12.5-ipywidgets-dashboard.zip` (archive commit
 - Complete optimizer line search/gradient traces, ADVI distribution states,
   Pathfinder ELBO/internal matrices, exact checkpoints and continuation,
   CmdStan CSV interchange and PyStan3 API adapters are not implemented here.
+
+
+## Cooperative sessions, disk buffers, CSV and PyStan 3 API (2026-12-08)
+
+- Private plugin ABI 13; archive schema remains 3. Rebuild the extension
+  and model libraries. No new required Python packages.
+- Native callbacks can suspend one service in process, preserving its actual
+  C++ stack and RNG. Sampling/optimization gates are before iteration work;
+  ADVI gates are after ELBO diagnostics. The budget/schedule cannot be extended
+  and there is no portable native checkpoint. ADVI timing includes suspension.
+- Optional Fortran-order `.npy` draw allocation, incomplete marker, and
+  independently readable numerical batch journal. Incomplete results are
+  published rows, not a complete fit. Native histories are still in RAM.
+- CmdStan-style sampling CSV exchange and selected PyStan 3 API live in
+  separate adapters; CSV imports retain source metadata, not trusted reusable
+  tuning or model handles. Real CmdStanPy interoperability is unverified.
+- GCC bridge compiled locally with CPython 3.13 and pybind11 3.0.1 (rather
+  than pinned 3.1.0), and synthetic plugin rebuilt. Ruff 0.17.6 format and
+  lint checks passed. Full non-native pytest run: **159 passed, 35 skipped,
+  59 deselected in 42.62 seconds**. Tests exercise cooperative suspension,
+  cancellation, partial batch retention, memmapped draws, CSV shapes/values,
+  and PyStan 3 array layout. Synthetic fixtures do not establish numerical
+  equivalence of real Stan runs.
+- Added real-Stan session tests comparing the entire saved output and tuning
+  with uninterrupted inference, and comparing optimizer/ADVI output with
+  identical history settings (excluding elapsed time for ADVI). Not executed:
+  the pinned Stan/Math build tree is unavailable. Actual cross-platform native
+  inference, optional storage backends, ipywidgets and performance/memory
+  comparisons remain unvalidated locally.
+- Complete optimizer/ADVI/Pathfinder internal trajectories, multipath PSIS,
+  cross-process exact checkpoints and out-of-core native history storage are
+  not part of this update. No WebAssembly changes.

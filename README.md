@@ -477,8 +477,8 @@ compiler and Stan version, and is not included in default Windows CI. No
 MinGW integration is enabled in the main build. The nutpie helper has not
 been tested with real nutpie in this environment.
 
-Other current limitations: static HMC, multi-path Pathfinder, CSV/diagnostic
-file output, full reverse-AD/NUTS internal profiling, complex
+Other current limitations: static HMC, multi-path Pathfinder, direct native
+CmdStan diagnostic file output, full reverse-AD/NUTS internal profiling, complex
 and tuple output, model-level standalone function export, and unsupported
 legacy options. Sampling uses current Stan algorithms, so results need not
 match old versions at identical seeds. ArviZ remains the analysis layer.
@@ -1131,9 +1131,10 @@ vi.history_array  # (ELBO evaluations, 3): iteration, elapsed_seconds, elbo
 
 The reported ADVI center is not necessarily the constrained posterior mean.
 ArviZ statistical diagnostics such as R-hat must not be interpreted as MCMC
-diagnostics for these approximate samples. Existing native services still run
-to completion; native sessions, exact continuation and checkpoints are
-separate future work. Independent restarts and live histories are described below.
+diagnostics for these approximate samples. Cooperative in-process native
+sessions are described below, along with independent restarts and live histories.
+Serializable native checkpoints and arbitrary extension of an inference budget
+remain separate work.
 
 ### Native inference histories
 
@@ -1300,10 +1301,111 @@ is tested using real Jupyter kernel display
 messages; actual notebook frontend rendering and the optional widget frontend
 remain separate validation tasks.
 
-CmdStan CSV import/export, PyStan3 adapters,
-full Pathfinder, optimizer and ADVI internal-state instrumentation, disk-backed streaming,
-and native session/checkpoint restoration remain planned. The result interfaces in this
-revision are their shared foundation, not a claim that those features exist.
+### Cooperative native sessions
+
+The private plugin ABI is now **13**; rebuild the extension and model libraries.
+`session()` keeps one live native service in the same process, suspending it
+at a cooperative callback without discarding its C++ state or RNG. Always use
+it as a context manager.
+
+```python
+with model.session(
+    data, method="sample", chains=1, iter_warmup=500, iter_sampling=1000, save_warmup=True, seed=42
+) as run:
+    run.advance(100)
+    print(run.status)
+    run.advance(100)
+    fit = run.finish()
+```
+
+A boundary is the beginning of a transition (including warmup) or optimizer
+iteration; for ADVI it is the end of an ELBO evaluation. ADVI may complete
+without pausing if no ELBO callback is reached. The counter counts permitted
+boundaries, not saved draws: thinning and unsaved warmup reduce published rows.
+Optimizer/ADVI sessions enable history capture; compare against an uninterrupted
+run with identical settings, including history capture and RNG seed. ADVI elapsed
+time includes pauses. The first implementation supports one sampling chain,
+without approximate initialization. Its native budget and adaptation schedule
+are fixed on entry. `finish()` releases all remaining boundaries; `cancel()`
+requests a cooperative stop, and leaving the context joins the native worker.
+A session does not provide a serializable RNG/adaptation checkpoint, a new
+iteration budget, or continuation after the worker exits. Partial output can
+lag behind the suspension counter until the polling loop publishes it.
+
+### Disk-backed draw buffers and partial output
+
+```python
+fit = model.sample(data, chains=4, iter_sampling=10000, draws_path="draws.npy")
+
+with model.session(
+    data, iter_sampling=10000, save_warmup=True, draws_path="partial.npy", batch_directory="batches"
+) as run:
+    if run.status.state == "paused":
+        run.advance(100)
+    run.cancel()
+
+for batch in pystan.read_batches("batches"):
+    print(batch.start, batch.stop, batch.values.shape)
+```
+
+The `.npy` buffer has the native shape/order and float64 dtype. It is not a
+self-contained saved fit; use NetCDF/Zarr for fit metadata and round trips.
+An accompanying `.incomplete` marker is removed only after successful output
+completion and flush. Never interpret a marked buffer as a complete fit.
+Paths and journal directories must be new; nothing is overwritten. Journal
+files contain completed published batches, and are committed by rename. This
+is not an fsync-based durable transaction log. Journals can be read after a
+cancelled run but cannot resume a native algorithm. The native history buffer
+is still in memory; journaling does not bound its size. Memory-mapped pages,
+metadata, analysis operations and batch copies can still consume RAM.
+`BatchJournal` can also be used as an ordinary `on_draws` or `on_history`
+callback outside a session.
+
+### Sampling CSV interchange
+
+```python
+paths = fit.to_csv("chains", inc_warmup=True)
+imported = pystan.load_csv(paths)
+imported.to_datatree()
+```
+
+The adapter reads complete NUTS and fixed-parameter CmdStan-style CSV chains.
+It preserves chain IDs, saved warmup, thinning, scalar column order, array
+shapes, float64 values, source versions and adaptation comments. Export writes
+one file per chain at full precision; it does not invent timing logs. CSV lacks
+unconstrained coordinate order and complete parameter-block metadata, so a
+CSV-imported fit has no compiled model or reusable `SamplingTuning`. Use native
+fit persistence for exact round trips. Optimize, ADVI, Pathfinder, Laplace and
+CmdStan diagnostic CSV files are not supported here. Compatibility with actual
+CmdStanPy readers must still be validated; this is not a complete reproduction
+of a CmdStan executable's output.
+
+### Selected PyStan 3-style interface
+
+```python
+from pystan import pystan3api as stan
+
+posterior = stan.build(model_code, data=data, random_seed=42)
+fit = posterior.sample(num_chains=4, num_samples=1000, num_warmup=500)
+mu = fit["mu"]
+frame = fit.to_frame()
+tree = fit.to_datatree()
+```
+
+This namespace uses the existing native cache and in-process bridge, not an
+HTTP service or the top-level `stan` package. It supports the core build,
+NUTS/fixed-parameter, log-density/gradient and constrain/unconstrain interfaces.
+The wrapper uses PyStan 3-style variable dimensions followed by interleaved
+saved draws (scalar shape `(1, total_draws)`), including warmup if saved. Use
+`fit.native_fit` for the modern PyStan 2 result methods. This is a deliberately
+limited compatibility layer, not a drop-in implementation of all httpstan or
+PyStan 3 options.
+
+Remaining work includes complete optimizer gradient/line-search histories,
+ADVI variational states, Pathfinder ELBO/internal matrices and multipath PSIS,
+serializable checkpoints and extensible native budgets, disk-backed native
+history storage, complete CSV/API compatibility, and cross-platform numerical
+and performance validation.
 
 
 ### Interactive ipywidgets dashboard
