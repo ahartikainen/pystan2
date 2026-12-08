@@ -1,19 +1,35 @@
-"""Optional sampling progress and immutable native draw batches."""
+"""Optional inference progress and immutable native draw batches."""
 
-from dataclasses import dataclass
+import io
+import logging
+from dataclasses import dataclass, field
+from html import escape
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class ProgressEvent:
-    """Conservative completed iterations, independent of thinning and warmup storage."""
+    """Progress published on the calling thread.
+
+    MCMC completion counts iterations; other services count saved rows when
+    a reliable iteration count is unavailable. An unknown total is None.
+    """
 
     chain_id: int
     phase: str
     completed: int
-    total: int
+    total: int | None
     saved: int
+    method: str = "sample"
+    metrics: dict = field(default_factory=dict)
+
+    @property
+    def run_id(self):
+        """Task identifier; equivalent to chain_id for sampling."""
+        return self.chain_id
 
 
 @dataclass(frozen=True)
@@ -28,10 +44,110 @@ class DrawBatch:
     values: np.ndarray
 
 
-class ProgressReporter:
-    """Render on the calling thread, never the native sampling threads."""
+def _metrics_text(metrics):
+    return "  ".join(
+        f"{key}={value:.4g}" if isinstance(value, float) else f"{key}={value}"
+        for key, value in metrics.items()
+    )
 
-    def __init__(self, mode, ids, total):
+
+class _RichRenderer:
+    """Render Rich on demand, including a display-id based notebook fallback."""
+
+    def __init__(self, mode, ids, total, label):
+        from rich.console import Console
+        from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn
+
+        console = Console(force_jupyter=True) if mode == "rich-widget" else Console()
+        self.notebook_html = mode == "rich-notebook" or (mode == "rich" and console.is_jupyter)
+        self.handle = None
+        self.started = False
+        self.label = label
+        if mode == "rich-widget":
+            import ipywidgets  # noqa: F401 - required by Rich Live's notebook renderer
+        self.progress = Progress(
+            TextColumn("{task.description}"),
+            BarColumn(),
+            TextColumn("{task.fields[count]}"),
+            TimeElapsedColumn(),
+            TextColumn("{task.fields[metrics]}"),
+            console=console,
+            auto_refresh=False,
+            redirect_stdout=False,
+            redirect_stderr=False,
+            expand=True,
+        )
+        self.tasks = {
+            chain: self.progress.add_task(
+                f"{label} {chain} initializing",
+                total=total,
+                count="0" if total is None else f"0/{total}",
+                metrics="",
+            )
+            for chain in ids
+        }
+        try:
+            if self.notebook_html:
+                from IPython.display import HTML, display
+
+                self.html = HTML
+                self.handle = display(HTML(self._render_html()), display_id=True)
+            else:
+                self.progress.start()
+                self.started = True
+        except BaseException:
+            self.close()
+            raise
+
+    def _render_html(self):
+        from rich.console import Console
+
+        # No terminal escape sequences are sent to the notebook; only one
+        # display ID is updated. This does not require the widgets extension.
+        output = io.StringIO()
+        console = Console(
+            file=output, record=True, force_terminal=True, color_system="truecolor", width=110
+        )
+        console.print(self.progress.get_renderable())
+        return console.export_html(
+            inline_styles=True,
+            code_format=(
+                '<div style="overflow-x:auto"><pre style="color:{foreground};background-color:{background};'
+                'font-family:monospace;margin:0;padding:8px">{code}</pre></div>'
+            ),
+        )
+
+    def update(self, event):
+        from rich.markup import escape as rich_escape
+
+        count = str(event.completed) if event.total is None else f"{event.completed}/{event.total}"
+        total = event.total
+        if event.phase == "done" and total is None:
+            total = max(event.completed, 1)
+        self.progress.update(
+            self.tasks[event.chain_id],
+            completed=event.completed,
+            total=total,
+            description=rich_escape(f"{self.label} {event.chain_id} {event.phase}"),
+            count=count,
+            metrics=rich_escape(_metrics_text(event.metrics)),
+            refresh=False,
+        )
+        if self.handle is not None:
+            self.handle.update(self.html(self._render_html()))
+        elif self.started:
+            self.progress.refresh()
+
+    def close(self):
+        if self.started:
+            self.started = False
+            self.progress.stop()
+
+
+class ProgressReporter:
+    """Render on the calling thread, never the native inference threads."""
+
+    def __init__(self, mode, ids, total, *, method="sample"):
         if mode is True:
             mode = "auto"
         self.enabled = mode is not False and mode is not None
@@ -39,16 +155,36 @@ class ProgressReporter:
         self.bars = {}
         self.mode = mode
         self.html = None
+        self.rich = None
         self.events = {}
+        self.label = "Chain" if method in {"sample", "fixed_param"} else "Run"
         if not self.enabled or self.callback:
             return
-        if mode not in {"auto", "console", "notebook", "html", "plain"}:
+        if mode not in {
+            "auto",
+            "tqdm",
+            "console",
+            "notebook",
+            "html",
+            "plain",
+            "logging",
+            "rich",
+            "rich-notebook",
+            "rich-widget",
+        }:
             raise ValueError("Invalid progress mode")
-        if mode == "html":
+        if mode in {"rich", "rich-notebook", "rich-widget"}:
+            try:
+                self.rich = _RichRenderer(mode, ids, total, self.label)
+            except ImportError as exc:
+                raise ImportError(
+                    "Install pystan[rich] or pystan[notebook] for Rich progress"
+                ) from exc
+        elif mode == "html":
             from IPython.display import HTML, display
 
-            self.html = (HTML, display(HTML("Starting Stan chains..."), display_id=True))
-        elif mode != "plain":
+            self.html = (HTML, display(HTML("Starting Stan inference..."), display_id=True))
+        elif mode not in {"plain", "logging"}:
             try:
                 if mode == "console":
                     from tqdm import tqdm
@@ -64,35 +200,57 @@ class ProgressReporter:
                 try:
                     for position, chain in enumerate(ids):
                         self.bars[chain] = tqdm(
-                            total=total, desc=f"Chain {chain}", position=position
+                            total=total, desc=f"{self.label} {chain}", position=position
                         )
                 except BaseException:
                     self.close()
                     raise
 
     def update(self, event):
+        if not self.enabled:
+            return
         if self.callback:
             self.callback(event)
+        elif self.rich:
+            self.rich.update(event)
         elif event.chain_id in self.bars:
             bar = self.bars[event.chain_id]
-            bar.set_description_str(f"Chain {event.chain_id} {event.phase}", refresh=False)
+            bar.set_description_str(f"{self.label} {event.chain_id} {event.phase}", refresh=False)
+            if event.metrics:
+                bar.set_postfix_str(_metrics_text(event.metrics), refresh=False)
             bar.update(max(0, event.completed - bar.n))
         elif self.html:
             self.events[event.chain_id] = event
             html, handle = self.html
-            handle.update(
-                html(
-                    "".join(
-                        f"<div>Chain {e.chain_id}: {e.phase} "
-                        f'<progress value="{e.completed}" max="{e.total}"></progress> '
-                        f"{e.completed}/{e.total}</div>"
-                        for e in self.events.values()
-                    )
+            rows = []
+            for e in self.events.values():
+                bar = (
+                    f'<progress value="{e.completed}" max="{e.total}"></progress> '
+                    if e.total is not None and e.total > 0
+                    else "<progress></progress> "
+                    if e.phase != "done"
+                    else ""
                 )
-            )
-        elif self.mode == "plain":
-            print(f"Chain {event.chain_id}: {event.phase} {event.completed}/{event.total}")
+                rows.append(
+                    f"<div>{self.label} {e.chain_id}: {escape(e.phase)} {bar}"
+                    f"{e.completed}{'/' + str(e.total) if e.total is not None else ''} "
+                    f"{escape(_metrics_text(e.metrics))}</div>"
+                )
+            handle.update(html("".join(rows)))
+        elif self.mode in {"plain", "logging"}:
+            text = f"{self.label} {event.chain_id}: {event.phase} {event.completed}"
+            if event.total is not None:
+                text += f"/{event.total}"
+            text += " " + _metrics_text(event.metrics)
+            if self.mode == "logging":
+                logger.info("%s", text)
+            else:
+                print(text)
 
     def close(self):
         for bar in self.bars.values():
             bar.close()
+        self.bars.clear()
+        if self.rich:
+            self.rich.close()
+            self.rich = None

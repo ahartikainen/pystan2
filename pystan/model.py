@@ -613,7 +613,9 @@ class StanModel:
             raise TypeError("on_draws must be callable")
         native = _native_module()
         cancel = native.Cancel()
-        reporter = ProgressReporter(progress, ids, warmup + samples)
+        reporter = ProgressReporter(
+            progress, ids, warmup + samples, method="fixed_param" if fixed_param else "sample"
+        )
         observe = reporter.enabled or on_draws is not None
         counters = [native.Progress() if observe else None for _ in ids]
         settings = {
@@ -657,6 +659,8 @@ class StanModel:
         # calling Python thread runs display and user callbacks. Never expose
         # the mutable shared buffer while native workers are writing it.
         emitted = [0] * chains
+        stats_seen = [0] * chains
+        saved_divergences = [0] * chains
         last = [None] * chains
         finished = set()
 
@@ -679,7 +683,31 @@ class StanModel:
                     if started <= warmup
                     else "sampling"
                 )
-                event = ProgressEvent(ids[c], phase, completed, warmup + samples, saved)
+                metrics = {}
+                if reporter.enabled and saved:
+                    for key, label in (
+                        ("accept_stat__", "last_saved_acceptance"),
+                        ("n_leapfrog__", "last_saved_leapfrog"),
+                    ):
+                        if key in layout.lookup:
+                            metrics[label] = float(draws[saved - 1, c, layout.lookup[key]])
+                    if "divergent__" in layout.lookup:
+                        saved_divergences[c] += int(
+                            np.count_nonzero(
+                                draws[stats_seen[c] : saved, c, layout.lookup["divergent__"]]
+                            )
+                        )
+                        metrics["saved_divergences"] = saved_divergences[c]
+                    stats_seen[c] = saved
+                event = ProgressEvent(
+                    ids[c],
+                    phase,
+                    completed,
+                    warmup + samples,
+                    saved,
+                    method="fixed_param" if fixed_param else "sample",
+                    metrics=metrics,
+                )
                 previous = last[c]
                 if previous != event and (
                     previous is None
@@ -909,7 +937,9 @@ class StanModel:
         compiled = nutpie.compile_stan_model(code=self.model_code)
         return nutpie.sample(compiled.with_data(**_json_mapping(data)), **kwargs)
 
-    def _single_service(self, data, seed, inits, algorithm, diagnostics, rows, options):
+    def _single_service(
+        self, data, seed, inits, algorithm, diagnostics, rows, options, *, threads=1, progress=False
+    ):
         seed = _seed(seed)
         input_data = _json_mapping(data)
         encoded = _encode(input_data)
@@ -941,14 +971,44 @@ class StanModel:
             "init_radius": radius,
             **options,
         }
-        cancel = _native_module().Cancel()
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(library.run, encoded, init_json, settings, output, 0, cancel)
-            try:
-                messages, _ = future.result()
-            except BaseException:
-                cancel.request()
-                raise
+        from ._progress import ProgressEvent, ProgressReporter
+
+        native = _native_module()
+        cancel = native.Cancel()
+        settings["threads_per_chain"] = _int(threads, "threads", 1)
+        reporter = ProgressReporter(progress, [1], None, method=service)
+        counter = native.Progress() if reporter.enabled else None
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(
+                    library.run, encoded, init_json, settings, output, 0, cancel, counter
+                )
+                try:
+                    if reporter.enabled:
+                        reporter.update(ProgressEvent(1, "running", 0, None, 0, method=service))
+                        previous = None
+                        while not wait([future], timeout=0.1).done:
+                            started, saved = counter.snapshot()
+                            event = ProgressEvent(
+                                1,
+                                "running",
+                                saved,
+                                None,
+                                saved,
+                                method=service,
+                                metrics={"native_interrupt_calls": started, "saved_rows": saved},
+                            )
+                            if event != previous:
+                                reporter.update(event)
+                                previous = event
+                    messages, _ = future.result()
+                    if reporter.enabled:
+                        reporter.update(ProgressEvent(1, "done", rows, None, rows, method=service))
+                except BaseException:
+                    cancel.request()
+                    raise
+        finally:
+            reporter.close()
         return output, layout, metadata, input_data, seed, messages
 
     def optimize(
@@ -969,6 +1029,8 @@ class StanModel:
         tol_param=1e-8,
         coords=None,
         dims=None,
+        threads=1,
+        progress=False,
     ):
         """CmdStanPy-style point optimization with LBFGS, BFGS or Newton."""
         algorithms = {"LBFGS": 2, "BFGS": 3, "NEWTON": 4}
@@ -986,6 +1048,8 @@ class StanModel:
             OPT_COLUMNS,
             1,
             {**options, "samples": _int(iter, "iter", 1), "jacobian": int(bool(jacobian))},
+            threads=threads,
+            progress=progress,
         )
         params, _ = _Layout.from_metadata(meta, (), parameters_only=True)
         fit = StanOptimization(
@@ -1006,6 +1070,7 @@ class StanModel:
             "jacobian": bool(jacobian),
             "iter": iter,
         }
+        fit._inference_settings["threads"] = _int(threads, "threads", 1)
         return fit.set_labels(coords=coords, dims=dims)
 
     def optimizing(
@@ -1073,6 +1138,8 @@ class StanModel:
         output_samples=1000,
         coords=None,
         dims=None,
+        threads=1,
+        progress=False,
     ):
         """Native meanfield/fullrank ADVI. Return approximate draws and variational_mean."""
         algorithm = algorithm.lower()
@@ -1097,6 +1164,8 @@ class StanModel:
                 "tol_rel_obj": _real(tol_rel_obj, "tol_rel_obj", strict=True),
                 "eval_elbo": _int(eval_elbo, "eval_elbo", 1),
             },
+            threads=threads,
+            progress=progress,
         )
         fit = self._service_fit(result, "advi_" + algorithm, drop_first=True)
         fit._inference_settings = {
@@ -1111,6 +1180,7 @@ class StanModel:
             "tol_rel_obj": tol_rel_obj,
             "eval_elbo": eval_elbo,
         }
+        fit._inference_settings["threads"] = _int(threads, "threads", 1)
         return fit.set_labels(coords=coords, dims=dims)
 
     def vi(self, data=None, *, draws=None, **kwargs):
@@ -1157,6 +1227,8 @@ class StanModel:
         optimize_kwargs=None,
         coords=None,
         dims=None,
+        threads=1,
+        progress=False,
     ):
         """Native Gaussian Laplace approximation around a compatible mode."""
         if isinstance(mode, StanOptimization) and data is None:
@@ -1179,6 +1251,8 @@ class StanModel:
             LAPLACE_COLUMNS,
             _int(draws, "draws", 1),
             {"jacobian": int(bool(jacobian)), "calculate_lp": int(bool(calculate_lp))},
+            threads=threads,
+            progress=progress,
         )
         fit = self._service_fit(result, "laplace")
         fit._inference_settings = {
@@ -1186,6 +1260,7 @@ class StanModel:
             "draws": draws,
             "calculate_lp": bool(calculate_lp),
         }
+        fit._inference_settings["threads"] = _int(threads, "threads", 1)
         return fit.set_labels(coords=coords, dims=dims)
 
     def pathfinder(
@@ -1208,6 +1283,8 @@ class StanModel:
         tol_param=1e-8,
         coords=None,
         dims=None,
+        threads=1,
+        progress=False,
     ):
         """Native single-path Pathfinder (multi-path/PSIS resampling not implemented)."""
         if num_paths != 1:
@@ -1229,6 +1306,8 @@ class StanModel:
                 "elbo_samples": _int(num_elbo_draws, "num_elbo_draws", 1, draws),
                 "calculate_lp": int(bool(calculate_lp)),
             },
+            threads=threads,
+            progress=progress,
         )
         fit = self._service_fit(result, "pathfinder")
         fit._inference_settings = {
@@ -1239,6 +1318,7 @@ class StanModel:
             "max_lbfgs_iters": max_lbfgs_iters,
             "calculate_lp": bool(calculate_lp),
         }
+        fit._inference_settings["threads"] = _int(threads, "threads", 1)
         return fit.set_labels(coords=coords, dims=dims)
 
     def generate_quantities(self, data=None, *, previous_fit, seed=None):
