@@ -32,7 +32,13 @@ from .fit import (
     PATHFINDER_COLUMNS,
     VI_COLUMNS,
     StanFit,
+    StanFixedParam,
+    StanGeneratedQuantities,
+    StanLaplace,
+    StanMCMC,
     StanOptimization,
+    StanPathfinder,
+    StanVariational,
     _Layout,
 )
 
@@ -451,6 +457,8 @@ class StanModel:
         on_draws=None,
         refresh=1,
         profile=False,
+        coords=None,
+        dims=None,
     ):
         """Sample using Stan NUTS (diagonal, unit or dense) or fixed parameters.
 
@@ -712,7 +720,8 @@ class StanModel:
                     raise
         finally:
             reporter.close()
-        fit = StanFit(
+        result_type = StanFixedParam if fixed_param else StanMCMC
+        fit = result_type(
             draws,
             layout,
             warmup=saved_warmup,
@@ -724,7 +733,20 @@ class StanModel:
             pars=pars,
             messages=messages,
             adaptation=adaptation,
+            method="fixed_param" if fixed_param else "sample",
         )._attach_library(library)
+        fit.set_labels(coords=coords, dims=dims)
+        fit._inference_settings = {
+            "iter_warmup": warmup,
+            "iter_sampling": samples,
+            "thin": thin,
+            "save_warmup": bool(save_warmup),
+            "parallel_chains": workers,
+            "threads_per_chain": threads_per_chain,
+            "save_generated": bool(save_generated),
+            "save_transformed": bool(save_transformed),
+            "metric": None if fixed_param else metric_name,
+        }
         fit._parameter_names = tuple(param_layout.variables)
         fit._initialization_info = initialization_info
         if not fixed_param:
@@ -744,6 +766,15 @@ class StanModel:
                 "chains": dict(zip(ids, timings, strict=True)),
             }
         return fit
+
+    def mcmc(self, data=None, *, warmup=None, draws=None, **kwargs):
+        """Alias for sample with optional concise iteration names."""
+        for name, value in (("iter_warmup", warmup), ("iter_sampling", draws)):
+            if value is not None:
+                if name in kwargs:
+                    raise TypeError(f"Specify only one spelling of {name}")
+                kwargs[name] = value
+        return self.sample(data, **kwargs)
 
     def sampling(
         self,
@@ -927,6 +958,8 @@ class StanModel:
         tol_grad=1e-8,
         tol_rel_grad=1e7,
         tol_param=1e-8,
+        coords=None,
+        dims=None,
     ):
         """CmdStanPy-style point optimization with LBFGS, BFGS or Newton."""
         algorithms = {"LBFGS": 2, "BFGS": 3, "NEWTON": 4}
@@ -946,7 +979,7 @@ class StanModel:
             {**options, "samples": _int(iter, "iter", 1), "jacobian": int(bool(jacobian))},
         )
         params, _ = _Layout.from_metadata(meta, (), parameters_only=True)
-        return StanOptimization(
+        fit = StanOptimization(
             raw,
             layout,
             params,
@@ -955,7 +988,16 @@ class StanModel:
             seed=seed,
             data=data,
             messages=messages,
+            model_name=self.model_name,
+            model_code=self.model_code,
         )
+        fit._inference_settings = {
+            **options,
+            "algorithm": algorithm,
+            "jacobian": bool(jacobian),
+            "iter": iter,
+        }
+        return fit.set_labels(coords=coords, dims=dims)
 
     def optimizing(
         self,
@@ -983,7 +1025,14 @@ class StanModel:
 
     def _service_fit(self, result, method, *, drop_first=False):
         raw, layout, _, data, seed, messages = result
-        fit = StanFit(
+        result_type = (
+            StanVariational
+            if method.startswith("advi_")
+            else StanLaplace
+            if method == "laplace"
+            else StanPathfinder
+        )
+        fit = result_type(
             np.asfortranarray(raw[1:]) if drop_first else raw,
             layout,
             seed=seed,
@@ -1013,6 +1062,8 @@ class StanModel:
         tol_rel_obj=0.01,
         eval_elbo=100,
         output_samples=1000,
+        coords=None,
+        dims=None,
     ):
         """Native meanfield/fullrank ADVI. Return approximate draws and variational_mean."""
         algorithm = algorithm.lower()
@@ -1038,7 +1089,28 @@ class StanModel:
                 "eval_elbo": _int(eval_elbo, "eval_elbo", 1),
             },
         )
-        return self._service_fit(result, "advi_" + algorithm, drop_first=True)
+        fit = self._service_fit(result, "advi_" + algorithm, drop_first=True)
+        fit._inference_settings = {
+            "algorithm": algorithm,
+            "iter": iter,
+            "output_samples": draws,
+            "grad_samples": grad_samples,
+            "elbo_samples": elbo_samples,
+            "eta": eta,
+            "adapt_engaged": bool(adapt_engaged),
+            "adapt_iter": adapt_iter,
+            "tol_rel_obj": tol_rel_obj,
+            "eval_elbo": eval_elbo,
+        }
+        return fit.set_labels(coords=coords, dims=dims)
+
+    def vi(self, data=None, *, draws=None, **kwargs):
+        """Alias for variational with an optional concise draw count."""
+        if draws is not None:
+            if "output_samples" in kwargs:
+                raise TypeError("Specify draws or output_samples, not both")
+            kwargs["output_samples"] = draws
+        return self.variational(data, **kwargs)
 
     def vb(self, data=None, *, seed=None, init="random", algorithm="meanfield", **kwargs):
         """Core legacy ADVI mapping; no CSV or diagnostic files are generated."""
@@ -1074,6 +1146,8 @@ class StanModel:
         seed=None,
         calculate_lp=True,
         optimize_kwargs=None,
+        coords=None,
+        dims=None,
     ):
         """Native Gaussian Laplace approximation around a compatible mode."""
         if isinstance(mode, StanOptimization) and data is None:
@@ -1097,7 +1171,13 @@ class StanModel:
             _int(draws, "draws", 1),
             {"jacobian": int(bool(jacobian)), "calculate_lp": int(bool(calculate_lp))},
         )
-        return self._service_fit(result, "laplace")
+        fit = self._service_fit(result, "laplace")
+        fit._inference_settings = {
+            "jacobian": bool(jacobian),
+            "draws": draws,
+            "calculate_lp": bool(calculate_lp),
+        }
+        return fit.set_labels(coords=coords, dims=dims)
 
     def pathfinder(
         self,
@@ -1117,6 +1197,8 @@ class StanModel:
         tol_grad=1e-8,
         tol_rel_grad=1e7,
         tol_param=1e-8,
+        coords=None,
+        dims=None,
     ):
         """Native single-path Pathfinder (multi-path/PSIS resampling not implemented)."""
         if num_paths != 1:
@@ -1139,7 +1221,16 @@ class StanModel:
                 "calculate_lp": int(bool(calculate_lp)),
             },
         )
-        return self._service_fit(result, "pathfinder")
+        fit = self._service_fit(result, "pathfinder")
+        fit._inference_settings = {
+            **options,
+            "num_paths": num_paths,
+            "num_draws": draws,
+            "num_elbo_draws": num_elbo_draws,
+            "max_lbfgs_iters": max_lbfgs_iters,
+            "calculate_lp": bool(calculate_lp),
+        }
+        return fit.set_labels(coords=coords, dims=dims)
 
     def generate_quantities(self, data=None, *, previous_fit, seed=None):
         """Evaluate transformed parameters and generated quantities on existing draws."""
@@ -1161,7 +1252,7 @@ class StanModel:
             np.random.default_rng(seed).integers(1, 2**32, size=(chains, rows)).astype(np.uint32)
         )
         output = bound._native.generated_batch(points, seeds)
-        return StanFit(
+        fit = StanGeneratedQuantities(
             output,
             bound._layout,
             chain_ids=previous_fit.chain_ids if isinstance(previous_fit, StanFit) else [1],
@@ -1171,6 +1262,10 @@ class StanModel:
             model_code=self.model_code,
             method="generate_quantities",
         )._attach_library(self._library)
+        fit._source_method = previous_fit.method
+        return fit.set_labels(
+            coords=getattr(previous_fit, "_coords", None), dims=getattr(previous_fit, "_dims", None)
+        )
 
     def __getstate__(self):
         if getattr(self, "_external_names", ()):

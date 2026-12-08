@@ -180,7 +180,7 @@ def test_native_advi(models, algorithm):
     )
     assert fit.draws().shape == (50, 1, 7)
     assert np.isfinite(fit.stan_variable("mu")).all()
-    assert fit.to_datatree().posterior.mu.shape == (1, 50)
+    assert fit.to_datatree().posterior.mu.shape == (50,)
 
 
 def test_native_pathfinder(models):

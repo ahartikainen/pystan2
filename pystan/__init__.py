@@ -3,7 +3,16 @@
 from ._build import MATH_VERSION, STAN_VERSION, BuildError, install_stan, prepare_stan, stanc
 from ._external import ExternalFunction
 from ._tuning import SamplingTuning
-from .fit import StanFit, StanOptimization
+from .fit import (
+    StanFit,
+    StanFixedParam,
+    StanGeneratedQuantities,
+    StanLaplace,
+    StanMCMC,
+    StanOptimization,
+    StanPathfinder,
+    StanVariational,
+)
 from .model import StanModel, stan
 
 __version__ = "2.2026.12.5"
@@ -11,6 +20,12 @@ __all__ = [
     "StanModel",
     "ExternalFunction",
     "StanFit",
+    "StanMCMC",
+    "StanFixedParam",
+    "StanVariational",
+    "StanLaplace",
+    "StanPathfinder",
+    "StanGeneratedQuantities",
     "SamplingTuning",
     "StanOptimization",
     "load_model",

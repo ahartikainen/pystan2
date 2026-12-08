@@ -10,6 +10,8 @@ from functools import cached_property
 
 import numpy as np
 
+from ._result import Result
+
 NUTS_COLUMNS = (
     "lp__",
     "accept_stat__",
@@ -215,12 +217,14 @@ class _LegacyHolder(dict):
         self.adaptation_info = fit._adaptation[chain]
 
 
-class StanFit:
+class StanFit(Result):
     """In-memory sampling result; raw storage is (draw, chain, scalar column).
 
     Accessors return read-only views when possible. A chain concatenation with
     discarded warmup, advanced indexing, dtype conversions or permutations can copy.
     """
+
+    _primary_group = "posterior"
 
     def __init__(
         self,
@@ -414,6 +418,25 @@ class StanFit:
             },
         )
 
+    def to_numpy(self, *, inc_warmup=False, concat_chains=False, copy=False):
+        """Return flat scalar columns in native draw/chain order."""
+        raw = self.draws(inc_warmup=inc_warmup, concat_chains=concat_chains)
+        return raw.copy(order="F") if copy else raw
+
+    def to_pandas(self, vars=None, *, inc_warmup=False):
+        """Return a chain-major tabular representation."""
+        return self.draws_pd(vars, inc_warmup=inc_warmup)
+
+    @property
+    def diagnostics(self):
+        """Return the retained native diagnostic columns."""
+        return self.method_variables()
+
+    @property
+    def posterior(self):
+        """Primary labeled result."""
+        return self.to_xarray()
+
     @cached_property
     def _permutations(self):
         # Identical permutation across all variables in a chain, preserving joint draws.
@@ -593,21 +616,11 @@ class StanFit:
                 groups[name] = {key: np.asarray(self.data[key]) for key in _names(keys)}
         return groups
 
-    def to_datatree(self, *, coords=None, dims=None, save_warmup=False, **kwargs):
-        """ArviZ 1.x DataTree via its supported nested-dictionary conversion API."""
-        from arviz_base import from_dict
+    def to_datatree(self, *, coords=None, dims=None, save_warmup=True, **kwargs):
+        """Build an ArviZ-style xarray DataTree, without importing ArviZ."""
+        from ._result_xarray import draw_tree
 
-        groups = self._groups(save_warmup=save_warmup, **kwargs)
-        tree = from_dict(
-            groups,
-            coords={**(coords or {}), "chain": list(self.chain_ids)},
-            dims=dims,
-            save_warmup=save_warmup,
-        )
-
-        if "posterior" in tree.children:
-            tree.posterior.attrs["inference_method"] = self.method
-        return tree
+        return draw_tree(self, coords=coords, dims=dims, save_warmup=save_warmup, **kwargs)
 
     def to_inference_data(self, *, coords=None, dims=None, save_warmup=False, **kwargs):
         """Explicit adapter for older ArviZ 0.x InferenceData installations."""
@@ -643,12 +656,31 @@ class StanFit:
         )
 
 
-class StanOptimization:
+class StanOptimization(Result):
     """One optimized point, not posterior samples."""
 
+    method = "optimize"
+    _primary_group = "optimum"
+
     def __init__(
-        self, output, layout, parameter_layout, *, jacobian, algorithm, seed, data, messages
+        self,
+        output,
+        layout,
+        parameter_layout,
+        *,
+        jacobian,
+        algorithm,
+        seed,
+        data,
+        messages,
+        model_name="anon_model",
+        model_code="",
     ):
+        output = np.asarray(output)
+        if output.dtype != np.float64 or output.shape != (1, 1, len(layout.columns)):
+            raise ValueError("Invalid optimization output buffer")
+        self.model_name = model_name
+        self.model_code = model_code
         self._output = output
         self._output.setflags(write=False)
         self._layout = layout
@@ -698,3 +730,71 @@ class StanOptimization:
         if name == "value":
             return self.lp
         return self.stan_variable(name)
+
+    def variable(self, name, *, copy=False):
+        """Return a parameter estimate with no artificial sampling axes."""
+        value = self.stan_variable(name)
+        return np.array(value, copy=True) if copy else value
+
+    def to_numpy(self, *, copy=False):
+        """Return the flat point estimate and native diagnostic columns."""
+        return self.optimized_params_np.copy() if copy else self.optimized_params_np
+
+    def to_pandas(self):
+        """Return a one-row table of scalar output columns."""
+        import pandas as pd
+
+        return pd.DataFrame([self.optimized_params_np], columns=self.column_names)
+
+    @property
+    def diagnostics(self):
+        """Native termination status and objective."""
+        return {
+            "lp": self.lp,
+            "termination_code": self.termination_code,
+            "converged": self.converged,
+        }
+
+    def to_datatree(self, *, coords=None, dims=None):
+        """Return the optimum and separate optimization diagnostics."""
+        from ._result_xarray import optimization_tree
+
+        return optimization_tree(self, coords=coords, dims=dims)
+
+
+class StanMCMC(StanFit):
+    """NUTS draws, warmup, diagnostics and optional tuning."""
+
+    @property
+    def sample_stats(self):
+        """Labeled sampling diagnostics."""
+        return self.to_xarray(group="sample_stats")
+
+    @property
+    def warmup_posterior(self):
+        """Labeled saved warmup, or None if not retained."""
+        return self.to_xarray(group="warmup_posterior") if self._warmup else None
+
+
+class StanFixedParam(StanFit):
+    """Fixed-parameter simulation; not a Markov-chain posterior fit."""
+
+    _primary_group = "fixed_param"
+
+
+class StanVariational(StanFit):
+    """Approximate ADVI draws and the reported variational center."""
+
+
+class StanLaplace(StanFit):
+    """Draws from the Gaussian Laplace approximation."""
+
+
+class StanPathfinder(StanFit):
+    """Approximate draws from a single Pathfinder path."""
+
+
+class StanGeneratedQuantities(StanFit):
+    """Generated quantities associated with an existing result."""
+
+    _primary_group = "generated_quantities"

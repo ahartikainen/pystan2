@@ -82,7 +82,7 @@ def test_legacy_and_pickle(fit):
 
 
 def test_arviz(fit):
-    pytest.importorskip("arviz_base")
+    pytest.importorskip("xarray")
     tree = fit.to_datatree(
         posterior_predictive="y_rep",
         log_likelihood={"y": "log_lik"},
