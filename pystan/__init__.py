@@ -2,6 +2,7 @@
 
 from ._build import MATH_VERSION, STAN_VERSION, BuildError, install_stan, prepare_stan, stanc
 from ._external import ExternalFunction
+from ._tuning import SamplingTuning
 from .fit import StanFit, StanOptimization
 from .model import StanModel, stan
 
@@ -10,6 +11,7 @@ __all__ = [
     "StanModel",
     "ExternalFunction",
     "StanFit",
+    "SamplingTuning",
     "StanOptimization",
     "load_model",
     "stan",

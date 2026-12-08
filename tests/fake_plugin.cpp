@@ -12,6 +12,12 @@ extern "C" const char* ps_adaptation(void*) noexcept { return "Step size = 1\n";
 extern "C" int ps_run(void*, const char*, const ps_options* o, double* out, size_t rows,
                       size_t cols, size_t stride, const size_t* selected, ps_cancel_fn cancel, void* arg,
                       ps_progress_fn progress, void* progress_arg, char*, size_t) noexcept {
+  if (o->tuning) {
+    o->tuning->stepsize = 0.125;
+    o->tuning->has_step = 1;
+    for (size_t j = 0; j < o->tuning->length; ++j) o->tuning->values[j] = 1.0;
+    o->tuning->has_metric = 1;
+  }
   for (size_t r = 0; r < rows; ++r) {
     if (cancel(arg)) return 1;
     if (progress) progress(progress_arg, 0, r+1);

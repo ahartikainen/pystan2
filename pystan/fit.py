@@ -277,6 +277,36 @@ class StanFit:
         self.flatnames = [_legacy_name(n) for n in self._legacy_cols]
 
     @property
+    def tuning(self):
+        """Full-precision nominal NUTS tuning, or None for other methods."""
+        return getattr(self, "_tuning", None)
+
+    @property
+    def inverse_metric(self):
+        """Per-chain inverse mass matrices on the unconstrained scale."""
+        return None if self.tuning is None else self.tuning.inverse_metric
+
+    @property
+    def step_size(self):
+        """Per-chain nominal (unjittered) step sizes."""
+        return None if self.tuning is None else self.tuning.step_size
+
+    @property
+    def last_position(self):
+        """Last saved constrained parameter values, one mapping per chain.
+
+        With thinning, this need not be the last internal transition state.
+        Requires that every parameter was retained in the output.
+        """
+        names = getattr(self, "_parameter_names", None)
+        if names is None or any(name not in self._layout.variables for name in names):
+            raise ValueError("Fit does not retain every required parameter")
+        return [
+            {name: np.array(self.variable(name)[-1, c], copy=True) for name in names}
+            for c in range(self.chains)
+        ]
+
+    @property
     def sampling_profile(self):
         """Native per-chain timing report, or None unless profiling was enabled."""
         return getattr(self, "_sampling_profile", None)

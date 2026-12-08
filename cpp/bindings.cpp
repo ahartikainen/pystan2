@@ -3,9 +3,11 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
 #include <atomic>
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <memory>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -409,6 +411,14 @@ class Library {
     int code;
     std::string adaptation;
     ps_profile timing{};
+    ps_tuning tuning{};
+    std::vector<double> metric_values;
+    std::string metric_json;
+    if (settings.contains("inverse_metric_json") && !settings["inverse_metric_json"].is_none()) {
+      metric_json = settings["inverse_metric_json"].cast<std::string>();
+      o.inverse_metric_json = metric_json.c_str();
+    }
+    const bool return_tuning = settings.contains("return_tuning") && settings["return_tuning"].cast<bool>();
     bool profile = settings.contains("profile") && settings["profile"].cast<bool>();
     o.profile = profile ? &timing : nullptr;
     using Clock = std::chrono::steady_clock;
@@ -417,6 +427,19 @@ class Library {
       auto start = profile ? Clock::now() : Clock::time_point{};
       auto m = model(data, o.seed);
       auto ready = profile ? Clock::now() : Clock::time_point{};
+      if (return_tuning && o.adapt) {
+        const auto n = num_params_(m.get());
+        if (o.metric == 2 && n && n > std::numeric_limits<size_t>::max() / n)
+          throw std::overflow_error("Dense metric size overflow");
+        metric_values.resize(o.metric == 2 ? n*n : n);
+        if (o.metric == 1) {
+          std::fill(metric_values.begin(), metric_values.end(), 1.0);
+          tuning.has_metric = 1;
+        }
+        tuning.values = metric_values.data();
+        tuning.length = metric_values.size();
+        o.tuning = &tuning;
+      }
       if (profile) timing.construction_seconds = std::chrono::duration<double>(ready - start).count();
       code = run_(m.get(), init.c_str(), &o, ptr, rows, cols, stride,
                   selected.empty() ? nullptr : selected.data(), &Cancel::check, &cancel, progress ? &Progress::publish : nullptr,
@@ -425,13 +448,25 @@ class Library {
       if (code == 0) adaptation = adaptation_(m.get());
     }
     if (code != 0) throw std::runtime_error("Stan service failed (" + std::to_string(code) + "): " + error.data());
-    if (profile) {
+    if (profile || return_tuning) {
       py::dict result;
+      if (profile) {
 #define PS_TIME(x) result[#x] = timing.x
       PS_TIME(construction_seconds); PS_TIME(service_seconds); PS_TIME(initialization_seconds);
       PS_TIME(warmup_seconds); PS_TIME(sampling_seconds); PS_TIME(storage_seconds);
       PS_TIME(forward_seconds); PS_TIME(output_seconds); PS_TIME(forward_calls); PS_TIME(output_calls);
 #undef PS_TIME
+      }
+      if (return_tuning && o.adapt) {
+        if (!tuning.has_step || !tuning.has_metric)
+          throw std::runtime_error("Stan did not report complete adapted tuning");
+        py::array_t<double> values(metric_values.size());
+        std::copy(metric_values.begin(), metric_values.end(), values.mutable_data());
+        py::dict tuned;
+        tuned["stepsize"] = tuning.stepsize;
+        tuned["inverse_metric"] = values;
+        result["tuning"] = tuned;
+      }
       return py::make_tuple(std::string(error.data()), adaptation, result);
     }
     return py::make_tuple(std::string(error.data()), adaptation);

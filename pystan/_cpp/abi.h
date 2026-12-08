@@ -12,12 +12,18 @@
 #endif
 
 // No C++ ownership, STL objects, exceptions, or Python objects cross this ABI.
-#define PS_ABI_VERSION 9
+#define PS_ABI_VERSION 10
 // Optional per-chain profiling; owned by the caller for the duration of ps_run.
 struct ps_profile {
   double construction_seconds, service_seconds, initialization_seconds, warmup_seconds,
          sampling_seconds, storage_seconds, forward_seconds, output_seconds;
   uint64_t forward_calls, output_calls;
+};
+struct ps_tuning {
+  double stepsize;
+  double* values;
+  size_t length;
+  int32_t has_step, has_metric;
 };
 struct ps_options {
   uint32_t seed, chain;
@@ -30,6 +36,8 @@ struct ps_options {
   ps_profile* profile;
   int32_t save_transformed, save_generated;
   int32_t metric; // 0 diagonal, 1 unit, 2 dense
+  const char* inverse_metric_json; // optional Stan metric context
+  ps_tuning* tuning; // optional structured adaptation output
 };
 // 0 = NUTS, 1 = fixed parameter, 2 = LBFGS, 3 = BFGS, 4 = Newton,
 // 5 = meanfield, 6 = fullrank, 7 = Laplace, 8 = single-path Pathfinder.

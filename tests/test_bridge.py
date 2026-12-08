@@ -399,3 +399,32 @@ def test_sampling_profile(fake_model):
         assert chain["service_seconds"] >= 0
         assert chain["construction_seconds"] >= 0
     assert fake_model.sample(chains=1, iter_warmup=0, iter_sampling=1).sampling_profile is None
+
+
+@pytest.mark.bridge
+@pytest.mark.parametrize("metric", ["diag_e", "dense_e", "unit_e"])
+def test_tuning_roundtrip(fake_model, tmp_path, metric):
+    from pystan import SamplingTuning
+
+    fit = fake_model.sample(chains=2, iter_warmup=4, iter_sampling=3, metric=metric)
+    assert fit.tuning.metric == metric
+    np.testing.assert_array_equal(fit.step_size, [0.125, 0.125])
+    assert fit.inverse_metric.shape == ((2, 1, 1) if metric == "dense_e" else (2, 1))
+    path = tmp_path / "tuning.json"
+    fit.tuning.save(path)
+    restored = SamplingTuning.load(path)
+    assert restored.to_dict() == fit.tuning.to_dict()
+    repeated = fake_model.sample(
+        chains=2,
+        iter_warmup=0,
+        iter_sampling=2,
+        tuning=restored,
+        inits=fit.last_position,
+        profile=True,
+    )
+    assert repeated.tuning.to_dict() == restored.to_dict()
+    assert "tuning" not in repeated.sampling_profile["chains"][1]
+    with pytest.raises(ValueError, match="chain IDs"):
+        fake_model.sample(chains=1, iter_warmup=0, iter_sampling=2, tuning=restored)
+    with pytest.raises(ValueError, match="combined"):
+        fake_model.sample(chains=2, iter_warmup=0, iter_sampling=2, tuning=restored, step_size=0.1)

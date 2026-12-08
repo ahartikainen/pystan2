@@ -12,6 +12,7 @@ import os
 import secrets
 import tempfile
 import time
+import warnings
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -21,6 +22,8 @@ from threading import RLock
 import numpy as np
 
 from . import _build
+from ._tuning import METRICS as _METRICS
+from ._tuning import SamplingTuning, metric_array, step_array
 from .fit import (
     FIXED_COLUMNS,
     LAPLACE_COLUMNS,
@@ -157,7 +160,6 @@ def _inits(init, ids, radius):
     return result
 
 
-_METRICS = {"diag_e": 0, "unit_e": 1, "dense_e": 2}
 _METRIC_SERVICES = {0: "nuts", 1: "nuts_unit", 2: "nuts_dense"}
 
 
@@ -434,6 +436,9 @@ class StanModel:
         chain_ids=None,
         control=None,
         metric=None,
+        inverse_metric=None,
+        step_size=None,
+        tuning=None,
         fixed_param=False,
         init_radius=2.0,
         pars=None,
@@ -463,13 +468,25 @@ class StanModel:
             raise ValueError("Total iterations exceed the Stan service's int range")
         if fixed_param and warmup:
             raise ValueError("fixed_param requires iter_warmup=0")
-        if fixed_param and (control or metric is not None):
+        if fixed_param and (
+            control or any(v is not None for v in (metric, inverse_metric, step_size, tuning))
+        ):
             raise ValueError("NUTS control options are not applicable to fixed_param")
         seed = _seed(seed)
         ids = _chain_ids(chains, chain_ids)
         input_data = _json_mapping(data)
         encoded = _encode(input_data)
         initial = _inits(inits, ids, _real(init_radius, "init_radius"))
+        if tuning is not None:
+            if not isinstance(tuning, SamplingTuning):
+                raise TypeError("tuning must be a SamplingTuning record")
+            if any(v is not None for v in (metric, inverse_metric, step_size)) or (
+                control and any(k in control for k in ("metric", "stepsize"))
+            ):
+                raise ValueError("tuning cannot be combined with explicit metric or step size")
+            metric = tuning.metric
+        if step_size is not None and control and "stepsize" in control:
+            raise ValueError("step_size conflicts with control['stepsize']")
         control_options = _control(control, warmup, metric)
         diagnostics = FIXED_COLUMNS if fixed_param else NUTS_COLUMNS
         library = self._service_library(
@@ -486,6 +503,45 @@ class StanModel:
         metadata_seconds = time.perf_counter() - metadata_start if profile else None
         if nparams == 0 and not fixed_param:
             raise ValueError("Model has no unconstrained parameters; use fixed_param=True")
+        param_layout, _ = _Layout.from_metadata(metadata, (), parameters_only=True)
+        coordinates = tuple(
+            line.split("\t")[1] for line in metadata.splitlines() if line.startswith("U\t")
+        )
+        metric_name = next(
+            name for name, code in _METRICS.items() if code == control_options["metric"]
+        )
+        initial_metrics, initial_steps, metric_json = None, None, [None] * chains
+        if not fixed_param:
+            # Include C++ and user headers, not only the Stan source string.
+            model_fingerprint = _build._hash(
+                self.model_code,
+                getattr(self, "_cppcode", ""),
+                *(item for pair in sorted(getattr(self, "_headers", {}).items()) for item in pair),
+            )
+            data_fingerprint = _build._hash(json.dumps(input_data, sort_keys=True, allow_nan=False))
+            if tuning is not None:
+                if (
+                    tuning.model_fingerprint != model_fingerprint
+                    or tuning.unconstrained_param_names != coordinates
+                    or tuning.chain_ids != tuple(ids)
+                ):
+                    raise ValueError("Tuning model, coordinate order or chain IDs do not match")
+                if tuning.data_fingerprint != data_fingerprint:
+                    warnings.warn(
+                        "Reusing tuning on different data; verify adaptation and diagnostics",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                inverse_metric, step_size = tuning.inverse_metric, tuning.step_size
+            if metric_name == "unit_e" and inverse_metric is not None and tuning is None:
+                raise ValueError("Unit metric does not accept a custom inverse_metric")
+            initial_metrics = metric_array(metric_name, inverse_metric, chains, nparams)
+            initial_steps = step_array(
+                control_options["stepsize"] if step_size is None else step_size, chains
+            )
+            if inverse_metric is not None and metric_name != "unit_e":
+                metric_json = [_encode({"inv_metric": arr.tolist()}) for arr in initial_metrics]
+
         selection = None
         if output_vars is not None:
             layout, selection = layout.select(output_vars)
@@ -522,16 +578,24 @@ class StanModel:
             "algorithm": int(bool(fixed_param)),
             "threads_per_chain": threads_per_chain,
             "profile": bool(profile),
+            "return_tuning": not fixed_param,
         }
         messages, adaptation = [""] * chains, [""] * chains
         timings = [None] * chains
+        adapted_metrics, adapted_steps = [None] * chains, [None] * chains
 
         def run(index):
             init_json, radius = initial[index]
             return library.run(
                 encoded,
                 init_json,
-                {**settings, "chain": ids[index], "init_radius": radius},
+                {
+                    **settings,
+                    "chain": ids[index],
+                    "init_radius": radius,
+                    "stepsize": settings["stepsize"] if fixed_param else initial_steps[index],
+                    "inverse_metric_json": metric_json[index],
+                },
                 draws,
                 index,
                 cancel,
@@ -595,7 +659,17 @@ class StanModel:
                             result = future.result()
                             messages[c], adaptation[c] = result[:2]
                             if profile:
-                                timings[c] = result[2]
+                                timings[c] = {
+                                    key: value
+                                    for key, value in result[2].items()
+                                    if key != "tuning"
+                                }
+                            if not fixed_param and control_options["adapt"]:
+                                tuned = result[2]["tuning"]
+                                adapted_metrics[c] = tuned["inverse_metric"].reshape(
+                                    initial_metrics[c].shape
+                                )
+                                adapted_steps[c] = tuned["stepsize"]
                             finished.add(c)
                         poll()
                 except BaseException:
@@ -618,6 +692,17 @@ class StanModel:
             messages=messages,
             adaptation=adaptation,
         )._attach_library(library)
+        fit._parameter_names = tuple(param_layout.variables)
+        if not fixed_param:
+            fit._tuning = SamplingTuning(
+                metric_name,
+                np.stack(adapted_metrics) if control_options["adapt"] else initial_metrics,
+                np.asarray(adapted_steps) if control_options["adapt"] else initial_steps,
+                tuple(ids),
+                coordinates,
+                model_fingerprint,
+                data_fingerprint,
+            )
         if profile:
             fit._sampling_profile = {
                 "wall_seconds": time.perf_counter() - started_at,
@@ -664,6 +749,9 @@ class StanModel:
         output_vars = kwargs.pop("output_vars", None)
         profile = kwargs.pop("profile", False)
         metric = kwargs.pop("metric", None)
+        inverse_metric = kwargs.pop("inverse_metric", None)
+        step_size = kwargs.pop("step_size", None)
+        tuning = kwargs.pop("tuning", None)
         save_transformed = kwargs.pop("save_transformed", True)
         save_generated = kwargs.pop("save_generated", True)
         threads_per_chain = kwargs.pop("threads_per_chain", 1)
@@ -684,6 +772,9 @@ class StanModel:
             chain_ids=chain_ids,
             control=control,
             metric=metric,
+            inverse_metric=inverse_metric,
+            step_size=step_size,
+            tuning=tuning,
             fixed_param=fixed,
             init_radius=init_radius,
             pars=pars if pars is not None and len(pars) else None,

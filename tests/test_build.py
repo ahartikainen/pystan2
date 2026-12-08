@@ -162,7 +162,7 @@ extern "C" __attribute__((visibility("default"))) int answer() {
     assert not any("ps_prepare" in call for call in calls)
     common = next((root / _build._CACHE).glob("common-*"))
     objects = list(common.glob("*.o"))
-    assert len(objects) == 9
+    assert len(objects) == 11
     headers = list(common.glob("*.gch")) + list(common.glob("*.pch"))
     assert len(headers) == int(use_pch)
     if use_pch and compiler_name == "g++":

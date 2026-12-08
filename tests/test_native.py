@@ -601,3 +601,37 @@ model { x[1] ~ normal(0, 1); x[2] ~ normal(0.9*x[1], 0.3); }
         assert model.build_info["service_builds"]["nuts_" + metric.split("_")[0]]
     if warmup:
         assert all("Step size = " in s for s in fit.get_adaptation_info())
+
+
+@pytest.mark.parametrize(
+    "metric,inv",
+    [("diag_e", [1.25, 0.3]), ("dense_e", [[1.25, 0.1], [0.1, 0.3]]), ("unit_e", None)],
+)
+def test_reuse_native_tuning(metric, inv):
+    model = StanModel(model_code="parameters { vector[2] x; } model { x ~ normal(0, 1); }")
+    kw = dict(
+        chains=2,
+        iter_warmup=60,
+        iter_sampling=25,
+        metric=metric,
+        inverse_metric=inv,
+        step_size=[0.1, 0.2],
+        inits=0,
+        seed=19,
+    )
+    fit = model.sample(**kw)
+    assert np.isfinite(fit.inverse_metric).all() and (fit.step_size > 0).all()
+    repeated = model.sample(
+        chains=2,
+        iter_warmup=0,
+        iter_sampling=5,
+        tuning=fit.tuning,
+        inits=fit.last_position,
+        seed=20,
+    )
+    np.testing.assert_array_equal(repeated.inverse_metric, fit.inverse_metric)
+    np.testing.assert_array_equal(repeated.step_size, fit.step_size)
+    np.testing.assert_allclose(
+        repeated.draws()[:, :, repeated.column_names.index("stepsize__")],
+        np.broadcast_to(fit.step_size[None, :], (5, 2)),
+    )
