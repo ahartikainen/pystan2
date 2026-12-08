@@ -327,3 +327,40 @@ limited to a fixed-unit-scale Gaussian likelihood with data-only X and y,
 and does not support third derivatives. The generic single-HVP path remains
 unchanged. Parallel contexts may consume substantially more memory. Numerical
 error checks are empirical and are not formal floating-point bounds.
+
+
+## Sampling performance series (2026-12-08)
+
+Based on the curvature-performance source archive. Five functional commits
+plus benchmark/documentation add optional native phase/forward/output timing,
+output-block flags, lazy unit/dense NUTS, full-precision tuning reuse and
+opt-in Hessian/Pathfinder initialization. Existing NUTS algorithms and default
+compilation profile remain unchanged; private ABI v10 requires rebuilding
+old plugins.
+
+Executed locally with Python 3.13, Ruff 0.17.6 and GCC using the installed
+PyTorch pybind11 3.0.1 headers (project pins 3.1.0):
+
+- Actual pybind11 extension compiled against the new private ABI.
+- `pytest -q -m 'not native'`: 81 passed, 4 skipped, 48 deselected.
+  The four skips are unavailable optional fixtures/backends in this
+  environment; the one warning is from a synthetic ArviZ fixture.
+  Reran the two real-Eigen C++ Gaussian-kernel fixtures with an explicit
+  local include path: both passed.
+- Build graph/PCH/LTO fixtures for GCC and Clang, Windows compiler-command
+  fixtures, bridge fixture, output layout, profile/tuning plumbing,
+  tuning validation and analytical initialization tests passed.
+- Checked the installed ArviZ 1.1.0 ESS/R-hat DataTree interface on a synthetic
+  normal sample, not the pinned analysis extra or actual Stan benchmark.
+
+The pinned Stan and Stan Math source trees are not installed locally and could
+not be downloaded here. Native adapters were written against the published
+Stan 2.40 interfaces, but the 48 real native test cases (including 17 new
+cases) require CI. In particular check profile-enabled draw equality,
+all four output-block flag combinations, output-block execution skipping,
+unit/dense metrics with and without adaptation, structured adaptation output,
+reused tuning, and approximation initialization. No native sampling speedup
+has been measured for this revision. The benchmark separates profiled and
+unprofiled runs; reverse-mode sweep, tree construction, and metric
+adaptation are not independently timed. OpenCL, shared model contexts,
+model-specific service instantiation, PGO, and PosteriorDB remain future work.

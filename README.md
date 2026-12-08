@@ -318,7 +318,7 @@ loaded by this implementation. New fit pickles contain NumPy data; new model
 pickles contain generated source and rebuild/load the library on restoration.
 As with all Python pickles, never unpickle untrusted data.
 
-NUTS with diagonal metric (adapted or not) and fixed-parameter sampling remain
+NUTS with diagonal, unit or dense metric (adapted or not) and fixed-parameter sampling remain
 available. Legacy arguments not supported raise explicit errors.
 `check_hmc_diagnostics`, `verbose` and model-name obfuscation are compatibility
 placeholders. No automatic R-hat, ESS, plotting or other analysis is included.
@@ -475,8 +475,8 @@ compiler and Stan version, and is not included in default Windows CI. No
 MinGW integration is enabled in the main build. The nutpie helper has not
 been tested with real nutpie in this environment.
 
-Other current limitations: dense/unit metric, static HMC, custom inverse
-metrics, multi-path Pathfinder, profile/CSV/diagnostic file output, complex
+Other current limitations: static HMC, multi-path Pathfinder, CSV/diagnostic
+file output, full reverse-AD/NUTS internal profiling, complex
 and tuple output, model-level standalone function export, and unsupported
 legacy options. Sampling uses current Stan algorithms, so results need not
 match old versions at identical seeds. ArviZ remains the analysis layer.
@@ -922,3 +922,147 @@ See [the paired Windows benchmark analysis](benchmarks/paired-windows-2026-12-08
 for the measured baseline, the mathematical derivations and the limits of
 these experiments. The specialized Stan models and user header must pass
 real-Stan CI before their performance or correctness is considered confirmed.
+
+
+## Sampling cost, output selection and initialization
+
+This update uses Stan's existing Euclidean NUTS services. The default remains
+`diag_e`, with adaptation when warmup is positive, all output blocks enabled,
+and profiling and approximate initialization disabled. No model rewrite or
+new runtime dependency is needed. Native ABI 10 invalidates older plugins.
+
+### Measure sampling before optimizing
+
+```python
+fit = model.sample(data, chains=4, iter_warmup=500, iter_sampling=1000, profile=True)
+print(fit.sampling_profile)
+```
+
+The report contains Python wall time (including any lazy builds), metadata
+construction time, and per-chain native construction, service, initialization,
+warmup, sampling, output generation, output storage and forward log-density
+call time/count. Phase boundaries are taken at Stan's iteration-start
+callbacks. Initialization includes sampler setup and the initial step-size
+search; warmup includes adaptation shutdown. These are elapsed times, not
+exclusive CPU times: parallel chains overlap, and output and forward times
+are included in the service time. Forward time excludes the reverse-mode
+sweep; it is not the full gradient time. Profiling adds clocks to native calls,
+so use unprofiled sampling as the timing baseline when quantifying overhead.
+
+### Skip computation of optional output blocks
+
+```python
+fit = model.sample(data, save_transformed=False, save_generated=False)
+gq = model.generate_quantities(previous_fit=fit, seed=201)
+```
+
+The flags reach the native model `write_array` interface; unlike `output_vars`,
+which filters storage, `save_generated=False` avoids executing the generated
+quantities block during saved transitions. `save_transformed=False` omits
+transformed parameters from output, but does not remove computations needed by
+the target or retained generated quantities. Parameter transforms needed for
+returned draws are still performed. A later generated-quantity call requires
+all constrained model parameters to have been retained. It uses a new RNG
+stream; it does not recreate exactly the omitted random values. Skipping
+randomized generated quantities may change the sampling trajectory at the
+same seed because Stan can share RNG consumption across output and sampling.
+
+### Choose and reuse a metric
+
+```python
+from pystan import SamplingTuning
+
+fit = model.sample(data, metric="dense_e", chains=4)
+print(fit.inverse_metric.shape, fit.step_size.shape)
+fit.tuning.save("tuning.json")
+restored = SamplingTuning.load("tuning.json")
+fit2 = model.sample(
+    data, chains=4, tuning=restored, inits=fit.last_position, seed=202, iter_warmup=200
+)
+```
+
+`unit_e`, `diag_e`, and `dense_e` compile the corresponding existing Stan
+service. Unit and dense services are built lazily; default NUTS compilation
+still only builds diagonal NUTS. Use `services="all"` to prebuild them all.
+`inverse_metric=` accepts a shared or per-chain positive diagonal vector or
+symmetric positive definite matrix in **unconstrained** Stan coordinate order.
+For dense and diagonal NUTS, the inverse mass matrix is typically an estimate
+of the posterior covariance, not its inverse. `step_size=` accepts a scalar
+or a vector in chain order. These settings initialize adaptation when it is
+engaged. Stan's step-size search and adaptation may replace them. With no
+adaptation they are fixed (except for explicit step-size jitter).
+
+Tuning is captured from the full-precision structured writer, not rounded
+console output. Records include exact coordinate and chain IDs and a source
+fingerprint; different data produces a warning. A tuning record is not a
+sampler checkpoint or RNG state. `last_position` contains the last **saved**
+constrained values, not necessarily the last internal state when thinning.
+Use independent seeds for new runs and retain warmup unless the previous
+metric, initial values and diagnostics justify skipping it. With stochastic
+transformed data or changed external callbacks, matching source/data hashes
+do not guarantee an identical target. Diagnostics remain necessary.
+
+### Optional approximation-based initialization
+
+```python
+fit = model.sample(
+    data,
+    metric="dense_e",
+    initialization="hessian",
+    initialization_options={"hessian_method": "auto", "max_dimension": 256},
+    iter_warmup=500,
+)
+# Or use single-path Pathfinder to initialize positions and metric:
+fit = model.sample(
+    data,
+    metric="dense_e",
+    initialization="pathfinder",
+    initialization_options={"service_kwargs": {"num_draws": 200}},
+)
+print(fit.initialization_info)
+```
+
+Hessian initialization optimizes the Jacobian-adjusted log density, then
+uses a regularized inverse of the negative Hessian for dense covariance,
+or reciprocal regularized diagonal curvature for a diagonal approximation.
+If eigenvalues are nonpositive or too small, they are floored relative to
+the largest absolute curvature (with scale at least one). The mode is
+jittered independently for each chain; invalid positions lead to reduced
+jitter or a reported failure, not silently invalid initial values.
+Pathfinder selects finite draws without replacement and regularizes their
+sample covariance. Unit metric initialization only supplies positions.
+Both require positive warmup and engaged adaptation, and cannot be combined
+with explicit `inits`, `tuning` or `inverse_metric`. Default dimension limit
+256 is intentionally conservative for non-unit initialization. The mode or
+single-path approximation may be poor, especially for multimodal or highly
+non-Gaussian targets. The approximation seed differs from the sampling seed;
+with randomized transformed data, the approximation can target a different
+conditional model. Positions are checked against the actual sampling model.
+Neither option automatically reduces warmup or claims a speedup.
+
+### Sampling benchmark
+
+```sh
+python -m pip install -e ".[analysis]"
+python -m benchmarks.sampling --output sampling.json
+```
+
+Alternatively pass `--stan-home` to use an existing prepared Stan tree. The
+benchmark runs the same correlated Gaussian model for every variant, including
+an expensive deterministic generated-quantity block. It records an initial
+round including deferred compilation, then interleaves repeated prepared
+runs on the same host with matched seeds. Shorter warmup is compared against
+a dense-metric control with the same warmup length. It includes the cost of the tuning
+pilot separately, approximation cost, native profiling, divergence counts,
+leapfrog counts, result bytes, and optional bulk/tail ESS per wall second and
+R-hat. Initial preparation and the next profiling round include instrumentation;
+subsequent timed runs disable it. Inference quality
+and tuning reuse must be evaluated alongside runtime. Launch this separately
+on GitHub without merging into the default branch:
+
+```sh
+git push origin HEAD:refs/heads/benchmark/windows/sampling/run-01
+```
+
+The corresponding artifact is `paired-Windows-sampling.zip`. Actual real-Stan
+performance remains to be measured with this revision.

@@ -20,7 +20,7 @@ on:
       comparison:
         description: Compare configurations on the same runner
         type: choice
-        options: [all, services, simd, lto, profile, derivatives, jobs, threading, batch, curvature]
+        options: [all, services, simd, lto, profile, derivatives, jobs, threading, batch, curvature, sampling]
         default: all
 
 permissions:
@@ -45,7 +45,7 @@ jobs:
               branch = os.environ['GITHUB_REF_NAME'].split('/')
               # benchmark/windows/run-01 runs all; benchmark/windows/simd/run-01 runs one.
               selection = branch[2] if len(branch) >= 4 else 'all'
-          if selection != 'all' and selection not in comparisons + ['curvature']:
+          if selection != 'all' and selection not in comparisons + ['curvature', 'sampling']:
               raise ValueError(f'Unknown comparison: {selection}')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               output.write('comparisons=' + json.dumps(comparisons if selection == 'all' else [selection]) + '\n')
@@ -73,18 +73,21 @@ jobs:
         with:
           python-version: '3.13'
       - if: runner.os != 'Windows'
-        run: python -m pip install -e .
+        run: python -m pip install -e "${{ matrix.comparison == 'sampling' && '.[analysis]' || '.' }}"
       - if: runner.os == 'Windows'
         run: |
           python -m pip install ninja
-          python pystan/_toolchain.py -- python -m pip install -e .
+          python pystan/_toolchain.py -- python -m pip install -e "${{ matrix.comparison == 'sampling' && '.[analysis]' || '.' }}"
       - if: runner.os != 'Windows'
         shell: bash
         run: echo "PYSTAN_BENCH_HOME=$RUNNER_TEMP/pystan-paired" >> "$GITHUB_ENV"
       - if: runner.os == 'Windows'
         shell: pwsh
         run: Add-Content -Path $env:GITHUB_ENV -Value 'PYSTAN_BENCH_HOME=C:\stan-ci\paired'
-      - run: python -m benchmarks.paired --comparison ${{ matrix.comparison }} --output reports/${{ matrix.comparison }}.json
+      - if: matrix.comparison == 'sampling'
+        run: python -m benchmarks.sampling --output reports/sampling.json
+      - if: matrix.comparison != 'sampling'
+        run: python -m benchmarks.paired --comparison ${{ matrix.comparison }} --output reports/${{ matrix.comparison }}.json
       - if: always()
         uses: actions/upload-artifact@v4
         with:
