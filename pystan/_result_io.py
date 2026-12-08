@@ -120,7 +120,22 @@ def archive_tree(fit):
     """Return a complete result tree with lossless native storage metadata."""
     import xarray as xr
 
+    from ._restarts import InferenceRuns
     from .fit import StanOptimization
+
+    if isinstance(fit, InferenceRuns):
+        tree = xr.DataTree(
+            xr.Dataset(
+                attrs={
+                    "pystan_runs_schema": 1,
+                    "base_seed": fit.seed,
+                    "method": fit.method,
+                }
+            )
+        )
+        for i, run in fit.items():
+            tree[f"run_{i}"] = archive_tree(run)
+        return tree
 
     class_name = type(fit).__name__
     if _classes().get(class_name) is not type(fit):
@@ -180,6 +195,24 @@ def from_archive_tree(tree):
     """Reconstruct a detached result; no source compilation or pickle loading."""
     from ._tuning import SamplingTuning
     from .fit import StanOptimization, _Layout
+
+    if "pystan_runs_schema" in tree.attrs:
+        from ._restarts import InferenceRuns
+
+        count = len(tree.children)
+        if (
+            tree.attrs["pystan_runs_schema"] != 1
+            or not count
+            or set(tree.children) != {f"run_{i}" for i in range(1, count + 1)}
+        ):
+            raise ValueError("Invalid PyStan run collection archive")
+        result = InferenceRuns(
+            [from_archive_tree(tree[f"run_{i}"]) for i in range(1, count + 1)],
+            seed=tree.attrs["base_seed"],
+        )
+        if result.method != tree.attrs["method"]:
+            raise ValueError("Run collection method mismatch")
+        return result
 
     schema = tree.attrs.get("pystan_result_schema")
     if schema not in _READABLE_SCHEMAS or _ARCHIVE not in tree.children:
@@ -291,7 +324,7 @@ def save_result(fit, path, *, format=None, engine="h5netcdf", zarr_format=3, ove
 
 
 def load_fit(path, *, format=None, engine="h5netcdf"):
-    """Load a saved result into its original result class, independently of Stan."""
+    """Load a saved result or restart collection independently of Stan."""
     import xarray as xr
 
     path = Path(path).expanduser()

@@ -11,7 +11,8 @@ class InferenceCancelled(RuntimeError):
 class CancellationToken:
     """Thread-safe, sticky stop request; never forcibly kills a thread.
 
-    Native services observe the request at their next interrupt callback.
+    Native services observe the request at their next interrupt or supported
+    output callback.
     Compilation and individual long-running native operations are not preempted.
     Use one token per inference call (including its internal preparation calls).
     """

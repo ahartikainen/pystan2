@@ -450,3 +450,81 @@ def test_service_default_and_cli_jobs(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["pystan", "install", "--jobs", "0"])
     with pytest.raises(SystemExit):
         cli.main()
+
+
+@pytest.mark.parametrize("compiler_name", ["g++", "clang++"])
+@pytest.mark.skipif(os.name == "nt", reason="POSIX compiler fixture")
+def test_advi_diagnostic_cancellation(tmp_path, compiler_name):
+    compiler = shutil.which(compiler_name)
+    if compiler is None:
+        pytest.skip(f"{compiler_name} is unavailable")
+    header = tmp_path / "stan/callbacks/writer.hpp"
+    header.parent.mkdir(parents=True)
+    header.write_text(
+        """
+#pragma once
+#include <string>
+#include <vector>
+namespace stan::callbacks {
+struct writer {
+  virtual ~writer() = default;
+  virtual void operator()(const std::string&) {}
+  virtual void operator()(const std::vector<std::string>&) {}
+  virtual void operator()(const std::vector<double>&) {}
+  virtual bool is_valid() const noexcept { return false; }
+};
+}
+""",
+        encoding="utf-8",
+    )
+    source = tmp_path / "main.cpp"
+    source.write_text(
+        """
+#include "variational_history.hpp"
+#include <cassert>
+int cancelled(void* p) { return *static_cast<bool*>(p); }
+int append(void* p, const double* values, size_t n) {
+  assert(n == 3 && values[2] == -0.123456789012345);
+  ++*static_cast<int*>(p);
+  return 0;
+}
+int main() {
+  bool stop = false;
+  int rows = 0;
+  ps_options o{};
+  o.history = append; o.history_arg = &rows;
+  for (int capture : {1, 0}) {
+    if (!capture) o.history = nullptr;
+    ps::VariationalHistory d(o, cancelled, &stop);
+    d(std::string("iter,time_in_seconds,ELBO"));
+    std::vector<double> row{10, 0.1, -0.123456789012345};
+    d(row);
+    assert(rows == 1);
+    stop = true;
+    try { d(row); assert(false); }
+    catch (const std::runtime_error& e) {
+      assert(std::string(e.what()) == "Sampling cancelled");
+    }
+    assert(rows == 1);
+    stop = false;
+  }
+}
+""",
+        encoding="utf-8",
+    )
+    executable = tmp_path / "advi"
+    subprocess.run(
+        [
+            compiler,
+            "-std=c++17",
+            "-I",
+            str(tmp_path),
+            "-I",
+            str(_build._CPP),
+            str(source),
+            "-o",
+            str(executable),
+        ],
+        check=True,
+    )
+    subprocess.run([str(executable)], check=True)

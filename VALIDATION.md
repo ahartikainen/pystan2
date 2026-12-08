@@ -508,3 +508,37 @@ Base: recovered `pystan2-2.2026.12.5-ipywidgets-dashboard.zip` (archive commit
   internal variational parameter/gradient trajectories. Pathfinder, Laplace
   Hessian records, live history streaming and exact continuation are still
   separate tasks. No WASM implementation or browser validation is included.
+
+## Live histories, structured diagnostics and independent restarts (2026-12-08)
+
+- Private plugin ABI 12 and result archive schema 3 (reads 1 and 2). Rebuild
+  the extension and native model libraries. No new required Python dependencies.
+- Optimizer and ADVI histories are published in immutable copied batches;
+  Pathfinder uses Stan's structured diagnostic writer, retaining a numerical
+  subset with native unconstrained coordinate names and NaN for missing fields.
+  The upstream writer does not expose per-iteration ELBO. Laplace retains the
+  native mode/gradient/Hessian without extra derivative calculations.
+- Independent optimizer/ADVI restarts preassign distinct seeds, deliver user
+  callbacks on the calling thread, retain independent result objects and
+  support a collection archive. Only converged optimizers with finite objective
+  values are eligible for automatic best-run selection. Scores must refer to the
+  same target. ADVI scores are noisy and no automatic best fit is chosen.
+- ADVI cancellation now checks diagnostic evaluations and saved draw boundaries
+  even with history disabled. It cannot interrupt an individual stochastic
+  gradient evaluation or the whole adaptation phase before the next callback.
+- Local bridge compiled with GCC, CPython 3.13 and pybind11 3.0.1 headers
+  (rather than pinned 3.1.0). C++ adapter fixtures compiled and ran on both
+  GCC and Clang; the synthetic plugin verifies transport, not Stan algorithms.
+- Ruff 0.17.6 formatting and lint passed. Non-native regression suite:
+  **146 passed, 31 skipped, 56 deselected**. Three additional disk-archive
+  tests were subsequently added and run separately: all skipped because the
+  optional h5netcdf/Zarr packages are absent. Tests include live batches,
+  callback errors, bounded trace storage, DataTree restoration, serial/parallel
+  seed assignment, restart cancellation and diagnostic stop boundaries.
+- Actual pinned Stan/Math build tree is unavailable. The 56 native tests,
+  including the new structured histories and restarts, have not been executed.
+  Actual ipywidgets frontend rendering and disk archive round trips have not
+  been validated locally. Linux/macOS/Windows CI remains required.
+- Complete optimizer line search/gradient traces, ADVI distribution states,
+  Pathfinder ELBO/internal matrices, exact checkpoints and continuation,
+  CmdStan CSV interchange and PyStan3 API adapters are not implemented here.

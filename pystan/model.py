@@ -1204,6 +1204,16 @@ class StanModel:
         fit._inference_settings["threads"] = _int(threads, "threads", 1)
         return self._record_result_provenance(fit.set_labels(coords=coords, dims=dims))
 
+    def optimize_restarts(self, data=None, **kwargs):
+        """Run independent optimizers; return an ordered InferenceRuns collection.
+
+        ``runs``, ``parallel_runs``, ``seed`` and ``inits`` govern restarts;
+        remaining options are passed to :meth:`optimize` for each run.
+        """
+        from ._restarts import run_restarts
+
+        return run_restarts(self, "optimize", data, **kwargs)
+
     def optimizing(
         self,
         data=None,
@@ -1336,6 +1346,12 @@ class StanModel:
                 raise TypeError("Specify draws or output_samples, not both")
             kwargs["output_samples"] = draws
         return self.variational(data, **kwargs)
+
+    def vi_restarts(self, data=None, **kwargs):
+        """Run independent ADVI fits without pooling approximate draws."""
+        from ._restarts import run_restarts
+
+        return run_restarts(self, "vi", data, **kwargs)
 
     def vb(self, data=None, *, seed=None, init="random", algorithm="meanfield", **kwargs):
         """Core legacy ADVI mapping; no CSV or diagnostic files are generated."""

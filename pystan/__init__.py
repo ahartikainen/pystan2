@@ -5,6 +5,7 @@ from ._cancel import CancellationToken, InferenceCancelled
 from ._external import ExternalFunction
 from ._notebook import NotebookInference
 from ._progress import HistoryBatch
+from ._restarts import InferenceRuns
 from ._result_io import load_fit
 from ._tuning import SamplingTuning
 from .fit import (
@@ -27,6 +28,7 @@ __all__ = [
     "InferenceCancelled",
     "NotebookInference",
     "HistoryBatch",
+    "InferenceRuns",
     "StanFit",
     "StanMCMC",
     "StanFixedParam",

@@ -684,3 +684,147 @@ def test_laplace_diagnostics(fake_model):
     restored = from_archive_tree(archive_tree(fit))
     np.testing.assert_array_equal(restored.history_array, fit.history_array)
     assert restored.history_parameter_names == fit.history_parameter_names
+
+
+@pytest.mark.bridge
+@pytest.mark.parametrize("method", ["optimize_restarts", "vi_restarts"])
+def test_restart_collections(fake_model, method):
+    import threading
+
+    from pystan import InferenceRuns
+    from pystan._result_io import archive_tree, from_archive_tree
+
+    caller = threading.get_ident()
+    batches, events, initialized = [], [], []
+
+    def inits(chain_id):
+        assert threading.get_ident() == caller
+        initialized.append(chain_id)
+        return {"x": float(chain_id)}
+
+    def collect(batch):
+        assert threading.get_ident() == caller
+        batches.append(batch)
+
+    def progress(event):
+        assert threading.get_ident() == caller
+        events.append(event)
+
+    options = dict(iter=21, eval_elbo=10, draws=4) if method == "vi_restarts" else dict(iter=3)
+    call = getattr(fake_model, method)
+    runs = call(
+        runs=3,
+        parallel_runs=2,
+        seed=13,
+        inits=inits,
+        on_history=collect,
+        progress=progress,
+        **options,
+    )
+    serial = call(
+        runs=3,
+        parallel_runs=1,
+        seed=13,
+        inits=[{"x": i} for i in range(1, 4)],
+        save_history=True,
+        **options,
+    )
+    assert isinstance(runs, InferenceRuns) and list(runs) == [1, 2, 3]
+    assert initialized == [1, 2, 3]
+    assert runs.seeds == serial.seeds and len(set(runs.seeds)) == 3
+    assert {e.run_id for e in events if e.phase == "done"} == {1, 2, 3}
+    for i, fit in runs.items():
+        np.testing.assert_array_equal(fit.to_numpy(), serial[i].to_numpy())
+        np.testing.assert_array_equal(
+            np.concatenate([b.values for b in batches if b.run_id == i]), fit.history_array
+        )
+    restored = from_archive_tree(archive_tree(runs))
+    assert restored.seed == runs.seed and restored.seeds == runs.seeds
+    for i in runs:
+        np.testing.assert_array_equal(restored[i].history_array, runs[i].history_array)
+    assert set(runs.to_datatree().children) == {"run_1", "run_2", "run_3"}
+    with pytest.raises(ValueError):
+        _ = runs.best  # Synthetic optimizer code is not converged; VI never auto-selects.
+    assert list(runs.scores) == [1, 2, 3]
+    with pytest.raises(KeyError):
+        _ = runs[0]
+
+
+@pytest.mark.bridge
+def test_restart_collection_validation(fake_model):
+    from pystan import CancellationToken, InferenceCancelled
+
+    token = CancellationToken()
+    token.request()
+    with pytest.raises(InferenceCancelled):
+        fake_model.optimize_restarts(cancel_token=token)
+    with pytest.raises(ValueError, match="parallel_runs"):
+        fake_model.optimize_restarts(parallel_runs=0)
+    with pytest.raises(ValueError, match="one initial value"):
+        fake_model.optimize_restarts(runs=2, inits=[{"x": 1}])
+
+
+@pytest.mark.parametrize("callback_failure", [False, True])
+def test_restart_active_cancellation(callback_failure):
+    import threading
+    from types import SimpleNamespace
+
+    from pystan import CancellationToken, InferenceCancelled
+    from pystan._progress import ProgressEvent
+    from pystan._restarts import run_restarts
+
+    token = CancellationToken()
+    started = threading.Barrier(2, timeout=5)
+    stopped = []
+    caller = threading.get_ident()
+
+    def optimize(data, *, cancel_token, progress, seed, **kwargs):
+        started.wait()
+        progress(ProgressEvent(1, "running", 1, None, 0, "optimize"))
+        try:
+            for _ in range(500):
+                cancel_token.check()
+                threading.Event().wait(0.01)
+            raise AssertionError("Restart was not stopped")
+        finally:
+            stopped.append(seed)
+
+    def progress(event):
+        assert threading.get_ident() == caller
+        if callback_failure:
+            raise ValueError("restart consumer failed")
+        token.request()
+
+    with pytest.raises(ValueError if callback_failure else InferenceCancelled):
+        run_restarts(
+            SimpleNamespace(optimize=optimize),
+            "optimize",
+            runs=2,
+            parallel_runs=2,
+            seed=42,
+            progress=progress,
+            cancel_token=token,
+        )
+    assert len(set(stopped)) == 2
+
+
+@pytest.mark.bridge
+@pytest.mark.parametrize("storage", ["netcdf", "zarr2", "zarr3"])
+def test_restart_disk_roundtrip(fake_model, tmp_path, storage):
+    import pystan
+
+    if storage == "netcdf":
+        pytest.importorskip("h5netcdf")
+        path = tmp_path / "runs.nc"
+        options = {}
+    else:
+        pytest.importorskip("zarr")
+        path = tmp_path / "runs.zarr"
+        options = {"zarr_format": int(storage[-1])}
+    runs = fake_model.vi_restarts(runs=2, seed=13, iter=21, eval_elbo=10, draws=4)
+    runs.save(path, **options)
+    restored = pystan.load_fit(path)
+    assert restored.seed == runs.seed and restored.seeds == runs.seeds
+    for i in runs:
+        np.testing.assert_array_equal(restored[i].draws(), runs[i].draws())
+        np.testing.assert_array_equal(restored[i].history_array, runs[i].history_array)

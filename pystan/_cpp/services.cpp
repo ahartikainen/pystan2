@@ -1,6 +1,7 @@
 // GPL-3.0-only. Common model lifecycle, output callbacks and dispatch.
 #include "service_common.hpp"
 #include "sampling_model.hpp"
+#include "variational_history.hpp"
 #include <stan/io/json/json_data.hpp>
 #include <stan/math/rev/core/chainablestack.hpp>
 #include <stan/model/log_prob_grad.hpp>
@@ -125,7 +126,7 @@ struct Interrupt final : stan::callbacks::interrupt {
     profile->sampling_seconds = started > warmup ? seconds(sampling, end) : 0.0;
   }
   void operator()() override {
-    if (fn && fn(arg)) throw std::runtime_error("Sampling cancelled");
+    ps::check_cancel(fn, arg);
     if (progress || profile) {
       ++started;
       if (profile && (started == 1 || started == warmup + 1)) {
@@ -151,6 +152,8 @@ struct ArrayWriter final : stan::callbacks::writer {
   bool header = false;
   ps_history_fn history = nullptr;
   void* history_arg = nullptr;
+  ps_cancel_fn cancel = nullptr;
+  void* cancel_arg = nullptr;
   size_t metric_lines = 0, dimension;
   std::string adaptation;
   ArrayWriter(double* p, size_t r, size_t c, size_t s, Names e, const size_t* sel, ps_progress_fn f, void* a, ps_profile* timing, size_t dim)
@@ -160,6 +163,7 @@ struct ArrayWriter final : stan::callbacks::writer {
     header = true;
   }
   void append(const double* values, size_t n) {
+    ps::check_cancel(cancel, cancel_arg);
     if (!header || (!history && count >= rows) || n != expected.size())
       throw std::runtime_error("Stan output buffer size mismatch");
     if (history && history(history_arg, values, n))
@@ -193,26 +197,6 @@ struct ArrayWriter final : stan::callbacks::writer {
       adaptation += value + '\n';
       metric_lines = value == "Elements of inverse mass matrix:" ? dimension : 1;
     }
-  }
-  bool is_valid() const noexcept override { return true; }
-};
-
-// ADVI emits a full-precision numerical diagnostic vector at each eval_elbo
-// interval; unlike logger messages these are not rounded or truncated.
-struct VariationalHistory final : stan::callbacks::writer {
-  ps_history_fn sink;
-  void* arg;
-  bool header = false;
-  explicit VariationalHistory(const ps_options& o) : sink(o.history), arg(o.history_arg) {}
-  void operator()(const std::string& value) override {
-    if (value == "iter,time_in_seconds,ELBO") header = true;
-  }
-  void operator()(const Names& names) override {
-    if (names == Names{"iter", "time_in_seconds", "ELBO"}) header = true;
-  }
-  void operator()(const std::vector<double>& values) override {
-    if (!header || values.size() != 3 || sink(arg, values.data(), values.size()))
-      throw std::runtime_error("ADVI history sink rejected a diagnostic row");
   }
   bool is_valid() const noexcept override { return true; }
 };
@@ -291,7 +275,7 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
         writer.history = o->history;
         writer.history_arg = o->history_arg;
       }
-      VariationalHistory vi_history(*o);
+      ps::VariationalHistory vi_history(*o, cancel, cancel_arg);
       int code;
       if (o->algorithm == 1) {
         code = ps::fixed(sampling_model, init, *o, interrupt, logger, init_writer, writer,
@@ -299,8 +283,12 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
       } else if (o->algorithm >= 2 && o->algorithm <= 4) {
         code = ps::optimize(model, init, *o, interrupt, logger, init_writer, writer);
       } else if (o->algorithm == 5 || o->algorithm == 6) {
-        code = ps::variational(model, init, *o, interrupt, logger, init_writer, writer,
-                               o->history ? static_cast<stan::callbacks::writer&>(vi_history) : diagnostic_writer);
+        // Also poll at each center/draw row, without pretending these are
+        // stochastic gradient iterations or changing ADVI numerical work.
+        writer.cancel = cancel;
+        writer.cancel_arg = cancel_arg;
+        ps::check_cancel(cancel, cancel_arg);
+        code = ps::variational(model, init, *o, interrupt, logger, init_writer, writer, vi_history);
       } else if (o->algorithm == 7) {
         code = ps::laplace(model, init, *o, interrupt, logger, writer);
       } else if (o->algorithm == 8) {

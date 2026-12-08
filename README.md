@@ -1132,8 +1132,8 @@ vi.history_array  # (ELBO evaluations, 3): iteration, elapsed_seconds, elbo
 The reported ADVI center is not necessarily the constrained posterior mean.
 ArviZ statistical diagnostics such as R-hat must not be interpreted as MCMC
 diagnostics for these approximate samples. Existing native services still run
-to completion; multi-run optimization/VI, live optimizer/ELBO plots, native
-sessions, exact continuation and checkpoints are separate future work.
+to completion; native sessions, exact continuation and checkpoints are
+separate future work. Independent restarts and live histories are described below.
 
 ### Native inference histories
 
@@ -1159,8 +1159,29 @@ all variational parameters or stochastic-gradient states. These histories are
 not parsed from the logger and do not require ArviZ. `history` is an optional
 xarray Dataset; `history_array` and `history_columns` need only NumPy. Both
 `history` and `history_array` return `None` when capture was disabled. MCMC
-warmup and sampling retain their existing separate groups; Pathfinder and Laplace
-internal diagnostics are not yet captured. No history is a resumable checkpoint.
+warmup and sampling retain their existing separate groups.
+
+```python
+pf = model.pathfinder(data, save_history=True)
+pf.history  # numerical records from the native structured writer
+pf.history.center.plot()
+laplace = model.laplace_sample(data, mode=opt, jacobian=opt.jacobian, save_history=True)
+laplace.laplace_diagnostics  # mode, gradient, Hessian, lp_mode
+```
+
+Pathfinder captures the emitted iteration, L-BFGS memory size, success flags,
+log determinant, full-approximation flag, unconstrained positions, native gradients,
+centers and alpha vectors. Missing fields are NaN; coordinate ordering is native.
+ELBO, variable-sized internal matrices and free-form messages are not retained
+in this numerical history. Laplace stores the already computed unconstrained mode,
+log density, gradient and dense Hessian without recomputing derivatives; capture
+is opt-in and costs O(d^2) additional storage. Neither history is a checkpoint.
+
+Pass `on_history=callback` to optimize, vi or pathfinder to receive complete,
+immutable numerical batches on the calling thread. This automatically enables
+capture; `start` and `stop` are row offsets, not iteration numbers. The final
+batch is delivered before returning the fit. Do not retain every copied batch
+unless needed, since the complete history is already stored in the result.
 
 ### Saving and loading
 
@@ -1206,6 +1227,48 @@ opt-in, and output is staged on the destination filesystem before replacement.
 NetCDF/Zarr storage backends are optional. Zarr v2 and v3 are written using a
 compatible Zarr 3 Python library, with non-consolidated metadata.
 
+### Independent optimization and ADVI restarts
+
+```python
+runs = model.optimize_restarts(
+    data,
+    runs=4,
+    parallel_runs=2,
+    threads=1,
+    seed=42,
+    save_history=True,
+)
+print(runs.seeds, runs.scores)
+best = runs.best  # largest finite objective among converged runs only
+
+vi_runs = model.vi_restarts(
+    data,
+    runs=4,
+    parallel_runs=2,
+    seed=42,
+    algorithm="fullrank",
+    draws=1000,
+)
+print(vi_runs.scores)  # final recorded (noisy) ELBO estimates; not a model ranking
+vi_runs[1].history
+vi_runs.to_datatree()
+vi_runs.save("vi-restarts.zarr")
+restored = pystan.load_fit("vi-restarts.zarr")
+```
+
+Run IDs are one-based. Distinct seeds are derived from the base seed before
+scheduling; changing `parallel_runs` does not change seed assignment. `inits`
+accepts a shared initialization, a list per run or a callable resolved on the
+calling thread. `threads` is the native budget per run. Optional `progress`
+and `on_history` callbacks are delivered on the calling thread, with `run_id`
+identifying the restart. A shared `CancellationToken` requests cancellation
+of all active runs; errors stop the collection without returning an incomplete
+fit. Each run remains a separate result, not a pooled posterior or MCMC chain.
+The collection archive retains each native result and its history. Do not run
+stateful external functions concurrently unless they are thread-safe. Random
+transformed data can change the target between seeds; objective comparisons
+require an identical target and settings.
+
 ### Progress in JupyterLab and terminals
 
 ```sh
@@ -1237,8 +1300,8 @@ is tested using real Jupyter kernel display
 messages; actual notebook frontend rendering and the optional widget frontend
 remain separate validation tasks.
 
-CmdStan CSV import/export, PyStan3 adapters, parallel restart collections,
-full Pathfinder and ADVI internal-state instrumentation, disk-backed streaming,
+CmdStan CSV import/export, PyStan3 adapters,
+full Pathfinder, optimizer and ADVI internal-state instrumentation, disk-backed streaming,
 and native session/checkpoint restoration remain planned. The result interfaces in this
 revision are their shared foundation, not a claim that those features exist.
 
@@ -1342,13 +1405,18 @@ vi = model.notebook(method="vi", algorithm="fullrank", iter=5000, draws=1000)
 # Also: method="laplace_sample" or method="pathfinder".
 ```
 
-Their iteration/draw limits are editable for a new run, but their live progress
-remains indeterminate: the high-level services do not yet expose all optimizer
-iteration/ELBO state live. Completed optimizer/VI histories are accessible from
-`dashboard.result` when capture is enabled. Live scalar traces and warm restarts currently apply to
-MCMC (traces also to fixed-parameter simulation). Parallel MCMC chains use the
-existing `parallel_chains` setting. Multiple independent optimizer/VI runs,
-true native pause/continuation, and disk checkpoints remain separate work.
+Their iteration/draw limits are editable for a new run. Choose `trace="lp__"`
+for optimization, `trace="elbo"` for ADVI or a numeric Pathfinder history
+column such as `trace="center.1"`. The dashboard automatically enables history
+capture for these traces, retaining only a bounded recent scalar trace in the
+widget, while the result retains the complete history. Non-MCMC progress can
+remain indeterminate even while history rows are being published. ADVI stop
+requests are checked at ELBO evaluations and center/draw output boundaries,
+including when history is disabled, not at every stochastic gradient step.
+Warm restarts remain an MCMC feature. Parallel MCMC chains use the existing
+`parallel_chains` setting. Independent optimizer/VI restarts are available
+through the separate API below; true native continuation and disk checkpoints
+remain separate work.
 The dashboard permits only one active run at a time; don't mutate its data,
 model state or external functions during inference, or assume concurrently
 running dashboards with stateful external functions are safe. User-supplied

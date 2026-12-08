@@ -766,3 +766,22 @@ def test_native_structured_histories(models):
     assert laplace.history.hessian.shape == (1, 1)
     assert laplace.history.hessian.item() < 0
     assert laplace.history.mode.item() == 0.5
+
+
+@pytest.mark.native
+def test_native_independent_restarts(models):
+    model, _ = models
+    data = {"N": 3, "y": [1.0, 1.0, 1.0]}
+    kwargs = dict(runs=2, seed=12, inits=[{"mu": -1.5}, {"mu": 3.0}], save_history=True)
+    runs = model.optimize_restarts(data, parallel_runs=2, **kwargs)
+    serial = model.optimize_restarts(data, parallel_runs=1, **kwargs)
+    assert runs.seeds == serial.seeds
+    for i in runs:
+        np.testing.assert_array_equal(runs[i].to_numpy(), serial[i].to_numpy())
+        assert runs[i].converged
+        assert runs[i].variable("mu") == pytest.approx(0.75, abs=1e-4)
+    assert runs.best.converged
+    vi = model.vi_restarts(data, runs=2, parallel_runs=2, seed=12, draws=20, iter=1000)
+    assert len(vi) == 2 and vi[1].draws().shape == (20, 1, 7)
+    with pytest.raises(ValueError, match="no automatic best"):
+        _ = vi.best

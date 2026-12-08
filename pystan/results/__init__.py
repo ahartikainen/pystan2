@@ -1,5 +1,6 @@
 """Method-specific public result types (legacy imports remain supported)."""
 
+from .._restarts import InferenceRuns
 from ..fit import (
     StanFit,
     StanFixedParam,
@@ -12,6 +13,7 @@ from ..fit import (
 )
 
 __all__ = [
+    "InferenceRuns",
     "StanFit",
     "StanMCMC",
     "StanFixedParam",
