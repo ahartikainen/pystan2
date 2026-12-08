@@ -1,6 +1,7 @@
 """Persistent data-bound native model, suitable for external sampler adapters."""
 
 import operator
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -10,8 +11,12 @@ from .fit import _Layout
 class BoundModel:
     """Evaluate unconstrained log density without rebuilding or reparsing data."""
 
-    def __init__(self, native):
+    def __init__(self, native, *, contexts=(), owner=None):
         self._native = native
+        self._contexts = (native, *contexts)
+        # External native callback addresses must remain alive as long as a
+        # bound model can invoke them, even if the caller drops StanModel.
+        self._owner = owner
         self._layout, self.num_params = _Layout.from_metadata(native.metadata, ())
         self._parameters, _ = _Layout.from_metadata(native.metadata, (), parameters_only=True)
         self.unconstrained_param_names = tuple(
@@ -37,13 +42,42 @@ class BoundModel:
         # proportional case retains parameter dependence with var values.
         return self._native.log_prob(theta, propto, jacobian)
 
+    @property
+    def batch_workers(self):
+        """Number of independent data-bound native contexts."""
+        return len(self._contexts)
+
+    def _batch(self, theta, propto, jacobian, gradient):
+        if self.batch_workers == 1:
+            return self._native.batch(theta, propto, jacobian, gradient)
+        theta = np.asarray(theta, dtype=np.float64, order="C")
+        if theta.ndim != 2 or theta.shape[1] != self.num_params:
+            raise ValueError("Expected a (points, unconstrained parameters) array")
+        workers = min(self.batch_workers, len(theta))
+        if workers <= 1:
+            return self._native.batch(theta, propto, jacobian, gradient)
+        chunks = np.array_split(theta, workers)
+
+        def run(item):
+            native, chunk = item
+            return native.batch(chunk, propto, jacobian, gradient)
+
+        # Each context has its own native mutex and autodiff evaluation stack.
+        # The bridge releases the GIL for the complete chunk. Preserve input
+        # row order, including when worker completion order differs.
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            result = list(pool.map(run, zip(self._contexts[:workers], chunks, strict=True)))
+        if gradient:
+            return np.concatenate([r[0] for r in result]), np.concatenate([r[1] for r in result])
+        return np.concatenate(result)
+
     def log_prob_batch(self, theta, *, propto=True, jacobian=True):
-        """Evaluate a (points, num_params) array in one native call."""
-        return self._native.batch(theta, propto, jacobian, False)
+        """Evaluate a (points, num_params) array, preserving row order."""
+        return self._batch(theta, propto, jacobian, False)
 
     def log_density_gradient_batch(self, theta, *, propto=True, jacobian=True):
         """Return densities (points,) and gradients (points, num_params)."""
-        return self._native.batch(theta, propto, jacobian, True)
+        return self._batch(theta, propto, jacobian, True)
 
     @property
     def hessian_method(self):

@@ -393,3 +393,20 @@ def test_paired_benchmark_models(workload):
     model = StanModel(model_code=paired.model_code(workload), services="lazy", build_jobs=2)
     data, theta, direction = paired.make_data(20, 3, 3, workload)
     paired.check_density(model.bind(data, seed=42), data, theta, direction, curvature=False)
+
+
+def test_parallel_native_density_batches(models):
+    model, _ = models
+    data = {"N": 5, "y": [0.1, 0.3, -0.5, 0.0, 0.8]}
+    serial = model.bind(data, seed=13)
+    parallel = model.bind(data, seed=13, batch_workers=3)
+    theta = np.linspace(-2, 2, 29).reshape(-1, 1)
+    for propto in (True, False):
+        kw = {"propto": propto, "jacobian": True}
+        np.testing.assert_array_equal(
+            parallel.log_prob_batch(theta, **kw), serial.log_prob_batch(theta, **kw)
+        )
+        lp, grad = parallel.log_density_gradient_batch(theta, **kw)
+        ref_lp, ref_grad = serial.log_density_gradient_batch(theta, **kw)
+        np.testing.assert_array_equal(lp, ref_lp)
+        np.testing.assert_array_equal(grad, ref_grad)

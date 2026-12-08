@@ -56,7 +56,8 @@ def test_paired_timing():
         assert all(r["seconds"] >= 0.001 and r["evaluations"] == 3 * r["calls"] for r in rows)
 
 
-def test_paired_reports(monkeypatch, tmp_path):
+@pytest.mark.parametrize("comparison", ["derivatives", "batch"])
+def test_paired_reports(monkeypatch, tmp_path, comparison):
     roots = set()
     seen = set()
 
@@ -85,17 +86,20 @@ def test_paired_reports(monkeypatch, tmp_path):
             seen.add(key)
             roots.add(root)
 
-        def bind(self, data, *, seed):
-            return AnalyticBound(data, self.order)
+        def bind(self, data, *, seed, batch_workers=1):
+            bound = AnalyticBound(data, self.order)
+            bound.batch_workers = batch_workers
+            return bound
 
     monkeypatch.setattr(paired._build, "install_stan", install)
     monkeypatch.setattr(paired, "StanModel", Model)
+    monkeypatch.setattr(paired.os, "process_cpu_count", lambda: 4, raising=False)
     monkeypatch.setitem(paired.SIZES, "small", (12, 3))
     output = tmp_path / "report.json"
     args = paired.parse_args(
         [
             "--comparison",
-            "derivatives",
+            comparison,
             "--workspace",
             str(tmp_path / "pair"),
             "--sizes",
@@ -114,19 +118,27 @@ def test_paired_reports(monkeypatch, tmp_path):
     paired.run(args)
     report = json.loads(output.read_text())
     assert report["status"] == "complete"
-    assert len(roots) == 2
+    assert len(roots) == (2 if comparison == "derivatives" else 1)
     assert all(
         b["uncached_selected_build"] and b["repeat"]["model_cache_hit"]
         for b in report["builds"]["matrix"].values()
     )
     case = report["cases"]["matrix/small"]
     assert case["analytical_checks_passed"]
-    assert set(case["density"]["hvp"]["measurements"]) == {
-        "first/numerical",
-        "second/numerical",
-        "second/autodiff",
-    }
-    assert "full_hessian" in case["density"]
+    if comparison == "derivatives":
+        assert set(case["density"]["hvp"]["measurements"]) == {
+            "first/numerical",
+            "second/numerical",
+            "second/autodiff",
+        }
+        assert "full_hessian" in case["density"]
+    else:
+        assert set(case["density"]) == {"log_prob_batch", "gradient_batch"}
+        assert set(case["density"]["gradient_batch"]["measurements"]) == {
+            "workers-1",
+            "workers-2",
+            "workers-4",
+        }
     with pytest.raises(FileExistsError):
         paired.run(args)
 

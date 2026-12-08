@@ -337,3 +337,21 @@ def test_lazy_service_routing(fake_model, monkeypatch, tmp_path):
     assert model._library is fake_model._library
     assert "_service_lock" not in model.__getstate__()
     assert "_service_libraries" not in model.__getstate__()
+
+
+@pytest.mark.bridge
+def test_parallel_bound_batches(fake_model):
+    serial = fake_model.bind(seed=3)
+    parallel = fake_model.bind(seed=3, batch_workers=3)
+    assert parallel.batch_workers == 3
+    for n in (0, 1, 2, 11):
+        theta = np.arange(n, dtype=float).reshape(n, 1)[::-1]
+        np.testing.assert_array_equal(parallel.log_prob_batch(theta), serial.log_prob_batch(theta))
+        lp, grad = parallel.log_density_gradient_batch(theta)
+        expected_lp, expected_grad = serial.log_density_gradient_batch(theta)
+        np.testing.assert_array_equal(lp, expected_lp)
+        np.testing.assert_array_equal(grad, expected_grad)
+    with pytest.raises(ValueError, match="points"):
+        parallel.log_prob_batch(np.zeros((2, 2)))
+    with pytest.raises(ValueError, match="batch_workers"):
+        fake_model.bind(batch_workers=0)

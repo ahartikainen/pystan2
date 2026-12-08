@@ -567,8 +567,14 @@ semantics. `bound.log_density_gradient(theta, out=gradient)` writes into a
 caller-owned contiguous float64 array and returns only the density. Batch
 methods `log_prob_batch(points)` and `log_density_gradient_batch(points)` accept
 `(points, num_params)` and avoid repeated Python calls and allocations. Batch
-evaluation is serial within one persistent model; use separate bound models
-for concurrent evaluation. `model.log_prob(params, data, gradient=False)` is
+evaluation is serial by default. `model.bind(data, batch_workers=4)` creates
+four independent native contexts with the same data and seed; the batch methods
+distribute consecutive row chunks between them and return the original order.
+The GIL is released inside each native chunk. Each context needs its own model
+data and AD workspace; use this for sufficiently large batches, not as a
+replacement for Stan `reduce_sum` threading. The current thread pool and
+result concatenation have overhead. Native user functions must be thread-safe;
+avoid oversubscribing models that also use within-model parallelism. `model.log_prob(params, data, gradient=False)` is
 the scalar-only constrained-input shortcut (the old tuple default is retained).
 
 ### Compilation profiles and diagnostics

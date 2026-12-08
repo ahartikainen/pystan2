@@ -43,6 +43,7 @@ PROFILES = {
     },
     "jobs": {"jobs-2": {"build_jobs": 2}, "jobs-auto": {"build_jobs": "auto"}},
     "threading": {"threaded": {"cpu_target": "native"}},
+    "batch": {"native": {"cpu_target": "native"}},
 }
 WORKLOADS = {
     "scalar": "for (n in 1:N) y[n] ~ normal(dot_product(X[n], beta), 1);",
@@ -317,6 +318,9 @@ def run(args):
         "environment": {
             "platform": platform.platform(),
             "processor": platform.processor(),
+            "processor_identifier": os.environ.get("PROCESSOR_IDENTIFIER"),
+            "github_run_id": os.environ.get("GITHUB_RUN_ID"),
+            "github_sha": os.environ.get("GITHUB_SHA"),
             "machine": platform.machine(),
             "cpu_count": os.cpu_count(),
             "process_cpu_count": getattr(os, "process_cpu_count", os.cpu_count)(),
@@ -390,15 +394,31 @@ def run(args):
                 data, theta, direction = make_data(n, d, args.points, workload)
                 bounds, binding = {}, {}
                 curvature = args.comparison == "derivatives"
-                for name, model in models.items():
+                if args.comparison == "batch":
+                    cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+                    shared = next(iter(models.values()))
+                    bind_settings = {
+                        f"workers-{t}": (shared, t) for t in args.thread_counts if t <= cpus
+                    }
+                    if not bind_settings:
+                        raise ValueError(
+                            "No requested batch worker count fits the available CPU budget"
+                        )
+                else:
+                    bind_settings = {name: (model, 1) for name, model in models.items()}
+                for name, (model, workers) in bind_settings.items():
+                    kwargs = {"batch_workers": workers} if args.comparison == "batch" else {}
                     bounds[name], binding[name] = measure(
-                        lambda m=model, dataset=data: m.bind(dataset, seed=42)
+                        lambda m=model, dataset=data, kw=kwargs: m.bind(dataset, seed=42, **kw)
                     )
                     check_density(bounds[name], data, theta, direction, curvature=curvature)
                 case = {
                     "observations": n,
                     "dimension": d,
                     "points": args.points,
+                    "batch_workers": {
+                        name: workers for name, (_, workers) in bind_settings.items()
+                    },
                     "binding_seconds": binding,
                     "analytical_checks_passed": True,
                     "density": {},
@@ -409,6 +429,11 @@ def run(args):
                     for metric, operations in density_operations(
                         bounds, theta, direction, curvature
                     ).items():
+                        if args.comparison == "batch" and metric not in {
+                            "log_prob_batch",
+                            "gradient_batch",
+                        }:
+                            continue
                         case["density"][metric] = paired_timing(
                             operations, args.repeats, args.min_seconds, rng
                         )
@@ -416,7 +441,7 @@ def run(args):
                     del operations
                 # Drop large data-bound native models before sampling recreates them.
                 del bounds
-                if not args.skip_sampling:
+                if not args.skip_sampling and args.comparison != "batch":
                     case["sampling"] = sample_pair(models, data, args, rng)
                 checkpoint()
                 del data, theta, direction
@@ -442,7 +467,9 @@ def parse_args(argv=None):
     parser.add_argument("--jobs", default="auto")
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--min-seconds", type=float, default=1.0)
-    parser.add_argument("--points", type=int, default=32)
+    parser.add_argument(
+        "--points", type=int, help="Points per batch (default: 32, or 256 for batch comparison)"
+    )
     parser.add_argument("--chains", type=int)
     parser.add_argument("--thread-counts", nargs="+", type=int, default=[1, 2, 4])
     parser.add_argument("--warmup", type=int, default=150)
@@ -461,11 +488,13 @@ def parse_args(argv=None):
             ["threaded"]
             if args.comparison == "threading"
             else ["matrix"]
-            if args.comparison in {"services", "jobs", "derivatives"}
+            if args.comparison in {"services", "jobs", "derivatives", "batch"}
             else ["scalar", "vector", "matrix"]
         )
     if args.sizes is None:
         args.sizes = ["small"] if args.comparison in {"services", "jobs"} else ["small", "medium"]
+    if args.points is None:
+        args.points = 256 if args.comparison == "batch" else 32
     if args.jobs != "auto":
         try:
             args.jobs = int(args.jobs)
@@ -486,6 +515,8 @@ def parse_args(argv=None):
     for values in (args.workloads, args.sizes, args.thread_counts):
         if len(set(values)) != len(values):
             parser.error("Duplicate workloads, sizes or thread counts")
+    if args.comparison in {"batch", "derivatives"} and "threaded" in args.workloads:
+        parser.error("The batch and derivative comparison uses non-threaded models")
     if args.comparison == "threading" and (args.workloads != ["threaded"] or args.skip_sampling):
         parser.error("Threading comparison requires the threaded workload and sampling")
     return args

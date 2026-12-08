@@ -645,11 +645,19 @@ class StanModel:
             refresh=refresh,
         )
 
-    def bind(self, data=None, *, seed=None):
-        """Bind data once for density, derivative and parameter transformations."""
+    def bind(self, data=None, *, seed=None, batch_workers=1):
+        """Bind data for native evaluation; optionally allocate parallel batch contexts.
+
+        Each worker owns a separate data-bound model with the same seed. The
+        default uses one context, and single-point operations use the first
+        context regardless of the worker setting.
+        """
         from ._density import BoundModel
 
-        return BoundModel(self._library.bind(_encode(_json_mapping(data)), _seed(seed)))
+        workers = _int(batch_workers, "batch_workers", 1)
+        encoded, seed = _encode(_json_mapping(data)), _seed(seed)
+        contexts = tuple(self._library.bind(encoded, seed) for _ in range(workers))
+        return BoundModel(contexts[0], contexts=contexts[1:], owner=self)
 
     def log_prob(self, params, data=None, *, jacobian=True, propto=True, gradient=True):
         """Constrained-input convenience; gradient=False requests density only."""
