@@ -244,3 +244,27 @@ Still deferred: suppress computation (rather than storage) of unwanted
 Stan generated quantities, contracted third derivatives, further native
 buffer optimizations, and persistent batch thread pools. Large benchmark
 workloads are opt-in.
+
+## Windows nested-AD Gaussian GLM compatibility
+
+The supplied paired Windows benchmark logs (`logs_129800969126.zip`) show
+seven successful comparisons and one failed derivative comparison. The
+clang-cl model build reports an ambiguous `isfinite(y_scaled_sq_sum)` in
+Stan Math 5.4.0's `normal_id_glm_lpdf.hpp` for a `var_value<double>` partial.
+The private Windows second-order include overlay now explicitly tests the
+recursive primal value using `std::isfinite`, preserving the AD calculation
+and domain check. Both Windows compiler families receive the narrow overlay;
+Unix and first-order builds are unchanged. The Windows build fingerprint
+includes the overlay implementation, invalidating stale native artifacts.
+
+Executed locally: Ruff 0.17.6 format/check passed; Windows-build and paired
+benchmark fixture tests passed (17 tests), including a synthetic overload
+collision reproduced with GCC and Clang, then resolved with the overlay.
+The fixture also checks finite, NaN and infinity behavior. The full local
+non-native suite did not finish within the execution timeout; no new full
+suite result is claimed. A real Stan Gaussian GLM gradient/Hessian/HVP
+regression test has been added but was not executed locally (pinned Stan
+source and Windows compiler unavailable). Rerun Windows CI and the derivative
+benchmark to verify the actual fix. The seven successful benchmark JSON
+artifacts are not part of the supplied CI log ZIP; timings are not inferred
+from job durations.

@@ -226,6 +226,29 @@ def _patch_fvar_numeric_limits(math, overlay):
     _write(target, text.encode("utf-8"))
 
 
+def _patch_glm_isfinite(math, overlay):
+    """Avoid the Windows CRT/Stan AD overload collision in normal_id_glm."""
+    relative = Path("stan/math/prim/prob/normal_id_glm_lpdf.hpp")
+    text = (math / relative).read_text(encoding="utf-8")
+    old = "if (!isfinite(y_scaled_sq_sum))"
+    new = "if (!std::isfinite(stan::math::value_of_rec(y_scaled_sq_sum)))"
+    # Stan's isfinite recursively checks the primal value. Explicitly extract
+    # it for the predicate only; leave the AD expression and partials intact.
+    if text.count(old) == 1 and new not in text:
+        text = text.replace(old, new, 1)
+    elif old in text or text.count(new) != 1:
+        raise BuildError("Unexpected Stan Math normal_id_glm isfinite check")
+    include = "#include <stan/math/prim/fun/value_of_rec.hpp>"
+    if include not in text:
+        anchor = "#include <stan/math/prim/fun/value_of.hpp>"
+        if text.count(anchor) != 1:
+            raise BuildError("Unexpected Stan Math normal_id_glm value_of include")
+        text = text.replace(anchor, anchor + "\n" + include, 1)
+    target = overlay / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _write(target, text.encode("utf-8"))
+
+
 def _patch_sundials(source, common):
     include = common / "sundials-include"
     if not (include / "ready").is_file():
@@ -349,8 +372,10 @@ def build(root, common, config, jobs, model=None, *, variant="all", timings=None
     phase_started = time.perf_counter()
     include = _patch_sundials(sundials, common)
     overlay = _patch_stan_math(includes[1], common)
-    if family == "cl" and "/DSTAN_MODEL_FVAR_VAR" in extra:
-        _patch_fvar_numeric_limits(includes[1], overlay)
+    if "/DSTAN_MODEL_FVAR_VAR" in extra:
+        _patch_glm_isfinite(includes[1], overlay)
+        if family == "cl":
+            _patch_fvar_numeric_limits(includes[1], overlay)
     args = [
         *flags(opt, family),
         *extra,

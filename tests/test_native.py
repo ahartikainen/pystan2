@@ -312,6 +312,38 @@ model { target += -0.5 * (x*x + y*y + x*y); }
     assert StanModel.load(bundle, build_jobs=2).bind().derivative_order == 2
 
 
+def test_autodiff_normal_id_glm():
+    # Regression: Windows CRT and Stan AD overloads collide when compiling
+    # normal_id_glm with fvar<var>. Use the GLM explicitly, not a scalar proxy.
+    code = """
+data { int<lower=1> N; int<lower=1> K; matrix[N,K] X; vector[N] y; }
+parameters { vector[K] beta; }
+model { target += normal_id_glm_lpdf(y | X, 0, beta, 1); beta ~ normal(0, 2); }
+"""
+    model = StanModel(model_code=code, derivatives="second", services="lazy", build_jobs=2)
+    X = np.array([[1.0, 2.0], [-0.5, 1.0], [2.0, 0.3]])
+    y = np.array([0.3, -1.2, 0.5])
+    theta = np.array([0.2, -0.3])
+    direction = np.array([1.2, -0.7])
+    bound = model.bind(dict(N=3, K=2, X=X, y=y))
+    residual = y - X @ theta
+    expected_h = -X.T @ X - np.eye(2) / 4
+    expected_g = X.T @ residual - theta / 4
+    expected_lp = -0.5 * (residual @ residual + theta @ theta / 4)
+    expected_lp -= 2.5 * np.log(2 * np.pi) + 2 * np.log(2)
+    for propto in (True, False):
+        kwargs = dict(propto=propto, method="autodiff")
+        lp, grad, hess = bound.log_density_hessian(theta, **kwargs)
+        assert lp == pytest.approx(bound.log_prob(theta, propto=propto))
+        if not propto:
+            assert lp == pytest.approx(expected_lp)
+        np.testing.assert_allclose(grad, expected_g, atol=1e-10)
+        np.testing.assert_allclose(hess, expected_h, atol=1e-10)
+        lp_hvp, hvp = bound.hessian_vector_product(theta, direction, **kwargs)
+        assert lp_hvp == pytest.approx(lp)
+        np.testing.assert_allclose(hvp, expected_h @ direction, atol=1e-10)
+
+
 def test_native_filtered_output(models):
     model, _ = models
     kw = dict(
