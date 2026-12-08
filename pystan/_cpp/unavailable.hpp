@@ -10,6 +10,16 @@ int nuts(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writ
   throw std::runtime_error("NUTS service is not compiled into this library");
 }
 #endif
+#ifndef PS_HAVE_NUTS_UNIT
+int nuts_unit(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&) {
+  throw std::runtime_error("Unit NUTS service is not compiled into this library");
+}
+#endif
+#ifndef PS_HAVE_NUTS_DENSE
+int nuts_dense(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&) {
+  throw std::runtime_error("Dense NUTS service is not compiled into this library");
+}
+#endif
 #ifndef PS_HAVE_FIXED
 int fixed(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&) {
   throw std::runtime_error("Fixed-parameter service is not compiled into this library");

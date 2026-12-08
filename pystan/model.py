@@ -157,17 +157,25 @@ def _inits(init, ids, radius):
     return result
 
 
-def _control(control, warmup):
+_METRICS = {"diag_e": 0, "unit_e": 1, "dense_e": 2}
+_METRIC_SERVICES = {0: "nuts", 1: "nuts_unit", 2: "nuts_dense"}
+
+
+def _control(control, warmup, metric=None):
     settings = dict(control or {})
-    metric = settings.pop("metric", "diag_e")
-    if metric != "diag_e":
-        raise NotImplementedError("Only the diagonal Euclidean metric is implemented")
+    previous = settings.pop("metric", None)
+    if previous is not None and metric is not None and previous != metric:
+        raise ValueError("Conflicting metric and control['metric']")
+    metric = metric if metric is not None else previous if previous is not None else "diag_e"
+    if metric not in _METRICS:
+        raise ValueError("metric must be diag_e, unit_e or dense_e")
     adapt = settings.pop("adapt_engaged", warmup > 0)
     if not isinstance(adapt, (bool, np.bool_)):
         raise ValueError("adapt_engaged must be boolean")
     if adapt and not warmup:
         raise ValueError("Adaptation requires positive warmup")
     options = {
+        "metric": _METRICS[metric],
         "adapt": int(adapt),
         "max_depth": _int(settings.pop("max_treedepth", 10), "max_treedepth", 1, 30),
         "stepsize": _real(settings.pop("stepsize", 1.0), "stepsize", strict=True),
@@ -425,6 +433,7 @@ class StanModel:
         threads_per_chain=1,
         chain_ids=None,
         control=None,
+        metric=None,
         fixed_param=False,
         init_radius=2.0,
         pars=None,
@@ -436,7 +445,7 @@ class StanModel:
         refresh=1,
         profile=False,
     ):
-        """Sample using diagonal-metric NUTS or the fixed-parameter service.
+        """Sample using Stan NUTS (diagonal, unit or dense) or fixed parameters.
 
         With ``profile=True``, expose per-chain native phase timings and
         overall wall time in ``fit.sampling_profile``. Timings overlap
@@ -454,16 +463,18 @@ class StanModel:
             raise ValueError("Total iterations exceed the Stan service's int range")
         if fixed_param and warmup:
             raise ValueError("fixed_param requires iter_warmup=0")
-        if fixed_param and control:
+        if fixed_param and (control or metric is not None):
             raise ValueError("NUTS control options are not applicable to fixed_param")
         seed = _seed(seed)
         ids = _chain_ids(chains, chain_ids)
         input_data = _json_mapping(data)
         encoded = _encode(input_data)
         initial = _inits(inits, ids, _real(init_radius, "init_radius"))
-        control_options = _control(control, warmup)
+        control_options = _control(control, warmup, metric)
         diagnostics = FIXED_COLUMNS if fixed_param else NUTS_COLUMNS
-        library = self._service_library("fixed" if fixed_param else "nuts")
+        library = self._service_library(
+            "fixed" if fixed_param else _METRIC_SERVICES[control_options["metric"]]
+        )
         metadata_start = time.perf_counter() if profile else None
         metadata = library.describe(encoded, seed)
         layout, nparams = _Layout.from_metadata(
@@ -652,6 +663,7 @@ class StanModel:
         on_draws = kwargs.pop("on_draws", None)
         output_vars = kwargs.pop("output_vars", None)
         profile = kwargs.pop("profile", False)
+        metric = kwargs.pop("metric", None)
         save_transformed = kwargs.pop("save_transformed", True)
         save_generated = kwargs.pop("save_generated", True)
         threads_per_chain = kwargs.pop("threads_per_chain", 1)
@@ -671,6 +683,7 @@ class StanModel:
             threads_per_chain=threads_per_chain,
             chain_ids=chain_ids,
             control=control,
+            metric=metric,
             fixed_param=fixed,
             init_radius=init_radius,
             pars=pars if pars is not None and len(pars) else None,

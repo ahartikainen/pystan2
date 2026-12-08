@@ -386,6 +386,7 @@ class Library {
     o.threads_per_chain = 1; PS_OPTION(threads_per_chain);
     o.save_transformed = 1; PS_OPTION(save_transformed);
     o.save_generated = 1; PS_OPTION(save_generated);
+    PS_OPTION(metric);
     if (o.threads_per_chain < 1) throw py::value_error("threads_per_chain must be positive");
 #undef PS_OPTION
     if (output.ndim() != 3 || !output.dtype().is(py::dtype::of<double>()) ||

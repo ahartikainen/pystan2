@@ -115,8 +115,8 @@ def test_legacy_bridge(fake_model):
     assert fit.num_draws_sampling == 4
     assert fit["x"].shape == (4, 2)
     assert fake_model.optimizing()["x"] == 10200
-    with pytest.raises(NotImplementedError):
-        fake_model.sampling(control={"metric": "dense_e"})
+    with pytest.raises(ValueError, match="metric"):
+        fake_model.sampling(control={"metric": "unknown"})
     with pytest.raises(ValueError):
         fake_model.sample(chains=0)
 

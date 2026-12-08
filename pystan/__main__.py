@@ -17,6 +17,8 @@ def main():
             "lazy",
             "density",
             "nuts",
+            "nuts_unit",
+            "nuts_dense",
             "fixed",
             "optimize",
             "variational",

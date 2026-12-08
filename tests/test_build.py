@@ -55,6 +55,8 @@ def test_single_model_make_graph(tmp_path, monkeypatch, compiler_name, use_pch, 
             "variational",
             "laplace",
             "pathfinder",
+            "sample_nuts_unit",
+            "sample_nuts_dense",
         )
     ):
         (sources / f"{name}.cpp").write_text(

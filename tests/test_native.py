@@ -581,3 +581,23 @@ generated quantities { real y = 0; reject("must not run"); }
     )
     assert set(fit.model_pars) == {"x"}
     assert "must not run" not in " ".join(fit.messages)
+
+
+@pytest.mark.parametrize("metric", ["diag_e", "unit_e", "dense_e"])
+@pytest.mark.parametrize("warmup", [0, 60])
+def test_native_metric(metric, warmup):
+    model = StanModel(
+        model_code="""
+parameters { vector[2] x; }
+model { x[1] ~ normal(0, 1); x[2] ~ normal(0.9*x[1], 0.3); }
+"""
+    )
+    fit = model.sample(
+        chains=2, iter_warmup=warmup, iter_sampling=25, metric=metric, seed=18, inits=0
+    )
+    assert fit["x"].shape == (25, 2, 2)
+    assert np.isfinite(fit.draws()).all()
+    if metric != "diag_e":
+        assert model.build_info["service_builds"]["nuts_" + metric.split("_")[0]]
+    if warmup:
+        assert all("Step size = " in s for s in fit.get_adaptation_info())

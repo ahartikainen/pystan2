@@ -149,10 +149,10 @@ struct ArrayWriter final : stan::callbacks::writer {
   void* progress_arg;
   ps_profile* profile;
   bool header = false;
-  bool metric_line = false;
+  size_t metric_lines = 0, dimension;
   std::string adaptation;
-  ArrayWriter(double* p, size_t r, size_t c, size_t s, Names e, const size_t* sel, ps_progress_fn f, void* a, ps_profile* timing)
-      : dst(p), rows(r), cols(c), stride(s), expected(std::move(e)), selected(sel), progress(f), progress_arg(a), profile(timing) {}
+  ArrayWriter(double* p, size_t r, size_t c, size_t s, Names e, const size_t* sel, ps_progress_fn f, void* a, ps_profile* timing, size_t dim)
+      : dst(p), rows(r), cols(c), stride(s), expected(std::move(e)), selected(sel), progress(f), progress_arg(a), profile(timing), dimension(dim) {}
   void operator()(const Names& names) override {
     if (names != expected) throw std::runtime_error("Stan output schema changed");
     header = true;
@@ -176,11 +176,15 @@ struct ArrayWriter final : stan::callbacks::writer {
       append(values.col(i).data(), expected.size());
   }
   void operator()(const std::string& value) override {
-    if (metric_line || value == "Adaptation terminated" ||
-        value.rfind("Step size = ", 0) == 0 ||
-        value == "Diagonal elements of inverse mass matrix:") {
+    if (metric_lines) {
       adaptation += value + '\n';
-      metric_line = value == "Diagonal elements of inverse mass matrix:";
+      --metric_lines;
+    } else if (value == "Adaptation terminated" || value.rfind("Step size = ", 0) == 0 ||
+               value == "No free parameters for unit metric") {
+      adaptation += value + '\n';
+    } else if (value == "Diagonal elements of inverse mass matrix:" || value == "Elements of inverse mass matrix:") {
+      adaptation += value + '\n';
+      metric_lines = value == "Elements of inverse mass matrix:" ? dimension : 1;
     }
   }
   bool is_valid() const noexcept override { return true; }
@@ -253,7 +257,7 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
           if (selected[i] >= names.size() || (i && selected[i] <= selected[i-1]))
             throw std::invalid_argument("Output column indices must be unique, ordered and in range");
       }
-      ArrayWriter writer(out, rows, cols, stride, std::move(names), selected, progress, progress_arg, o->profile);
+      ArrayWriter writer(out, rows, cols, stride, std::move(names), selected, progress, progress_arg, o->profile, model.num_params_r());
       int code;
       if (o->algorithm == 1) {
         code = ps::fixed(sampling_model, init, *o, interrupt, logger, init_writer, writer,
@@ -268,8 +272,12 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
       } else if (o->algorithm == 8) {
         code = ps::pathfinder(model, init, *o, interrupt, logger, init_writer, writer);
       } else if (o->algorithm == 0) {
-        code = ps::nuts(sampling_model, init, *o, interrupt, logger, init_writer, writer,
-                        diagnostic_writer);
+        switch (o->metric) {
+          case 0: code = ps::nuts(sampling_model, init, *o, interrupt, logger, init_writer, writer, diagnostic_writer); break;
+          case 1: code = ps::nuts_unit(sampling_model, init, *o, interrupt, logger, init_writer, writer, diagnostic_writer); break;
+          case 2: code = ps::nuts_dense(sampling_model, init, *o, interrupt, logger, init_writer, writer, diagnostic_writer); break;
+          default: throw std::invalid_argument("Invalid NUTS metric");
+        }
       } else {
         throw std::runtime_error("Unsupported Stan algorithm");
       }

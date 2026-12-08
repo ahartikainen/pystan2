@@ -37,6 +37,8 @@ _SERVICE_GROUPS = {
     "variational": "variational",
     "laplace": "laplace",
     "pathfinder": "pathfinder",
+    "nuts_unit": "sample_nuts_unit",
+    "nuts_dense": "sample_nuts_dense",
 }
 
 
