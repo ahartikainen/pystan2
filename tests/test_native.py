@@ -785,3 +785,39 @@ def test_native_independent_restarts(models):
     assert len(vi) == 2 and vi[1].draws().shape == (20, 1, 7)
     with pytest.raises(ValueError, match="no automatic best"):
         _ = vi.best
+
+
+def test_native_sampling_session_and_disk(models, tmp_path):
+    model, _ = models
+    data = {"N": 4, "y": [0.2, 0.4, -0.3, 0.1]}
+    kwargs = dict(chains=1, iter_warmup=100, iter_sampling=13, thin=3, save_warmup=True, seed=41)
+    expected = model.sample(data, **kwargs)
+    with model.session(data, **kwargs, draws_path=tmp_path / "draws.npy") as run:
+        assert run.advance(7).boundaries == 7
+        assert run.advance(97).boundaries == 104
+        actual = run.finish()
+    np.testing.assert_array_equal(actual.draws(inc_warmup=True), expected.draws(inc_warmup=True))
+    np.testing.assert_array_equal(actual.inverse_metric, expected.inverse_metric)
+    np.testing.assert_array_equal(actual.step_size, expected.step_size)
+
+
+@pytest.mark.parametrize("method", ["optimize", "vi"])
+def test_native_service_session(models, method):
+    model, _ = models
+    data = {"N": 3, "y": [1.0, 1.0, 1.0]}
+    kwargs = dict(iter=50, seed=42, save_history=True)
+    if method == "vi":
+        kwargs.update(eval_elbo=10, draws=15, adapt_engaged=False)
+    expected = getattr(model, method)(data, **kwargs)
+    with model.session(data, method=method, **kwargs) as run:
+        if run.status.state == "paused":
+            run.advance(1)
+        actual = run.finish()
+    if method == "optimize":
+        np.testing.assert_array_equal(actual.to_numpy(), expected.to_numpy())
+        np.testing.assert_array_equal(actual.history_array, expected.history_array)
+    else:
+        np.testing.assert_array_equal(actual.draws(), expected.draws())
+        np.testing.assert_array_equal(
+            actual.history_array[:, [0, 2]], expected.history_array[:, [0, 2]]
+        )

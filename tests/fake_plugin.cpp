@@ -15,6 +15,13 @@ extern "C" const char* ps_adaptation(void*) noexcept { return "Step size = 1\n";
 extern "C" int ps_run(void*, const char*, const ps_options* o, double* out, size_t rows,
                       size_t cols, size_t stride, const size_t* selected, ps_cancel_fn cancel, void* arg,
                       ps_progress_fn progress, void* progress_arg, char* err, size_t cap) noexcept {
+  auto boundary = [&]() {
+    if (o->boundary && o->boundary(o->boundary_arg)) {
+      std::snprintf(err, cap, "Sampling cancelled");
+      return true;
+    }
+    return false;
+  };
   if (o->history) {
     if (o->algorithm >= 2 && o->algorithm <= 4) {
       std::vector<double> history_row(cols);
@@ -22,6 +29,7 @@ extern "C" int ps_run(void*, const char*, const ps_options* o, double* out, size
       // point written by this fixture below. No claims about Stan inference.
       const size_t n = o->samples > 1 ? 3 : 2;
       for (size_t r = 0; r < n; ++r) {
+        if (r && boundary()) return 1;
         for (size_t c = 0; c < cols; ++c)
           history_row[c] = 10000 * o->chain + 100 * c - static_cast<double>(n-1-r);
         if (o->history(o->history_arg, history_row.data(), cols)) return 1;
@@ -31,6 +39,7 @@ extern "C" int ps_run(void*, const char*, const ps_options* o, double* out, size
       for (int64_t iter = o->eval_elbo; iter <= o->iterations && iter <= 2LL*o->eval_elbo; iter += o->eval_elbo) {
         double row[] = {static_cast<double>(iter), 0.001234567890123 * iter, -1.234567890123 / iter};
         if (o->history(o->history_arg, row, 3)) return 1;
+        if (boundary()) return 1;
         if (o->seed == 991) std::this_thread::sleep_for(std::chrono::milliseconds(125));
       }
     } else if (o->algorithm == 7) {
@@ -54,6 +63,7 @@ extern "C" int ps_run(void*, const char*, const ps_options* o, double* out, size
       std::snprintf(err, cap, "Sampling cancelled");
       return 1;
     }
+    if (o->algorithm <= 1 && boundary()) return 1;
     if (progress) progress(progress_arg, 0, r+1);
     for (size_t c = 0; c < cols; ++c)
       out[c * stride + r] = 10000 * o->chain + 100 * (selected ? selected[c] : c) + r;

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <memory>
 #include <limits>
 #include <mutex>
@@ -24,9 +25,52 @@ namespace py = pybind11;
 namespace {
 struct Cancel {
   std::atomic<bool> flag{false};
-  void request() noexcept { flag.store(true, std::memory_order_relaxed); }
+  std::atomic<bool> observed{false};
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool gated = false, waiting = false, unlimited = false;
+  size_t permits = 0, passed = 0;
+  void request() {
+    { std::lock_guard<std::mutex> lock(mutex); flag.store(true); }
+    cv.notify_all();
+  }
   static int check(void* p) noexcept {
-    return static_cast<Cancel*>(p)->flag.load(std::memory_order_relaxed) ? 1 : 0;
+    auto& self = *static_cast<Cancel*>(p);
+    if (!self.flag.load()) return 0;
+    self.observed.store(true);
+    return 1;
+  }
+  // No Python objects or GIL while suspended.
+  static int boundary(void* p) noexcept {
+    auto& self = *static_cast<Cancel*>(p);
+    try {
+      std::unique_lock<std::mutex> lock(self.mutex);
+      if (!self.unlimited && !self.permits && !self.flag.load()) {
+        self.waiting = true;
+        self.cv.wait(lock, [&]{ return self.unlimited || self.permits || self.flag.load(); });
+        self.waiting = false;
+      }
+      if (check(p)) return 1;
+      if (!self.unlimited) --self.permits;
+      ++self.passed;
+      return 0;
+    } catch (...) { return 1; }
+  }
+  void enable_pause() { gated = true; }
+  py::tuple pause_status() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return py::make_tuple(passed, waiting);
+  }
+  void grant(size_t n) {
+    { std::lock_guard<std::mutex> lock(mutex);
+      if (!n || !waiting || flag.load()) throw std::runtime_error("Session is not paused");
+      permits = n; waiting = false;
+    }
+    cv.notify_all();
+  }
+  void release_all() {
+    { std::lock_guard<std::mutex> lock(mutex); unlimited = true; waiting = false; }
+    cv.notify_all();
   }
 };
 
@@ -409,6 +453,7 @@ class Library {
                   const py::dict& settings, py::array output, py::ssize_t chain_index,
                   Cancel& cancel, Progress* progress, const py::object& selection) const {
     ps_options o{};
+    if (cancel.gated) { o.boundary = &Cancel::boundary; o.boundary_arg = &cancel; }
 #define PS_FIELD(x) o.x = settings[#x].cast<decltype(o.x)>()
     PS_FIELD(seed); PS_FIELD(chain); PS_FIELD(warmup); PS_FIELD(samples);
     PS_FIELD(thin); PS_FIELD(save_warmup); PS_FIELD(algorithm); PS_FIELD(adapt);
@@ -540,7 +585,10 @@ class Library {
 }
 PYBIND11_MODULE(_native, m) {
   m.doc() = "Private native Stan model loader and NumPy buffer bridge";
-  py::class_<Cancel>(m, "Cancel").def(py::init<>()).def("request", &Cancel::request);
+  py::class_<Cancel>(m, "Cancel").def(py::init<>()).def("request", &Cancel::request)
+      .def("enable_pause", &Cancel::enable_pause).def("pause_status", &Cancel::pause_status)
+      .def("grant", &Cancel::grant).def("release_all", &Cancel::release_all)
+      .def_property_readonly("interrupted", [](const Cancel& c){ return c.observed.load(); });
   py::class_<Progress>(m, "Progress").def(py::init<>()).def("snapshot", &Progress::snapshot)
       .def("history_since", &Progress::history_since);
   py::class_<BoundModel>(m, "BoundModel")

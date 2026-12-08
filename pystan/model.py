@@ -488,6 +488,7 @@ class StanModel:
         save_generated=True,
         progress=False,
         on_draws=None,
+        draws_path=None,
         cancel_token=None,
         refresh=1,
         profile=False,
@@ -631,8 +632,10 @@ class StanModel:
                 raise ValueError("Unknown variable in pars")
         saved_warmup = (warmup + thin - 1) // thin if save_warmup else 0
         saved_samples = (samples + thin - 1) // thin
-        draws = np.empty(
-            (saved_warmup + saved_samples, chains, len(layout.columns)), dtype=np.float64, order="F"
+        from ._stream import allocate_draws, complete_draws
+
+        draws, draws_marker = allocate_draws(
+            (saved_warmup + saved_samples, chains, len(layout.columns)), draws_path
         )
         from ._progress import DrawBatch, ProgressEvent, ProgressReporter
 
@@ -764,6 +767,7 @@ class StanModel:
                         done, pending = wait(
                             pending, timeout=0.1 if observe else None, return_when=FIRST_COMPLETED
                         )
+                        poll()
                         for future in done:
                             c = futures[future]
                             result = future.result()
@@ -836,7 +840,9 @@ class StanModel:
                 "metadata_seconds": metadata_seconds,
                 "chains": dict(zip(ids, timings, strict=True)),
             }
-        return self._record_result_provenance(fit)
+        fit = self._record_result_provenance(fit)
+        complete_draws(draws, draws_marker)
+        return fit
 
     def mcmc(self, data=None, *, warmup=None, draws=None, **kwargs):
         """Alias for sample with optional concise iteration names."""
@@ -846,6 +852,12 @@ class StanModel:
                     raise TypeError(f"Specify only one spelling of {name}")
                 kwargs[name] = value
         return self.sample(data, **kwargs)
+
+    def session(self, data=None, *, method="sample", **kwargs):
+        """Create a context-managed, cooperatively suspended native inference run."""
+        from ._session import InferenceSession
+
+        return InferenceSession(self, data, method=method, **kwargs)
 
     def notebook(
         self, data=None, *, method="mcmc", trace=None, trace_points=250, auto_start=False, **kwargs

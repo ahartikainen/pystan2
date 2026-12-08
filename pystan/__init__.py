@@ -7,6 +7,8 @@ from ._notebook import NotebookInference
 from ._progress import HistoryBatch
 from ._restarts import InferenceRuns
 from ._result_io import load_fit
+from ._session import InferenceSession, SessionStatus
+from ._stream import BatchJournal, read_batches
 from ._tuning import SamplingTuning
 from .fit import (
     StanFit,
@@ -29,6 +31,10 @@ __all__ = [
     "NotebookInference",
     "HistoryBatch",
     "InferenceRuns",
+    "InferenceSession",
+    "SessionStatus",
+    "BatchJournal",
+    "read_batches",
     "StanFit",
     "StanMCMC",
     "StanFixedParam",

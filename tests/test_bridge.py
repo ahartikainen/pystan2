@@ -828,3 +828,94 @@ def test_restart_disk_roundtrip(fake_model, tmp_path, storage):
     for i in runs:
         np.testing.assert_array_equal(restored[i].draws(), runs[i].draws())
         np.testing.assert_array_equal(restored[i].history_array, runs[i].history_array)
+
+
+@pytest.mark.bridge
+@pytest.mark.parametrize("method", ["sample", "optimize", "vi"])
+def test_session_resume(fake_model, method):
+    from pystan import SessionStatus
+
+    kwargs = {
+        "sample": dict(chains=1, iter_warmup=2, iter_sampling=5, save_warmup=True),
+        "optimize": dict(iter=10, save_history=True),
+        "vi": dict(iter=20, eval_elbo=10, draws=5),
+    }[method]
+    baseline = getattr(fake_model, method)(seed=123, **kwargs)
+    with fake_model.session(method=method, seed=123, **kwargs) as session:
+        assert session.status == SessionStatus(0, "paused")
+        assert session.advance(1) == SessionStatus(1, "paused")
+        result = session.finish()
+        assert session.status.state == "done"
+    if method == "optimize":
+        np.testing.assert_array_equal(result.optimized_params_np, baseline.optimized_params_np)
+    else:
+        np.testing.assert_array_equal(result.draws(), baseline.draws())
+    if method != "sample":
+        np.testing.assert_array_equal(result.history_array, baseline.history_array)
+    assert session.batches
+
+
+@pytest.mark.bridge
+def test_session_cancel_preserves_complete_batches(fake_model):
+    from pystan import InferenceCancelled
+
+    with fake_model.session(iter_warmup=0, iter_sampling=20, seed=42) as session:
+        assert session.advance(3).boundaries == 3
+        session.cancel()
+        with pytest.raises(InferenceCancelled):
+            session.finish()
+    assert session.status.state == "cancelled"
+    assert sum(len(batch.values) for batch in session.batches) == 3
+    assert all(not batch.values.flags.writeable for batch in session.batches)
+
+
+@pytest.mark.bridge
+def test_session_exit_and_validation(fake_model):
+    with pytest.raises(ValueError, match="one chain"):
+        fake_model.session(chains=2)
+    with pytest.raises(ValueError, match="owns"):
+        fake_model.session(progress=True)
+    with fake_model.session(iter_warmup=0, iter_sampling=10, seed=42) as session:
+        assert session.status.state == "paused"
+        with pytest.raises(ValueError, match="positive"):
+            session.advance(0)
+    assert session.status.state == "cancelled"
+
+
+@pytest.mark.bridge
+def test_disk_draws_and_journal(fake_model, tmp_path):
+    from pystan import BatchJournal, read_batches
+
+    path = tmp_path / "draws.npy"
+    journal = BatchJournal(tmp_path / "batches")
+    options = dict(chains=2, iter_warmup=2, iter_sampling=5, save_warmup=True, seed=123)
+    fit = fake_model.sample(**options, draws_path=path, on_draws=journal)
+    expected = fake_model.sample(**options)
+    np.testing.assert_array_equal(fit.draws(inc_warmup=True), expected.draws(inc_warmup=True))
+    np.testing.assert_array_equal(np.load(path, mmap_mode="r"), fit.draws(inc_warmup=True))
+    assert not path.with_name("draws.npy.incomplete").exists()
+    batches = list(read_batches(journal.path))
+    for index, chain in enumerate(fit.chain_ids):
+        rows = np.concatenate([b.values for b in batches if b.chain_id == chain])
+        np.testing.assert_array_equal(rows, fit.draws(inc_warmup=True)[:, index])
+    with pytest.raises(FileExistsError):
+        fake_model.sample(**options, draws_path=path)
+
+
+@pytest.mark.bridge
+def test_cancelled_disk_session(fake_model, tmp_path):
+    from pystan import InferenceCancelled, read_batches
+
+    path = tmp_path / "draws.npy"
+    journal = tmp_path / "journal"
+    with fake_model.session(
+        iter_warmup=0, iter_sampling=10, draws_path=path, batch_directory=journal
+    ) as session:
+        session.advance(3)
+        session.cancel()
+        with pytest.raises(InferenceCancelled):
+            session.finish()
+    assert path.with_name("draws.npy.incomplete").exists()
+    assert sum(len(b.values) for b in read_batches(journal)) == 3
+    assert sum(len(b.values) for b in session.iter_batches()) == 3
+    assert not session._batches

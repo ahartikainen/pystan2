@@ -52,7 +52,9 @@ class CancellationToken:
             yield
         except RuntimeError as exc:
             # Do not hide unrelated native failures just because Stop was clicked.
-            if self.requested and "Sampling cancelled" in str(exc):
+            if self.requested and (
+                "Sampling cancelled" in str(exc) or getattr(native, "interrupted", False)
+            ):
                 raise InferenceCancelled("Inference cancelled") from exc
             raise
         finally:

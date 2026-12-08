@@ -109,11 +109,14 @@ struct Interrupt final : stan::callbacks::interrupt {
   ps_progress_fn progress;
   void* progress_arg;
   size_t started = 0;
+  ps_cancel_fn boundary;
+  void* boundary_arg;
   ps_profile* profile;
   size_t warmup;
   Clock::time_point begin{}, first{}, sampling{};
   Interrupt(ps_cancel_fn f, void* a, ps_progress_fn p, void* pa, const ps_options& o)
-      : fn(f), arg(a), progress(p), progress_arg(pa), profile(o.profile), warmup(o.warmup) {
+      : fn(f), arg(a), progress(p), progress_arg(pa), boundary((o.algorithm <= 4) ? o.boundary : nullptr),
+        boundary_arg(o.boundary_arg), profile(o.profile), warmup(o.warmup) {
     if (profile) begin = Clock::now();
   }
   void finish() {
@@ -127,6 +130,7 @@ struct Interrupt final : stan::callbacks::interrupt {
   }
   void operator()() override {
     ps::check_cancel(fn, arg);
+    ps::check_cancel(boundary, boundary_arg);
     if (progress || profile) {
       ++started;
       if (profile && (started == 1 || started == warmup + 1)) {

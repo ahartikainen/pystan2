@@ -12,7 +12,7 @@
 #endif
 
 // No C++ ownership, STL objects, exceptions, or Python objects cross this ABI.
-#define PS_ABI_VERSION 12
+#define PS_ABI_VERSION 13
 // Optional per-chain profiling; owned by the caller for the duration of ps_run.
 struct ps_profile {
   double construction_seconds, service_seconds, initialization_seconds, warmup_seconds,
@@ -42,6 +42,8 @@ struct ps_options {
   ps_tuning* tuning; // optional structured adaptation output
   ps_history_fn history; // optional method-specific numerical rows
   void* history_arg;
+  int (*boundary)(void*); // optional cooperative in-process suspension
+  void* boundary_arg;
 };
 // 0 = NUTS, 1 = fixed parameter, 2 = LBFGS, 3 = BFGS, 4 = Newton,
 // 5 = meanfield, 6 = fullrank, 7 = Laplace, 8 = single-path Pathfinder.

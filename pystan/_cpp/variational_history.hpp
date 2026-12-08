@@ -19,9 +19,12 @@ struct VariationalHistory final : stan::callbacks::writer {
   void* arg;
   ps_cancel_fn cancel;
   void* cancel_arg;
+  ps_cancel_fn boundary;
+  void* boundary_arg;
   bool header = false;
   VariationalHistory(const ps_options& o, ps_cancel_fn f, void* a)
-      : sink(o.history), arg(o.history_arg), cancel(f), cancel_arg(a) {}
+      : sink(o.history), arg(o.history_arg), cancel(f), cancel_arg(a),
+        boundary(o.boundary), boundary_arg(o.boundary_arg) {}
   void operator()(const std::string& value) override {
     if (value == "iter,time_in_seconds,ELBO") header = true;
   }
@@ -32,6 +35,7 @@ struct VariationalHistory final : stan::callbacks::writer {
     check_cancel(cancel, cancel_arg);
     if (sink && (!header || values.size() != 3 || sink(arg, values.data(), values.size())))
       throw std::runtime_error("ADVI history sink rejected a diagnostic row");
+    check_cancel(boundary, boundary_arg);
   }
   bool is_valid() const noexcept override { return true; }
 };
