@@ -370,12 +370,73 @@ class BoundModel {
   }
 };
 
+// A persistent explicit algorithm has its own data-bound model. Member order
+// ensures the algorithm is destroyed before the model it references.
+class NativeAlgorithm {
+  Model model_;
+  std::unique_ptr<void, decltype(&ps_state_destroy)> state_;
+  decltype(&ps_state_step) step_;
+  decltype(&ps_state_inspect) inspect_;
+  decltype(&ps_state_export) export_;
+  std::mutex mutex_;
+  size_t dimension_;
+ public:
+  NativeAlgorithm(Model m, void* state, decltype(&ps_state_destroy) destroy,
+                  decltype(&ps_state_step) step, decltype(&ps_state_inspect) inspect,
+                  decltype(&ps_state_export) save, size_t dimension)
+      : model_(std::move(m)), state_(state, destroy), step_(step), inspect_(inspect),
+        export_(save), dimension_(dimension) {}
+  void step(size_t n) {
+    if (!n) throw py::value_error("Step count must be positive");
+    std::array<char, 65536> error{};
+    int code;
+    {
+      py::gil_scoped_release release;
+      std::lock_guard<std::mutex> lock(mutex_);
+      code = step_(state_.get(), n, error.data(), error.size());
+    }
+    if (code) throw std::runtime_error(error.data());
+  }
+  py::tuple inspect() {
+    std::array<char, 65536> error{};
+    ps_state_info info{};
+    Vector x(dimension_), g(dimension_);
+    auto* xp = x.mutable_data(); auto* gp = g.mutable_data();
+    int code;
+    {
+      py::gil_scoped_release release;
+      std::lock_guard<std::mutex> lock(mutex_);
+      code = inspect_(state_.get(), &info, xp, gp, dimension_, error.data(), error.size());
+    }
+    if (code) throw std::runtime_error(error.data());
+    return py::make_tuple(info.iteration, info.evaluations, info.code, info.lp, x, g);
+  }
+  py::bytes checkpoint() {
+    std::array<char, 65536> error{};
+    size_t n = 0;
+    std::vector<uint8_t> bytes;
+    {
+      py::gil_scoped_release release;
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (export_(state_.get(), nullptr, 0, &n, error.data(), error.size()))
+        throw std::runtime_error(error.data());
+      if (!n || n > (size_t(1) << 30)) throw std::runtime_error("Invalid native checkpoint size");
+      bytes.resize(n);
+      if (export_(state_.get(), bytes.data(), bytes.size(), &n, error.data(), error.size()))
+        throw std::runtime_error(error.data());
+      if (n != bytes.size()) throw std::runtime_error("Native checkpoint changed during export");
+    }
+    return py::bytes(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+  }
+};
+
 class Library {
 #ifdef _WIN32
   HMODULE handle_;
 #else
   void* handle_;
 #endif
+  const std::string path_;
   decltype(&ps_create) create_;
   decltype(&ps_destroy) destroy_;
   decltype(&ps_metadata) metadata_;
@@ -409,7 +470,7 @@ class Library {
   }
 
  public:
-  explicit Library(const py::str& path) {
+  explicit Library(const py::str& path) : path_(path.cast<std::string>()) {
 #ifdef _WIN32
     const auto wide = path.cast<std::wstring>();
     handle_ = LoadLibraryExW(wide.c_str(), nullptr,
@@ -450,6 +511,50 @@ class Library {
   // thread-local state or callbacks; unloading a model while threads exist is unsafe.
   Library(const Library&) = delete;
   Library& operator=(const Library&) = delete;
+
+  const std::string& path() const { return path_; }
+
+  std::unique_ptr<NativeAlgorithm> optimizer(const std::string& data, uint32_t seed,
+      const py::dict& settings, const py::object& initial, const py::object& checkpoint) {
+    ps_options o{};
+#define PS_STATE_FIELD(x) o.x = settings[#x].cast<decltype(o.x)>()
+    PS_STATE_FIELD(algorithm); PS_STATE_FIELD(jacobian); PS_STATE_FIELD(history_size);
+    PS_STATE_FIELD(init_alpha); PS_STATE_FIELD(tol_obj); PS_STATE_FIELD(tol_rel_obj);
+    PS_STATE_FIELD(tol_grad); PS_STATE_FIELD(tol_rel_grad); PS_STATE_FIELD(tol_param);
+#undef PS_STATE_FIELD
+    // Resolve only when requested. Existing service-specific libraries and
+    // small bridge fixtures do not need to implement explicit state symbols.
+    auto create = symbol<decltype(&ps_state_create)>("ps_state_create");
+    auto destroy = symbol<decltype(&ps_state_destroy)>("ps_state_destroy");
+    auto step = symbol<decltype(&ps_state_step)>("ps_state_step");
+    auto inspect = symbol<decltype(&ps_state_inspect)>("ps_state_inspect");
+    auto save = symbol<decltype(&ps_state_export)>("ps_state_export");
+    if (initial.is_none() == checkpoint.is_none())
+      throw py::value_error("Supply exactly one initial position or checkpoint");
+    Vector x;
+    std::string bytes;
+    if (!initial.is_none()) x = initial.cast<Vector>();
+    else bytes = checkpoint.cast<py::bytes>();
+    const double* xp = initial.is_none() ? nullptr : x.data();
+    const bool vector_shape = !xp || x.ndim() == 1;
+    const size_t initial_size = xp ? static_cast<size_t>(x.size()) : 0;
+    const uint8_t* bp = checkpoint.is_none() ? nullptr : reinterpret_cast<const uint8_t*>(bytes.data());
+    std::array<char, 65536> error{};
+    py::gil_scoped_release release;
+    auto m = model(data, seed);
+    size_t n = num_params_(m.get());
+    if (xp && (!vector_shape || initial_size != n))
+      throw std::invalid_argument("Wrong explicit optimizer initial shape");
+    // Use RAII until ownership transfers to the wrapper, including on an
+    // allocation failure. Move the owned model only after creation succeeds.
+    std::unique_ptr<void, decltype(destroy)> state(
+        create(m.get(), &o, xp, n, bp, bytes.size(), error.data(), error.size()), destroy);
+    if (!state) throw std::runtime_error(error.data());
+    auto result = std::make_unique<NativeAlgorithm>(std::move(m), state.get(), destroy,
+                                                     step, inspect, save, n);
+    state.release();
+    return result;
+  }
 
   std::string describe(const std::string& data, uint32_t seed) const {
     py::gil_scoped_release release;
@@ -755,8 +860,13 @@ PYBIND11_MODULE(_native, m) {
       .def("unconstrain_array", &BoundModel::unconstrain_array)
       .def("constrain", &BoundModel::constrain)
       .def("generated_batch", &BoundModel::generated_batch);
+  py::class_<NativeAlgorithm>(m, "NativeAlgorithm")
+      .def("step", &NativeAlgorithm::step).def("inspect", &NativeAlgorithm::inspect)
+      .def("checkpoint", &NativeAlgorithm::checkpoint);
   py::class_<Library>(m, "Library")
-      .def(py::init<const py::str&>()).def("describe", &Library::describe).def("run", &Library::run, py::arg("data"), py::arg("init"), py::arg("settings"),
+      .def(py::init<const py::str&>()).def_property_readonly("path", &Library::path)
+      .def("optimizer", &Library::optimizer, py::keep_alive<0,1>())
+      .def("describe", &Library::describe).def("run", &Library::run, py::arg("data"), py::arg("init"), py::arg("settings"),
            py::arg("output"), py::arg("chain_index"), py::arg("cancel"),
            py::arg("progress") = nullptr, py::arg("selection") = py::none()).def("bind", &Library::bind);
 }

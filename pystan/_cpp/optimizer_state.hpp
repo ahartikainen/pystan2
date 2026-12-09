@@ -1,0 +1,205 @@
+// GPL-3.0-only. Explicit state around the pinned Stan BFGS minimizer.
+// The upstream step(), Wolfe search and curvature update remain unchanged.
+#pragma once
+#include "service_common.hpp"
+#include "state_codec.hpp"
+#include <stan/optimization/bfgs.hpp>
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <sstream>
+#include <tuple>
+#include <utility>
+
+namespace ps {
+namespace optimizer_state {
+using namespace stan::optimization;
+using ps_state::Encoder;
+using ps_state::Decoder;
+constexpr uint64_t version = 1;
+constexpr uint64_t magic = 0x50595354414e4f50ULL;  // PYSTANOP
+
+// Deriving from the upstream update retains the identical arithmetic. The
+// protected circular buffer is serialized in logical order, oldest first.
+struct Limited : LBFGSUpdate<> {
+  Limited() : LBFGSUpdate<>(5) {}
+  void configure(size_t n) { set_history_size(n); }
+  void save(Encoder& e, size_t) const {
+    e.u64(this->_buf.capacity());
+    e.u64(this->_buf.size());
+    if (!this->_buf.empty()) {
+      if (!(this->_gammak > 0)) throw std::runtime_error("Invalid L-BFGS scale");
+      e.real(this->_gammak);
+    }
+    for (const auto& pair : this->_buf) {
+      if (!(std::get<0>(pair) > 0)) throw std::runtime_error("Invalid L-BFGS curvature");
+      e.real(std::get<0>(pair));
+      e.vector(std::get<1>(pair));
+      e.vector(std::get<2>(pair));
+    }
+  }
+  void restore(Decoder& d, size_t n, size_t iterations) {
+    const size_t cap = this->_buf.capacity();
+    if (d.count(cap) != cap) throw std::invalid_argument("Checkpoint L-BFGS memory differs");
+    const size_t count = d.count(std::min(cap, iterations));
+    if ((iterations != 0) != (count != 0)) throw std::invalid_argument("Invalid L-BFGS memory");
+    this->_buf.clear();
+    if (count) {
+      this->_gammak = d.real();
+      if (this->_gammak <= 0) throw std::invalid_argument("Invalid L-BFGS scale");
+    }
+    for (size_t i = 0; i < count; ++i) {
+      double rho = d.real();
+      Eigen::VectorXd y, s;
+      if (rho <= 0) throw std::invalid_argument("Invalid L-BFGS curvature");
+      d.vector(y, n);
+      d.vector(s, n);
+      this->_buf.push_back(std::make_tuple(rho, std::move(y), std::move(s)));
+    }
+  }
+};
+struct Dense : BFGSUpdate_HInv<> {
+  void configure(size_t) {}
+  void save(Encoder& e, size_t) const { e.vector(this->pystan_inverse_hessian()); }
+  void restore(Decoder& d, size_t n, size_t iterations) {
+    const size_t width = iterations ? n : 0;
+    if (width && width > ps_state::max_bytes / 8 / width)
+      throw std::invalid_argument("Dense BFGS checkpoint too large");
+    Eigen::VectorXd values;
+    d.vector(values, width*width);
+    Eigen::MatrixXd matrix = Eigen::Map<const Eigen::MatrixXd>(values.data(), width, width);
+    this->pystan_inverse_hessian(matrix);
+  }
+};
+
+inline bool valid_code(int32_t code) {
+  return code == TERM_SUCCESS || code == TERM_ABSX || code == TERM_ABSF ||
+         code == TERM_RELF || code == TERM_ABSGRAD || code == TERM_RELGRAD;
+}
+
+// Own the model adaptor and minimizer, without using the service loop (whose
+// maxIts is fixed and whose output may draw generated-quantity random numbers).
+// Checkpoint only at completed steps, not inside a line search.
+template<class Update, bool Jacobian>
+class Optimizer final : public AlgorithmState,
+    private BFGSMinimizer<ModelAdaptor<Model, Jacobian>, Update> {
+  using Base = BFGSMinimizer<ModelAdaptor<Model, Jacobian>, Update>;
+  size_t n_;
+  int algorithm_;
+  int code_ = TERM_SUCCESS;
+  bool poisoned_ = false;
+  size_t history_size_;
+  // ModelAdaptor holds this pointer. No formatted logging is required here.
+  // Use nullptr rather than a stream whose buffer can grow over a long run.
+  void require_valid() const {
+    if (poisoned_) throw std::runtime_error("Optimizer state failed during a step");
+  }
+  void settings(Encoder& e) const {
+    e.u64(magic); e.u64(version); e.u64(n_); e.u64(algorithm_);
+    e.u64(Jacobian); e.u64(history_size_);
+    e.real(this->_ls_opts.alpha0); e.real(this->_ls_opts.c1); e.real(this->_ls_opts.c2);
+    e.real(this->_ls_opts.minAlpha); e.real(this->_ls_opts.maxLSIts);
+    e.real(this->_ls_opts.maxLSRestarts);
+    e.real(this->_conv_opts.tolAbsF); e.real(this->_conv_opts.tolRelF);
+    e.real(this->_conv_opts.tolAbsGrad); e.real(this->_conv_opts.tolRelGrad);
+    e.real(this->_conv_opts.tolAbsX); e.real(this->_conv_opts.fScale);
+  }
+  void restore(const uint8_t* bytes, size_t length) {
+    Encoder expected;
+    settings(expected);
+    if (length < expected.bytes.size() ||
+        !std::equal(expected.bytes.begin(), expected.bytes.end(), bytes))
+      throw std::invalid_argument("Native optimizer checkpoint settings differ");
+    Decoder d(bytes + expected.bytes.size(), length - expected.bytes.size());
+    this->_itNum = d.count(std::numeric_limits<size_t>::max() - 1);
+    code_ = static_cast<int>(d.count(40));
+    if (!valid_code(code_) || (!this->_itNum && code_))
+      throw std::invalid_argument("Invalid optimizer checkpoint status");
+    const auto evaluations = d.count(std::numeric_limits<size_t>::max());
+    if (evaluations <= this->_itNum) throw std::invalid_argument("Invalid evaluation count");
+    this->_func.pystan_set_fevals(evaluations);
+    this->_fk = d.real(); this->_fk_1 = d.real(); this->_alphak_1 = d.real();
+    this->_alpha = d.real(); this->_alpha0 = d.real();
+    d.vector(this->_xk, n_); d.vector(this->_gk, n_); d.vector(this->_pk, n_);
+    const size_t previous = this->_itNum ? n_ : 0;
+    d.vector(this->_xk_1, previous); d.vector(this->_gk_1, previous);
+    d.vector(this->_pk_1, previous);
+    this->_qn.restore(d, n_, this->_itNum);
+    d.done();
+    // _note is reset on the next step. The adaptor scratch vectors are
+    // overwritten by the next density evaluation; they are not algorithm state.
+    this->_note.clear();
+  }
+ public:
+  Optimizer(Model& model, const ps_options& o, const double* initial, size_t n,
+            const uint8_t* bytes, size_t length)
+      : Base(ModelAdaptor<Model, Jacobian>(model, std::vector<int>{}, nullptr)),
+        n_(n), algorithm_(o.algorithm), history_size_(o.history_size) {
+    if (!n_ || n_ != model.num_params_r() || !history_size_)
+      throw std::invalid_argument("Invalid explicit optimizer dimension or memory");
+    if (history_size_ > ps_state::max_bytes / 8 / n_ / 2 ||
+        (algorithm_ == 3 && n_ > ps_state::max_bytes / 8 / n_))
+      throw std::invalid_argument("Optimizer state exceeds checkpoint size bound");
+    this->_qn.configure(history_size_);
+    this->_ls_opts.alpha0 = o.init_alpha;
+    this->_conv_opts.tolAbsF = o.tol_obj;
+    this->_conv_opts.tolRelF = o.tol_rel_obj;
+    this->_conv_opts.tolAbsGrad = o.tol_grad;
+    this->_conv_opts.tolRelGrad = o.tol_rel_grad;
+    this->_conv_opts.tolAbsX = o.tol_param;
+    this->_conv_opts.maxIts = std::numeric_limits<size_t>::max();
+    Encoder check;
+    settings(check);  // validates finite options
+    if (o.init_alpha <= 0 || o.tol_obj < 0 || o.tol_rel_obj < 0 || o.tol_grad < 0 ||
+        o.tol_rel_grad < 0 || o.tol_param < 0)
+      throw std::invalid_argument("Invalid optimizer tolerances");
+    if (bytes) {
+      restore(bytes, length);  // no gradient reevaluation on restoration
+    } else {
+      if (!initial || length) throw std::invalid_argument("Missing initial position");
+      Eigen::Map<const Eigen::VectorXd> x(initial, n_);
+      if (!x.allFinite()) throw std::invalid_argument("Nonfinite initial position");
+      this->initialize(x);
+      // Stan does not read previous-step scalars until after step 1; initialize
+      // them explicitly so a step-zero checkpoint never reads indeterminate data.
+      this->_fk_1 = this->_alphak_1 = this->_alpha = this->_alpha0 = 0;
+    }
+  }
+  void step(size_t count) override {
+    require_valid();
+    if (code_ < 0) throw std::runtime_error("Optimizer line search failed");
+    if (count > std::numeric_limits<size_t>::max() - 1 - this->_itNum)
+      throw std::overflow_error("Optimizer iteration overflow");
+    try {
+      for (size_t i = 0; i < count && code_ == TERM_SUCCESS; ++i) {
+        code_ = Base::step();
+        if (!this->_xk.allFinite() || !this->_gk.allFinite() || !std::isfinite(this->_fk))
+          throw std::runtime_error("Nonfinite explicit optimizer state");
+      }
+    } catch (...) {
+      poisoned_ = true;
+      throw;
+    }
+  }
+  void inspect(ps_state_info& info, double* x, double* g, size_t n) const override {
+    require_valid();
+    if (n != n_ || !x || !g) throw std::invalid_argument("Wrong optimizer inspection shape");
+    info = {this->_itNum, this->_func.fevals(), code_, -this->_fk};
+    for (size_t i = 0; i < n; ++i) { x[i] = this->_xk[i]; g[i] = -this->_gk[i]; }
+  }
+  std::vector<uint8_t> checkpoint() const override {
+    require_valid();
+    if (!valid_code(code_)) throw std::runtime_error("Cannot checkpoint a failed optimizer");
+    Encoder e;
+    settings(e);
+    e.u64(this->_itNum); e.u64(code_); e.u64(this->_func.fevals());
+    e.real(this->_fk); e.real(this->_fk_1); e.real(this->_alphak_1);
+    e.real(this->_alpha); e.real(this->_alpha0);
+    e.vector(this->_xk); e.vector(this->_gk); e.vector(this->_pk);
+    e.vector(this->_xk_1); e.vector(this->_gk_1); e.vector(this->_pk_1);
+    this->_qn.save(e, n_);
+    return std::move(e.bytes);
+  }
+};
+}  // namespace optimizer_state
+}  // namespace ps

@@ -1143,3 +1143,43 @@ def test_native_pathfinder_approximation_history(models, paths):
         assert np.any(ds.became_best.values == 1)
     valid = np.flatnonzero(np.isfinite(fit.approximation_history["rank"]))
     assert len(valid) and fit.approximation_covariance(valid[-1])[0, 0] > 0
+
+
+@pytest.mark.parametrize("algorithm", ["LBFGS", "BFGS"])
+@pytest.mark.parametrize("split", [0, 7])
+def test_native_explicit_optimizer_checkpoint(tmp_path, algorithm, split):
+    """Use a curved target and a tiny L-BFGS buffer to exercise buffer wrap."""
+    code = """parameters { vector[2] x; }
+    model { target += -square(1-x[1])-100*square(x[2]-square(x[1])); }"""
+    model = StanModel(model_code=code, build_jobs=2, services="optimize")
+    initial = {"x": [-1.2, 1.0]}
+    options = dict(
+        algorithm=algorithm,
+        seed=42,
+        history_size=3,
+        tol_obj=0,
+        tol_grad=0,
+        tol_param=0,
+        tol_rel_obj=0,
+        tol_rel_grad=0,
+    )
+    with model.optimizer(initial=initial, **options) as continuous:
+        continuous.advance(12)
+        expected = continuous.state
+        checkpoint = continuous._native.checkpoint()
+        fit = continuous.result()
+    with model.optimizer(initial=initial, **options) as part:
+        if split:
+            part.advance(split)
+        saved = part._native.checkpoint()
+        path = part.save(tmp_path / "state.zip")
+    with model.load_checkpoint(path) as restored:
+        assert restored._native.checkpoint() == saved
+        restored.advance(12 - split)
+        assert restored._native.checkpoint() == checkpoint
+        np.testing.assert_array_equal(restored.state.position, expected.position)
+        np.testing.assert_array_equal(restored.state.gradient, expected.gradient)
+        assert restored.state.evaluations == expected.evaluations
+        assert restored.state.lp == expected.lp
+    ordinary = model.optimize(inits=initial, iter=12, **options)
+    np.testing.assert_array_equal(ordinary["x"], fit["x"])

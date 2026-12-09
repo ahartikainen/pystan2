@@ -1,6 +1,8 @@
 // GPL-3.0-only. Internal C++ interface; these objects use the same Stan toolchain.
 #pragma once
 #include "abi.h"
+#include <memory>
+#include <vector>
 #include <stan/model/model_header.hpp>
 #include <stan/io/var_context.hpp>
 #include <stan/callbacks/interrupt.hpp>
@@ -20,6 +22,15 @@ int nuts_dense(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&
 int static_hmc(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&);
 int pathfinder_multi(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&);
 int fixed(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&);
+// Only the optimization variant currently constructs an explicit state.
+struct AlgorithmState {
+  virtual ~AlgorithmState() = default;
+  virtual void step(size_t n) = 0;
+  virtual void inspect(ps_state_info&, double*, double*, size_t) const = 0;
+  virtual std::vector<uint8_t> checkpoint() const = 0;
+};
+std::unique_ptr<AlgorithmState> make_optimizer(Model&, const ps_options&,
+    const double*, size_t, const uint8_t*, size_t);
 int optimize(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&);
 int variational(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&);
 int laplace(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&);

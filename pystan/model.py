@@ -1457,6 +1457,23 @@ class StanModel:
             eta_history,
         )
 
+    def optimizer(self, data=None, **kwargs):
+        """Create an explicit native LBFGS/BFGS session with a growable step budget.
+
+        ``initial`` is an unconstrained vector, a complete constrained mapping,
+        or None for zeros. See :class:`pystan.OptimizerSession` for options.
+        Unlike session(method="optimize"), no worker or fixed budget is needed.
+        """
+        from ._optimizer_state import OptimizerSession
+
+        return OptimizerSession(self, data, **kwargs)
+
+    def load_checkpoint(self, path):
+        """Restore a trusted native checkpoint for this exact compiled model."""
+        from ._optimizer_state import load_checkpoint
+
+        return load_checkpoint(path, model=self)
+
     def optimize(
         self,
         data=None,

@@ -36,6 +36,10 @@ int fixed(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Wri
 }
 #endif
 #ifndef PS_HAVE_OPTIMIZE
+std::unique_ptr<AlgorithmState> make_optimizer(Model&, const ps_options&,
+    const double*, size_t, const uint8_t*, size_t) {
+  throw std::runtime_error("Explicit optimizer state is not compiled into this library");
+}
 int optimize(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&) {
   throw std::runtime_error("Optimization service is not compiled into this library");
 }

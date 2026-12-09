@@ -6,10 +6,23 @@ when upstream changes an anchor, rather than silently dropping instrumentation.
 """
 
 _PATCHES = {
+    "optimization/bfgs_update.hpp": (
+        (
+            "HessianT _Hk;",
+            "HessianT _Hk;\n public:\n"
+            "  const HessianT& pystan_inverse_hessian() const { return _Hk; }\n"
+            "  void pystan_inverse_hessian(const HessianT& value) { _Hk = value; }",
+        ),
+    ),
     "optimization/bfgs.hpp": (
         (
             "#include <stan/math/prim.hpp>",
             '#include <stan/math/prim.hpp>\n#include "trace_hooks.hpp"',
+        ),
+        (
+            "size_t fevals() const { return _fevals; }",
+            "size_t fevals() const { return _fevals; }\n"
+            "  void pystan_set_fevals(size_t value) { _fevals = value; }",
         ),
         (
             "ret = _func(_xk, _fk, _gk);",

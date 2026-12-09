@@ -12,7 +12,7 @@
 #endif
 
 // No C++ ownership, STL objects, exceptions, or Python objects cross this ABI.
-#define PS_ABI_VERSION 18
+#define PS_ABI_VERSION 19
 // Optional per-chain profiling; owned by the caller for the duration of ps_run.
 struct ps_profile {
   double construction_seconds, service_seconds, initialization_seconds, warmup_seconds,
@@ -71,6 +71,13 @@ struct ps_options {
 using ps_cancel_fn = int (*)(void*);
 // kind 0: iteration started; kind 1: complete draw row published.
 using ps_progress_fn = void (*)(void*, int, size_t);
+// Stateful algorithms own no Python objects; the caller retains their model.
+// A checkpoint is a versioned numerical payload, never a raw memory dump.
+struct ps_state_info {
+  uint64_t iteration, evaluations;
+  int32_t code;
+  double lp;
+};
 extern "C" {
 PS_EXPORT int ps_abi_version() noexcept;
 PS_EXPORT void* ps_create(const char*, uint32_t, char*, size_t) noexcept;
@@ -93,6 +100,13 @@ PS_EXPORT int ps_unconstrain_array(void*, const double*, size_t, double*, size_t
                                    char*, size_t) noexcept;
 PS_EXPORT int ps_constrain(void*, const double*, size_t, uint32_t, uint32_t, int, int,
                            double*, size_t, char*, size_t) noexcept;
+PS_EXPORT void* ps_state_create(void*, const ps_options*, const double*, size_t,
+                                const uint8_t*, size_t, char*, size_t) noexcept;
+PS_EXPORT void ps_state_destroy(void*) noexcept;
+PS_EXPORT int ps_state_step(void*, size_t, char*, size_t) noexcept;
+PS_EXPORT int ps_state_inspect(void*, ps_state_info*, double*, double*, size_t,
+                               char*, size_t) noexcept;
+PS_EXPORT int ps_state_export(void*, uint8_t*, size_t, size_t*, char*, size_t) noexcept;
 PS_EXPORT int ps_run(void*, const char*, const ps_options*, double*, size_t,
                      size_t, size_t, const size_t*, ps_cancel_fn, void*, ps_progress_fn, void*, char*, size_t) noexcept;
 }

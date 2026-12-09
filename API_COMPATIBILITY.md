@@ -112,3 +112,11 @@ with ArviZ 1.x. Older ArviZ needs a singleton storage-chain axis; this is marked
 Use the explicit conversion for all three Python interfaces. ArviZ 1.x does
 not require or provide the old `az.from_pystan` dispatch. The legacy converter
 is separately checked for native sampling results in the ArviZ 0.x CI job.
+
+### Explicit algorithm state (experimental)
+
+`StanModel.optimizer()` and `pystan.load_checkpoint()` extend the modern API.
+L-BFGS and BFGS have owned native minimizers, growable step counts and numerical
+state checkpoints at completed iterations. This is not a legacy PyStan 2 or
+PyStan 3 API and not a checkpoint of `model.session()`. Existing inference
+method signatures and result archive schemas are unchanged.

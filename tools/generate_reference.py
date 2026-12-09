@@ -17,6 +17,7 @@ MODULES = {
     "pystan._result": ("Result",),
     "pystan._density": ("BoundModel",),
     "pystan._session": ("InferenceSession", "SessionStatus"),
+    "pystan._optimizer_state": ("OptimizerSession", "OptimizerState", "load_checkpoint"),
     "pystan._stream": ("BatchJournal", "read_batches", "open_history"),
     "pystan._partial": ("PartialInference", "PartialStream", "read_partial"),
     "pystan._restarts": ("InferenceRuns",),

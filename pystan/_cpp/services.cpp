@@ -583,3 +583,63 @@ extern "C" int ps_constrain(void* ptr, const double* x, size_t n, uint32_t seed,
   catch (...) { message(err, cap, "Unknown constraining error"); }
   return -1;
 }
+
+// Unlike ps_run, each invocation advances an explicitly owned algorithm.
+// The bridge serializes calls and retains the data-bound model for its lifetime.
+extern "C" void* ps_state_create(void* ptr, const ps_options* o,
+    const double* x, size_t n, const uint8_t* bytes, size_t length,
+    char* err, size_t cap) noexcept {
+  try {
+    if (!ptr || !o || (bytes && x) || (!bytes && (!x || length)) ||
+        (bytes && (!length || length > (size_t(1) << 30))))
+      throw std::invalid_argument("Invalid optimizer creation arguments");
+    tbb::task_arena arena(1);
+    return arena.execute([&]() -> void* {
+      stan::math::ChainableStack stack;
+      return ps::make_optimizer(*static_cast<State*>(ptr)->model, *o, x, n, bytes, length).release();
+    });
+  } catch (const std::exception& e) { message(err, cap, e.what()); }
+  catch (...) { message(err, cap, "Unknown native state creation error"); }
+  return nullptr;
+}
+extern "C" void ps_state_destroy(void* ptr) noexcept {
+  delete static_cast<ps::AlgorithmState*>(ptr);
+}
+extern "C" int ps_state_step(void* ptr, size_t n, char* err, size_t cap) noexcept {
+  try {
+    if (!ptr || !n) throw std::invalid_argument("Invalid step request");
+    tbb::task_arena arena(1);
+    arena.execute([&]() {
+      stan::math::ChainableStack stack;
+      static_cast<ps::AlgorithmState*>(ptr)->step(n);
+    });
+    return 0;
+  } catch (const std::exception& e) { message(err, cap, e.what()); }
+  catch (...) { message(err, cap, "Unknown native state step error"); }
+  return -1;
+}
+extern "C" int ps_state_inspect(void* ptr, ps_state_info* info, double* x, double* g,
+    size_t n, char* err, size_t cap) noexcept {
+  try {
+    if (!ptr || !info) throw std::invalid_argument("Invalid state inspection request");
+    static_cast<ps::AlgorithmState*>(ptr)->inspect(*info, x, g, n);
+    return 0;
+  } catch (const std::exception& e) { message(err, cap, e.what()); }
+  catch (...) { message(err, cap, "Unknown native state inspection error"); }
+  return -1;
+}
+extern "C" int ps_state_export(void* ptr, uint8_t* out, size_t length, size_t* needed,
+    char* err, size_t cap) noexcept {
+  try {
+    if (!ptr || !needed || (!out && length)) throw std::invalid_argument("Invalid checkpoint request");
+    auto bytes = static_cast<ps::AlgorithmState*>(ptr)->checkpoint();
+    *needed = bytes.size();
+    if (out) {
+      if (length != bytes.size()) throw std::invalid_argument("Checkpoint buffer size mismatch");
+      std::copy(bytes.begin(), bytes.end(), out);
+    }
+    return 0;
+  } catch (const std::exception& e) { message(err, cap, e.what()); }
+  catch (...) { message(err, cap, "Unknown native checkpoint error"); }
+  return -1;
+}

@@ -409,3 +409,46 @@ only that result; `archive.load()` loads the complete collection. Load any
 selections you need before leaving the context manager. `load_fit()` retains
 its existing eager behavior. This is a storage reader, not a lazy native
 `StanFit` or a live inference checkpoint.
+
+## Explicit quasi-Newton state and exact checkpoints
+
+Use `model.optimizer()` to create a native L-BFGS or BFGS minimizer without
+starting a service thread or choosing a fixed maximum iteration count:
+
+```python
+with model.optimizer(data, initial={"mu": 0.0}, seed=42) as optimizer:
+    optimizer.advance(5)
+    state = optimizer.state.to_xarray()
+    optimizer.advance(20)
+    fit = optimizer.result()
+    optimizer.save("optimizer-checkpoint.zip")
+
+with pystan.load_checkpoint("optimizer-checkpoint.zip", model=model) as optimizer:
+    optimizer.advance(100)
+    fit = optimizer.result()
+```
+
+`initial` is a complete constrained mapping (or JSON file), an unconstrained
+vector in native coordinate order, or `None` for zero unconstrained coordinates.
+The state reports actual log density and gradient at the current iterate,
+evaluation count and native termination code. `advance(n)` stops on convergence
+or line-search failure. Checkpointing a failed line search or nonfinite state is
+not supported. `result()` produces a point estimate, not a posterior; it does
+not imply convergence. Optional generated quantities use an independent seed
+and do not alter the optimizer state.
+
+The checkpoint retains the previous iterate, search direction, previous step
+length and curvature updates, not just the point estimate. It is a trusted-input
+archive containing the original data, settings, model fingerprint, binary hash,
+layout hash and checksums. Reuse the exact compiled library and compatible runtime
+(including numerical libraries and CPU floating-point behavior). It is not a
+portable model bundle, history archive, or cross-platform bitwise guarantee.
+No executable code is embedded. Keep the model bundle and compiled cache as well
+as the checkpoint. `save()` refuses existing output paths unless
+`overwrite=True`; the destination filesystem must support atomic publication.
+Custom C++ headers and external native callbacks are not supported.
+
+`session(method="optimize")` continues to provide service-thread suspension
+and ordinary streamed histories. The new explicit optimizer is independent of
+that API and currently does not stream internal histories or allow restoring
+inside a line search.

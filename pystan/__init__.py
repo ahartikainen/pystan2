@@ -6,6 +6,7 @@ from ._cancel import CancellationToken, InferenceCancelled
 from ._csv import load_csv
 from ._external import ExternalFunction
 from ._notebook import NotebookInference
+from ._optimizer_state import OptimizerSession, OptimizerState, load_checkpoint
 from ._partial import PartialInference, PartialStream, read_partial
 from ._progress import HistoryBatch
 from ._restarts import InferenceRuns
@@ -43,6 +44,9 @@ __all__ = [
     "HistoryBatch",
     "InferenceRuns",
     "InferenceSession",
+    "OptimizerSession",
+    "OptimizerState",
+    "load_checkpoint",
     "SessionStatus",
     "BatchJournal",
     "read_batches",

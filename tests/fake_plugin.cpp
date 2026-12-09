@@ -8,6 +8,7 @@
 #include <thread>
 #include <vector>
 #include <limits>
+#include <memory>
 namespace {
 struct MeanFieldFixture {
   std::vector<double> mean{1.0}, scale{-0.5};
@@ -198,4 +199,72 @@ extern "C" int ps_derivative_order() noexcept { return 1; }
 extern "C" int ps_hvp(void*, const double* x, const double* v, size_t, int, int,
                        int, double* lp, double* hv, char*, size_t) noexcept {
   *lp = -0.5*x[0]*x[0]; hv[0] = -v[0]; return 0;
+}
+
+// Deterministic stateful ABI fixture. This is intentionally not an optimizer:
+// it checks native object ownership, checkpoint transport and exact continuation
+// of nontrivial hidden state, without requiring the Stan toolchain.
+#include "state_codec.hpp"
+namespace {
+struct FixtureState {
+  size_t iteration = 0, evaluations = 1;
+  double x = 0, memory = 0.125;
+  int algorithm;
+  explicit FixtureState(int a) : algorithm(a) {}
+  std::vector<uint8_t> save() const {
+    ps_state::Encoder e;
+    e.u64(42); e.u64(algorithm); e.u64(iteration); e.u64(evaluations);
+    e.real(x); e.real(memory);
+    return std::move(e.bytes);
+  }
+  void load(const uint8_t* bytes, size_t n) {
+    ps_state::Decoder d(bytes, n);
+    if (d.u64() != 42 || d.u64() != static_cast<uint64_t>(algorithm))
+      throw std::invalid_argument("Fixture checkpoint schema mismatch");
+    iteration = d.count(10000000);
+    evaluations = d.count(10000000);
+    x = d.real(); memory = d.real(); d.done();
+  }
+};
+}
+extern "C" void* ps_state_create(void*, const ps_options* o, const double* initial,
+    size_t n, const uint8_t* bytes, size_t length, char* err, size_t cap) noexcept {
+  try {
+    if (n != 1 || (o->algorithm != 2 && o->algorithm != 3))
+      throw std::invalid_argument("Fixture optimizer settings");
+    auto state = std::make_unique<FixtureState>(o->algorithm);
+    if (bytes) state->load(bytes, length);
+    else state->x = initial[0];
+    return state.release();
+  } catch (const std::exception& e) { std::snprintf(err, cap, "%s", e.what()); return nullptr; }
+}
+extern "C" void ps_state_destroy(void* p) noexcept { delete static_cast<FixtureState*>(p); }
+extern "C" int ps_state_step(void* p, size_t n, char*, size_t) noexcept {
+  auto& s = *static_cast<FixtureState*>(p);
+  for (size_t i = 0; i < n; ++i) {
+    ++s.iteration; ++s.evaluations;
+    s.memory = 0.25*s.memory + 0.1*s.x;
+    s.x -= 0.1*s.x + s.memory;
+  }
+  return 0;
+}
+extern "C" int ps_state_inspect(void* p, ps_state_info* info, double* x, double* g,
+    size_t n, char*, size_t) noexcept {
+  if (n != 1) return -1;
+  const auto& s = *static_cast<FixtureState*>(p);
+  *info = {s.iteration, s.evaluations, 0, -s.x*s.x/2};
+  x[0] = s.x; g[0] = -s.x;
+  return 0;
+}
+extern "C" int ps_state_export(void* p, uint8_t* out, size_t n, size_t* needed,
+    char* err, size_t cap) noexcept {
+  try {
+    auto bytes = static_cast<FixtureState*>(p)->save();
+    *needed = bytes.size();
+    if (out) {
+      if (n != bytes.size()) return -1;
+      std::copy(bytes.begin(), bytes.end(), out);
+    }
+    return 0;
+  } catch (const std::exception& e) { std::snprintf(err, cap, "%s", e.what()); return -1; }
 }
