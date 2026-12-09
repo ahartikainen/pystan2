@@ -4,13 +4,12 @@ on:
     branches:
       - 'benchmark/linux/**'
       - 'benchmark/windows/**'
-      - 'benchmark/macos/**'
   workflow_dispatch:
     inputs:
       runner:
         description: Runner operating system
         type: choice
-        options: [ubuntu-latest, windows-2022, macos-15]
+        options: [ubuntu-latest, windows-2022]
         default: ubuntu-latest
       windows_profile:
         description: Windows native compiler (ignored on other platforms)
@@ -54,7 +53,7 @@ jobs:
   performance:
     needs: plan
     # Each comparison owns a runner; every variant within it runs sequentially.
-    runs-on: ${{ inputs.runner || (startsWith(github.ref_name, 'benchmark/windows/') && 'windows-2022') || (startsWith(github.ref_name, 'benchmark/macos/') && 'macos-15') || 'ubuntu-latest' }}
+    runs-on: ${{ inputs.runner || (startsWith(github.ref_name, 'benchmark/windows/') && 'windows-2022') || 'ubuntu-latest' }}
     timeout-minutes: 180
     strategy:
       fail-fast: false

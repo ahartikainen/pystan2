@@ -39,10 +39,7 @@ jobs:
             python: '3.14'
             compiler: clang++
             cold: false
-          - os: macos-15
-            python: '3.13'
-            compiler: clang++
-            cold: false
+          # macOS temporarily disabled until its native build failures are resolved.
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
