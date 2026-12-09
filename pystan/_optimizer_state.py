@@ -99,7 +99,133 @@ def _settings(
     }
 
 
-class OptimizerSession:
+class _ExplicitSession:
+    """Private common ownership and checkpoint lifecycle."""
+
+    @staticmethod
+    def _restore_context(model, metadata, kind, service):
+        _check_model(model)
+        expected_keys = {
+            "kind",
+            "environment",
+            "model_fingerprint",
+            "library_sha256",
+            "layout_sha256",
+            "data",
+            "data_sha256",
+            "seed",
+            "settings",
+        }
+        if (
+            not isinstance(metadata, dict)
+            or set(metadata) != expected_keys
+            or metadata["kind"] != kind
+        ):
+            raise ValueError("Incorrect algorithm checkpoint kind")
+        if metadata["environment"] != _checkpoint.environment():
+            raise ValueError("Checkpoint runtime environment does not match")
+        if metadata["model_fingerprint"] != model.fingerprint:
+            raise ValueError("Checkpoint model fingerprint does not match")
+        data = _json_mapping(metadata["data"])
+        if _checkpoint.digest(_checkpoint.canonical_json(data)) != metadata["data_sha256"]:
+            raise ValueError("Checkpoint data fingerprint does not match")
+        seed = _int(metadata["seed"], "seed", 0, 2**32 - 1)
+        library = model._service_library(service)
+        if _checkpoint.library_digest(library) != metadata["library_sha256"]:
+            raise ValueError("Checkpoint requires the exact compiled model binary")
+        encoded = _checkpoint.canonical_json(data).decode("utf-8")
+        bound = library.bind(encoded, seed)
+        if _checkpoint.digest(bound.metadata.encode("utf-8")) != metadata["layout_sha256"]:
+            raise ValueError("Checkpoint parameter layout does not match")
+        return library, bound, encoded
+
+    @staticmethod
+    def _metadata(kind, model, library, data, seed, settings, layout):
+        return {
+            "kind": kind,
+            "environment": _checkpoint.environment(),
+            "model_fingerprint": model.fingerprint,
+            "library_sha256": _checkpoint.library_digest(library),
+            "layout_sha256": _checkpoint.digest(layout.encode("utf-8")),
+            "data": deepcopy(data),
+            "data_sha256": _checkpoint.digest(_checkpoint.canonical_json(data)),
+            "seed": seed,
+            "settings": settings.copy(),
+        }
+
+    def _initial_context(self, kind, service, model, data, seed, settings, initial):
+        data = _json_mapping(data)
+        seed = _seed(seed)
+        library = model._service_library(service)
+        encoded = _checkpoint.canonical_json(data).decode("utf-8")
+        # The auxiliary context is not the minimizer's model. Binding with the
+        # same seed reproduces transformed data, including its RNG operations.
+        bound = library.bind(encoded, seed)
+        if isinstance(initial, Mapping) or isinstance(initial, (str, PathLike)):
+            initial = bound.unconstrain(_checkpoint.canonical_json(_json_mapping(initial)).decode())
+        elif initial is None:
+            initial = np.zeros(bound.num_params, dtype=np.float64)
+        initial = np.array(initial, dtype=np.float64, order="C", copy=True)
+        if initial.shape != (bound.num_params,) or not np.isfinite(initial).all():
+            raise ValueError("Initial position must be a finite unconstrained vector of model size")
+        metadata = self._metadata(kind, model, library, data, seed, settings, bound.metadata)
+        return library, bound, encoded, initial, metadata
+
+    def _initialize(self, model, library, metadata, native, bound):
+        self._lock = RLock()
+        self._model = model
+        self._library = library
+        self._metadata_value = metadata
+        self._native = native
+        self._bound = bound
+        self._names = tuple(
+            line.split("\t")[1] for line in bound.metadata.splitlines() if line.startswith("U\t")
+        )
+        if len(self._names) != bound.num_params:
+            raise ValueError("Unconstrained parameter names do not match model dimensions")
+
+    def _require_open(self):
+        if self._native is None:
+            raise RuntimeError("Algorithm session is closed")
+
+    @property
+    def metadata(self):
+        """Detached checkpoint provenance, including the original bound data."""
+        return deepcopy(self._metadata_value)
+
+    def step(self):
+        """Perform one native step (unless the algorithm has terminated)."""
+        return self.advance(1)
+
+    def save(self, path, *, overwrite=False):
+        """Atomically save all numerical algorithm state, not just its position."""
+        with self._lock:
+            self._require_open()
+            if _checkpoint.library_digest(self._library) != self._metadata_value["library_sha256"]:
+                raise RuntimeError("Compiled model file changed after session construction")
+            return _checkpoint.write_checkpoint(
+                path, self._metadata_value, self._native.checkpoint(), overwrite=overwrite
+            )
+
+    def checkpoint(self, path, *, overwrite=False):
+        """Alias for save(); checkpoints can only be made between steps."""
+        return self.save(path, overwrite=overwrite)
+
+    def close(self):
+        """Release the explicit native algorithm and its auxiliary bound context."""
+        with self._lock:
+            self._native = None
+            self._bound = None
+
+    def __enter__(self):
+        self._require_open()
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class OptimizerSession(_ExplicitSession):
     """An explicitly owned Stan LBFGS/BFGS minimizer, without a service worker.
 
     The native minimizer performs the same upstream steps and line searches as
@@ -142,77 +268,20 @@ class OptimizerSession:
             tol_rel_grad,
             tol_param,
         )
-        data = _json_mapping(data)
-        seed = _seed(seed)
-        library = model._service_library("optimize")
-        encoded = _checkpoint.canonical_json(data).decode("utf-8")
-        # The auxiliary context is not the minimizer's model. Binding with the
-        # same seed reproduces transformed data, including its RNG operations.
-        bound = library.bind(encoded, seed)
-        if isinstance(initial, Mapping) or isinstance(initial, (str, PathLike)):
-            initial = bound.unconstrain(_checkpoint.canonical_json(_json_mapping(initial)).decode())
-        elif initial is None:
-            initial = np.zeros(bound.num_params, dtype=np.float64)
-        initial = np.array(initial, dtype=np.float64, order="C", copy=True)
-        if initial.shape != (bound.num_params,) or not np.isfinite(initial).all():
-            raise ValueError("Initial position must be a finite unconstrained vector of model size")
-        metadata = self._metadata(model, library, data, seed, settings, bound.metadata)
-        native = library.optimizer(encoded, seed, settings, initial, None)
-        self._initialize(model, library, metadata, native, bound)
-
-    @staticmethod
-    def _metadata(model, library, data, seed, settings, layout):
-        return {
-            "kind": "optimizer",
-            "environment": _checkpoint.environment(),
-            "model_fingerprint": model.fingerprint,
-            "library_sha256": _checkpoint.library_digest(library),
-            "layout_sha256": _checkpoint.digest(layout.encode("utf-8")),
-            "data": deepcopy(data),
-            "data_sha256": _checkpoint.digest(_checkpoint.canonical_json(data)),
-            "seed": seed,
-            "settings": settings.copy(),
-        }
-
-    def _initialize(self, model, library, metadata, native, bound):
-        self._lock = RLock()
-        self._model = model
-        self._library = library
-        self._metadata_value = metadata
-        self._native = native
-        self._bound = bound
-        self._names = tuple(
-            line.split("\t")[1] for line in bound.metadata.splitlines() if line.startswith("U\t")
+        library, bound, encoded, initial, metadata = self._initial_context(
+            "optimizer", "optimize", model, data, seed, settings, initial
         )
-        if len(self._names) != bound.num_params:
-            raise ValueError("Unconstrained parameter names do not match model dimensions")
+        native = library.optimizer(encoded, metadata["seed"], settings, initial, None)
+        self._initialize(model, library, metadata, native, bound)
 
     @classmethod
     def restore(cls, model, path):
         """Restore a trusted checkpoint with a compatible already-compiled model."""
-        _check_model(model)
-        metadata, state = _checkpoint.read_checkpoint(path)
-        expected_keys = {
-            "kind",
-            "environment",
-            "model_fingerprint",
-            "library_sha256",
-            "layout_sha256",
-            "data",
-            "data_sha256",
-            "seed",
-            "settings",
-        }
-        if set(metadata) != expected_keys or metadata["kind"] != "optimizer":
-            raise ValueError("Not an optimizer checkpoint")
-        if metadata["environment"] != _checkpoint.environment():
-            raise ValueError("Checkpoint runtime environment does not match")
-        if metadata["model_fingerprint"] != model.fingerprint:
-            raise ValueError("Checkpoint model fingerprint does not match")
-        data = _json_mapping(metadata["data"])
-        if _checkpoint.digest(_checkpoint.canonical_json(data)) != metadata["data_sha256"]:
-            raise ValueError("Checkpoint data fingerprint does not match")
-        seed = _seed(metadata["seed"])
+        return cls._restore(model, *_checkpoint.read_checkpoint(path))
+
+    @classmethod
+    def _restore(cls, model, metadata, state):
+        library, bound, encoded = cls._restore_context(model, metadata, "optimizer", "optimize")
         settings = metadata["settings"]
         if not isinstance(settings, dict) or set(settings) != {
             "algorithm",
@@ -242,26 +311,11 @@ class OptimizerSession:
         )
         if normalized != settings:
             raise ValueError("Invalid checkpoint optimizer settings")
-        library = model._service_library("optimize")
-        if _checkpoint.library_digest(library) != metadata["library_sha256"]:
-            raise ValueError("Checkpoint requires the exact compiled model binary")
-        encoded = _checkpoint.canonical_json(data).decode("utf-8")
-        bound = library.bind(encoded, seed)
-        if _checkpoint.digest(bound.metadata.encode("utf-8")) != metadata["layout_sha256"]:
-            raise ValueError("Checkpoint parameter layout does not match")
+        seed = metadata["seed"]
         native = library.optimizer(encoded, seed, normalized, None, state)
         result = cls.__new__(cls)
         result._initialize(model, library, metadata, native, bound)
         return result
-
-    def _require_open(self):
-        if self._native is None:
-            raise RuntimeError("Optimizer session is closed")
-
-    @property
-    def metadata(self):
-        """Detached checkpoint provenance, including the original bound data."""
-        return deepcopy(self._metadata_value)
 
     @property
     def state(self):
@@ -280,24 +334,6 @@ class OptimizerSession:
             self._require_open()
             self._native.step(n)
             return self.state
-
-    def step(self):
-        """Perform one native step, or return the already converged state."""
-        return self.advance(1)
-
-    def save(self, path, *, overwrite=False):
-        """Atomically save all numerical optimizer state, not just its position."""
-        with self._lock:
-            self._require_open()
-            if _checkpoint.library_digest(self._library) != self._metadata_value["library_sha256"]:
-                raise RuntimeError("Compiled model file changed after optimizer construction")
-            return _checkpoint.write_checkpoint(
-                path, self._metadata_value, self._native.checkpoint(), overwrite=overwrite
-            )
-
-    def checkpoint(self, path, *, overwrite=False):
-        """Alias for save(); checkpoints can only be made between steps."""
-        return self.save(path, overwrite=overwrite)
 
     def result(self, *, include_generated=False, seed=None, coords=None, dims=None):
         """Produce a point-estimate result at the current iterate, even before convergence.
@@ -342,20 +378,20 @@ class OptimizerSession:
             }
             return self._model._record_result_provenance(fit.set_labels(coords=coords, dims=dims))
 
-    def close(self):
-        """Release the explicit native minimizer and its auxiliary bound context."""
-        with self._lock:
-            self._native = None
-            self._bound = None
-
-    def __enter__(self):
-        self._require_open()
-        return self
-
-    def __exit__(self, *exc):
-        self.close()
-
 
 def load_checkpoint(path, *, model):
-    """Load a trusted native algorithm checkpoint (currently LBFGS or BFGS)."""
-    return OptimizerSession.restore(model, path)
+    """Load a trusted native algorithm checkpoint for its exact model."""
+    metadata, state = _checkpoint.read_checkpoint(path)
+    if not isinstance(metadata, dict):
+        raise ValueError("Invalid checkpoint metadata")
+    if metadata.get("kind") == "optimizer":
+        return OptimizerSession._restore(model, metadata, state)
+    if metadata.get("kind") == "variational":
+        from ._variational_state import VariationalSession
+
+        return VariationalSession._restore(model, metadata, state)
+    if metadata.get("kind") == "sampler":
+        from ._sampler_state import SamplerSession
+
+        return SamplerSession._restore(model, metadata, state)
+    raise ValueError("Unknown checkpoint algorithm kind")

@@ -378,14 +378,17 @@ class NativeAlgorithm {
   decltype(&ps_state_step) step_;
   decltype(&ps_state_inspect) inspect_;
   decltype(&ps_state_export) export_;
+  decltype(&ps_state_details) details_;
+  decltype(&ps_state_draw) draw_;
   std::mutex mutex_;
   size_t dimension_;
  public:
   NativeAlgorithm(Model m, void* state, decltype(&ps_state_destroy) destroy,
                   decltype(&ps_state_step) step, decltype(&ps_state_inspect) inspect,
-                  decltype(&ps_state_export) save, size_t dimension)
+                  decltype(&ps_state_export) save, decltype(&ps_state_details) details,
+                  decltype(&ps_state_draw) draw, size_t dimension)
       : model_(std::move(m)), state_(state, destroy), step_(step), inspect_(inspect),
-        export_(save), dimension_(dimension) {}
+        export_(save), details_(details), draw_(draw), dimension_(dimension) {}
   void step(size_t n) {
     if (!n) throw py::value_error("Step count must be positive");
     std::array<char, 65536> error{};
@@ -410,6 +413,41 @@ class NativeAlgorithm {
     }
     if (code) throw std::runtime_error(error.data());
     return py::make_tuple(info.iteration, info.evaluations, info.code, info.lp, x, g);
+  }
+  Vector details() {
+    std::array<char, 65536> error{};
+    size_t n = 0;
+    std::vector<double> values;
+    {
+      py::gil_scoped_release release;
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (details_(state_.get(), nullptr, 0, &n, error.data(), error.size()))
+        throw std::runtime_error(error.data());
+      if (n > (size_t(1) << 27)) throw std::runtime_error("Invalid state details size");
+      values.resize(n);
+      if (n && details_(state_.get(), values.data(), n, &n, error.data(), error.size()))
+        throw std::runtime_error(error.data());
+      if (n != values.size()) throw std::runtime_error("Native details changed during export");
+    }
+    Vector out(values.size());
+    std::copy(values.begin(), values.end(), out.mutable_data());
+    return out;
+  }
+  py::array_t<double> draw(size_t rows, size_t cols, uint32_t seed) {
+    if (!rows || !cols || rows > static_cast<size_t>(std::numeric_limits<py::ssize_t>::max()) / sizeof(double) / cols)
+      throw py::value_error("Invalid native draw allocation size");
+    const auto r = static_cast<py::ssize_t>(rows), c = static_cast<py::ssize_t>(cols);
+    py::array_t<double> out({r, py::ssize_t(1), c}, {py::ssize_t(8), r*8, r*8});
+    auto* data = out.mutable_data();
+    std::array<char, 65536> error{};
+    int code;
+    {
+      py::gil_scoped_release release;
+      std::lock_guard<std::mutex> lock(mutex_);
+      code = draw_(state_.get(), seed, data, rows, cols, error.data(), error.size());
+    }
+    if (code) throw std::runtime_error(error.data());
+    return out;
   }
   py::bytes checkpoint() {
     std::array<char, 65536> error{};
@@ -514,13 +552,28 @@ class Library {
 
   const std::string& path() const { return path_; }
 
-  std::unique_ptr<NativeAlgorithm> optimizer(const std::string& data, uint32_t seed,
+  std::unique_ptr<NativeAlgorithm> algorithm_state(const std::string& data, uint32_t seed,
       const py::dict& settings, const py::object& initial, const py::object& checkpoint) {
     ps_options o{};
 #define PS_STATE_FIELD(x) o.x = settings[#x].cast<decltype(o.x)>()
-    PS_STATE_FIELD(algorithm); PS_STATE_FIELD(jacobian); PS_STATE_FIELD(history_size);
-    PS_STATE_FIELD(init_alpha); PS_STATE_FIELD(tol_obj); PS_STATE_FIELD(tol_rel_obj);
-    PS_STATE_FIELD(tol_grad); PS_STATE_FIELD(tol_rel_grad); PS_STATE_FIELD(tol_param);
+    std::string metric_json;
+    o.seed = seed; o.chain = 1;
+    PS_STATE_FIELD(algorithm);
+    if (o.algorithm == 0) {
+      PS_STATE_FIELD(metric); PS_STATE_FIELD(chain); PS_STATE_FIELD(stepsize);
+      PS_STATE_FIELD(jitter); PS_STATE_FIELD(max_depth);
+      if (!settings["inverse_metric_json"].is_none()) {
+        metric_json = settings["inverse_metric_json"].cast<std::string>();
+        o.inverse_metric_json = metric_json.c_str();
+      }
+    } else if (o.algorithm == 2 || o.algorithm == 3) {
+      PS_STATE_FIELD(jacobian); PS_STATE_FIELD(history_size);
+      PS_STATE_FIELD(init_alpha); PS_STATE_FIELD(tol_obj); PS_STATE_FIELD(tol_rel_obj);
+      PS_STATE_FIELD(tol_grad); PS_STATE_FIELD(tol_rel_grad); PS_STATE_FIELD(tol_param);
+    } else if (o.algorithm == 5 || o.algorithm == 6) {
+      PS_STATE_FIELD(eta); PS_STATE_FIELD(adapt); PS_STATE_FIELD(adapt_iterations);
+      PS_STATE_FIELD(grad_samples); PS_STATE_FIELD(elbo_samples); PS_STATE_FIELD(eval_elbo);
+    } else throw py::value_error("Unsupported explicit state algorithm");
 #undef PS_STATE_FIELD
     // Resolve only when requested. Existing service-specific libraries and
     // small bridge fixtures do not need to implement explicit state symbols.
@@ -529,6 +582,8 @@ class Library {
     auto step = symbol<decltype(&ps_state_step)>("ps_state_step");
     auto inspect = symbol<decltype(&ps_state_inspect)>("ps_state_inspect");
     auto save = symbol<decltype(&ps_state_export)>("ps_state_export");
+    auto details = symbol<decltype(&ps_state_details)>("ps_state_details");
+    auto draw = symbol<decltype(&ps_state_draw)>("ps_state_draw");
     if (initial.is_none() == checkpoint.is_none())
       throw py::value_error("Supply exactly one initial position or checkpoint");
     Vector x;
@@ -544,14 +599,14 @@ class Library {
     auto m = model(data, seed);
     size_t n = num_params_(m.get());
     if (xp && (!vector_shape || initial_size != n))
-      throw std::invalid_argument("Wrong explicit optimizer initial shape");
+      throw std::invalid_argument("Wrong explicit algorithm initial shape");
     // Use RAII until ownership transfers to the wrapper, including on an
     // allocation failure. Move the owned model only after creation succeeds.
     std::unique_ptr<void, decltype(destroy)> state(
         create(m.get(), &o, xp, n, bp, bytes.size(), error.data(), error.size()), destroy);
     if (!state) throw std::runtime_error(error.data());
     auto result = std::make_unique<NativeAlgorithm>(std::move(m), state.get(), destroy,
-                                                     step, inspect, save, n);
+                                                     step, inspect, save, details, draw, n);
     state.release();
     return result;
   }
@@ -862,10 +917,12 @@ PYBIND11_MODULE(_native, m) {
       .def("generated_batch", &BoundModel::generated_batch);
   py::class_<NativeAlgorithm>(m, "NativeAlgorithm")
       .def("step", &NativeAlgorithm::step).def("inspect", &NativeAlgorithm::inspect)
-      .def("checkpoint", &NativeAlgorithm::checkpoint);
+      .def("checkpoint", &NativeAlgorithm::checkpoint)
+      .def("details", &NativeAlgorithm::details).def("draw", &NativeAlgorithm::draw);
   py::class_<Library>(m, "Library")
       .def(py::init<const py::str&>()).def_property_readonly("path", &Library::path)
-      .def("optimizer", &Library::optimizer, py::keep_alive<0,1>())
+      .def("optimizer", &Library::algorithm_state, py::keep_alive<0,1>())
+      .def("algorithm_state", &Library::algorithm_state, py::keep_alive<0,1>())
       .def("describe", &Library::describe).def("run", &Library::run, py::arg("data"), py::arg("init"), py::arg("settings"),
            py::arg("output"), py::arg("chain_index"), py::arg("cancel"),
            py::arg("progress") = nullptr, py::arg("selection") = py::none()).def("bind", &Library::bind);

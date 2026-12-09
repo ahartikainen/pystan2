@@ -592,11 +592,20 @@ extern "C" void* ps_state_create(void* ptr, const ps_options* o,
   try {
     if (!ptr || !o || (bytes && x) || (!bytes && (!x || length)) ||
         (bytes && (!length || length > (size_t(1) << 30))))
-      throw std::invalid_argument("Invalid optimizer creation arguments");
+      throw std::invalid_argument("Invalid algorithm state creation arguments");
     tbb::task_arena arena(1);
     return arena.execute([&]() -> void* {
       stan::math::ChainableStack stack;
-      return ps::make_optimizer(*static_cast<State*>(ptr)->model, *o, x, n, bytes, length).release();
+      auto& model = *static_cast<State*>(ptr)->model;
+      if (o->algorithm == 0) {
+        if (o->metric == 0) return ps::make_sampler_diag(model, *o, x, n, bytes, length).release();
+        if (o->metric == 1) return ps::make_sampler_unit(model, *o, x, n, bytes, length).release();
+        if (o->metric == 2) return ps::make_sampler_dense(model, *o, x, n, bytes, length).release();
+        throw std::invalid_argument("Invalid explicit NUTS metric");
+      }
+      if (o->algorithm == 5 || o->algorithm == 6)
+        return ps::make_variational(model, *o, x, n, bytes, length).release();
+      return ps::make_optimizer(model, *o, x, n, bytes, length).release();
     });
   } catch (const std::exception& e) { message(err, cap, e.what()); }
   catch (...) { message(err, cap, "Unknown native state creation error"); }
@@ -641,5 +650,36 @@ extern "C" int ps_state_export(void* ptr, uint8_t* out, size_t length, size_t* n
     return 0;
   } catch (const std::exception& e) { message(err, cap, e.what()); }
   catch (...) { message(err, cap, "Unknown native checkpoint error"); }
+  return -1;
+}
+
+extern "C" int ps_state_details(void* ptr, double* out, size_t length, size_t* needed,
+    char* err, size_t cap) noexcept {
+  try {
+    if (!ptr || !needed || (!out && length)) throw std::invalid_argument("Invalid state details request");
+    auto values = static_cast<ps::AlgorithmState*>(ptr)->details();
+    *needed = values.size();
+    if (out) {
+      if (length != values.size()) throw std::invalid_argument("State details size mismatch");
+      std::copy(values.begin(), values.end(), out);
+    }
+    return 0;
+  } catch (const std::exception& e) { message(err, cap, e.what()); }
+  catch (...) { message(err, cap, "Unknown native state details error"); }
+  return -1;
+}
+extern "C" int ps_state_draw(void* ptr, uint32_t seed, double* out, size_t rows, size_t cols,
+    char* err, size_t cap) noexcept {
+  try {
+    if (!ptr || !out || !rows || !cols || rows > std::numeric_limits<size_t>::max() / cols)
+      throw std::invalid_argument("Invalid state draw request");
+    tbb::task_arena arena(1);
+    arena.execute([&]() {
+      stan::math::ChainableStack stack;
+      static_cast<ps::AlgorithmState*>(ptr)->draw(seed, out, rows, cols);
+    });
+    return 0;
+  } catch (const std::exception& e) { message(err, cap, e.what()); }
+  catch (...) { message(err, cap, "Unknown native state draw error"); }
   return -1;
 }

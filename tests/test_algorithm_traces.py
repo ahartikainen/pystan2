@@ -31,7 +31,8 @@ def test_overlay_generation(tmp_path):
         for _, after in patches:
             assert after in patched
     assert all(p.read_text() == text for p, text in originals.items())
-    path, content = next(iter(originals.items()))
+    path = root / "optimization/bfgs.hpp"
+    content = originals[path]
     path.write_text(content + "\n" + _PATCHES["optimization/bfgs.hpp"][0][0])
     with pytest.raises(BuildError, match="instrumentation anchor"):
         instrument_headers(tmp_path)

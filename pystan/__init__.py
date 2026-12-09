@@ -11,9 +11,11 @@ from ._partial import PartialInference, PartialStream, read_partial
 from ._progress import HistoryBatch
 from ._restarts import InferenceRuns
 from ._result_io import FitArchive, load_fit, open_fit
+from ._sampler_state import SamplerSession, SamplerState
 from ._session import InferenceSession, SessionStatus
 from ._stream import BatchJournal, open_history, read_batches
 from ._tuning import SamplingTuning
+from ._variational_state import VariationalSession, VariationalState
 from .diagnostics import check_hmc_diagnostics
 from .fit import (
     StanFit,
@@ -44,8 +46,12 @@ __all__ = [
     "HistoryBatch",
     "InferenceRuns",
     "InferenceSession",
+    "SamplerSession",
+    "SamplerState",
     "OptimizerSession",
     "OptimizerState",
+    "VariationalSession",
+    "VariationalState",
     "load_checkpoint",
     "SessionStatus",
     "BatchJournal",

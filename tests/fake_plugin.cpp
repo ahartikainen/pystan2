@@ -205,16 +205,23 @@ extern "C" int ps_hvp(void*, const double* x, const double* v, size_t, int, int,
 // it checks native object ownership, checkpoint transport and exact continuation
 // of nontrivial hidden state, without requiring the Stan toolchain.
 #include "state_codec.hpp"
+#include <random>
 namespace {
 struct FixtureState {
   size_t iteration = 0, evaluations = 1;
   double x = 0, memory = 0.125;
   int algorithm;
+  uint64_t rng = 1;
+  double eta = 0.1, scale = 0.0;
   explicit FixtureState(int a) : algorithm(a) {}
+  double random() {
+    rng = rng * 6364136223846793005ULL + 1;
+    return static_cast<double>(rng >> 11) * 0x1.0p-53;
+  }
   std::vector<uint8_t> save() const {
     ps_state::Encoder e;
     e.u64(42); e.u64(algorithm); e.u64(iteration); e.u64(evaluations);
-    e.real(x); e.real(memory);
+    e.real(x); e.real(memory); e.u64(rng); e.real(eta); e.real(scale);
     return std::move(e.bytes);
   }
   void load(const uint8_t* bytes, size_t n) {
@@ -223,18 +230,26 @@ struct FixtureState {
       throw std::invalid_argument("Fixture checkpoint schema mismatch");
     iteration = d.count(10000000);
     evaluations = d.count(10000000);
-    x = d.real(); memory = d.real(); d.done();
+    x = d.real(); memory = d.real(); rng = d.u64(); eta = d.real(); scale = d.real(); d.done();
   }
 };
 }
 extern "C" void* ps_state_create(void*, const ps_options* o, const double* initial,
     size_t n, const uint8_t* bytes, size_t length, char* err, size_t cap) noexcept {
   try {
-    if (n != 1 || (o->algorithm != 2 && o->algorithm != 3))
+    if (n != 1 || (o->algorithm != 0 && o->algorithm != 2 && o->algorithm != 3 && o->algorithm != 5 && o->algorithm != 6))
       throw std::invalid_argument("Fixture optimizer settings");
     auto state = std::make_unique<FixtureState>(o->algorithm);
     if (bytes) state->load(bytes, length);
-    else state->x = initial[0];
+    else {
+      state->x = initial[0];
+      state->rng = o->seed;
+      if (o->algorithm >= 5) {
+        state->eta = o->eta;
+        state->scale = o->algorithm == 5 ? 0.0 : 1.0;
+        state->evaluations = 0;
+      }
+    }
     return state.release();
   } catch (const std::exception& e) { std::snprintf(err, cap, "%s", e.what()); return nullptr; }
 }
@@ -245,6 +260,10 @@ extern "C" int ps_state_step(void* p, size_t n, char*, size_t) noexcept {
     ++s.iteration; ++s.evaluations;
     s.memory = 0.25*s.memory + 0.1*s.x;
     s.x -= 0.1*s.x + s.memory;
+    if (s.algorithm >= 5) {
+      s.x += s.random() * s.eta;
+      s.scale += s.random() * 0.01;
+    }
   }
   return 0;
 }
@@ -267,4 +286,45 @@ extern "C" int ps_state_export(void* p, uint8_t* out, size_t n, size_t* needed,
     }
     return 0;
   } catch (const std::exception& e) { std::snprintf(err, cap, "%s", e.what()); return -1; }
+}
+
+extern "C" int ps_state_details(void* p, double* out, size_t n, size_t* needed,
+    char*, size_t) noexcept {
+  auto& s = *static_cast<FixtureState*>(p);
+  *needed = s.algorithm >= 5 ? 5 : s.algorithm == 0 ? 1 : 0;
+  if (out) {
+    if (n != *needed) return -1;
+    if (s.algorithm == 0) out[0] = 0.9;
+    else if (n) {
+      out[0] = s.eta; out[1] = s.scale; out[2] = s.x;
+      out[3] = std::abs(s.memory); out[4] = s.scale*s.scale;
+    }
+  }
+  return 0;
+}
+extern "C" int ps_state_draw(void* p, uint32_t seed, double* out, size_t rows, size_t cols,
+    char*, size_t) noexcept {
+  auto& session = *static_cast<FixtureState*>(p);
+  if (session.algorithm == 0) {
+    if (cols != 8) return -1;
+    for (size_t r = 0; r < rows; ++r) {
+      ++session.iteration;
+      session.x += session.random()-0.5;
+      out[r] = -session.x*session.x/2;
+      out[rows+r] = 0.9; out[2*rows+r] = 0.1;
+      out[3*rows+r] = 2; out[4*rows+r] = 3;
+      out[5*rows+r] = 0; out[6*rows+r] = session.random();
+      out[7*rows+r] = session.x;
+    }
+    return 0;
+  }
+  auto s = session;  // separate snapshot stream
+  if (s.algorithm < 5 || cols != 4 || rows < 2) return -1;
+  s.rng = seed;
+  for (size_t r=0; r<rows; ++r) {
+    double x = s.x + (r ? s.random() : 0);
+    out[r] = 0; out[rows+r] = r ? -x*x : 0;
+    out[2*rows+r] = r ? -x*x/2 : 0; out[3*rows+r] = x;
+  }
+  return 0;
 }

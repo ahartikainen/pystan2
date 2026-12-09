@@ -452,3 +452,68 @@ Custom C++ headers and external native callbacks are not supported.
 and ordinary streamed histories. The new explicit optimizer is independent of
 that API and currently does not stream internal histories or allow restoring
 inside a line search.
+
+## Explicit variational state and fixed-tuning NUTS
+
+`variational_session()` owns Stan's variational family, gradient and squared
+gradient accumulator, current eta, iteration count and the entire training RNG.
+It performs native eta adaptation at creation, then uses the upstream stochastic
+ascent schedule. The caller chooses the number of updates, without the ordinary
+ADVI service's budget-dependent convergence window. The most recent ELBO is
+recorded at the requested cadence; it is not recomputed on inspection.
+
+```python
+with model.variational_session(data, algorithm="fullrank", seed=42) as vi:
+    vi.advance(1000)
+    print(vi.state.to_xarray())
+    vi.save("vi-checkpoint.zip")
+
+with model.load_checkpoint("vi-checkpoint.zip") as vi:
+    vi.advance(1000)
+    fit = vi.result(draws=1000, seed=123)
+```
+
+Snapshot draws and generated quantities use an independent RNG. A checkpoint
+is supported after eta adaptation, not partway through it. The meanfield scale
+is log standard deviation; fullrank scale is the lower covariance factor.
+`state.covariance()` constructs the covariance on demand.
+
+`sampler()` owns a single NUTS chain with fixed tuning. To obtain useful tuning,
+first run ordinary adapted sampling. Then start a new chain with that tuning
+and a suitable starting position:
+
+```python
+tuned = model.sample(data, chains=1, iter_warmup=1000, iter_sampling=100)
+with model.sampler(
+    data,
+    initial=tuned.last_position[0],
+    metric=tuned.tuning.metric,
+    inverse_metric=tuned.inverse_metric[0],
+    stepsize=tuned.step_size[0],
+    seed=43,
+) as sampler:
+    first = sampler.advance(500)
+    sampler.save("nuts-checkpoint.zip")
+
+with model.load_checkpoint("nuts-checkpoint.zip") as sampler:
+    second = sampler.advance(500)
+    print(sampler.state.to_xarray())
+```
+
+This is not exact continuation of the ordinary adapted service. It starts a
+new explicit chain, whose subsequent transitions and RNG are checkpointable.
+The unit, diagonal and dense metrics are supported. Each advance returns only
+its new, consecutive draws, including generated quantities and native sampler
+statistics. Save the blocks separately. They are **not independent chains**;
+concatenate compatible blocks along draw with consecutive coordinates, not
+along chain. The checkpoint does not contain previous output blocks.
+
+These APIs are experimental. Checkpoints require the exact compiled model
+binary, compatible runtime, original settings and trusted input, as described
+above. Cross-process continuation has been tested with a synthetic native
+plugin; real Stan numerical equivalence is a separate CI requirement. Current
+explicit state is single-threaded, and does not provide in-flight cancellation,
+ordinary service history callbacks, adaptive warmup, Newton state, or
+checkpoints inside a line search, eta adaptation or a NUTS transition. Use
+ordinary inference services for those existing features that do not require
+explicit checkpoints.

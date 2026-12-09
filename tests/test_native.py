@@ -1183,3 +1183,70 @@ def test_native_explicit_optimizer_checkpoint(tmp_path, algorithm, split):
         assert restored.state.lp == expected.lp
     ordinary = model.optimize(inits=initial, iter=12, **options)
     np.testing.assert_array_equal(ordinary["x"], fit["x"])
+
+
+@pytest.mark.parametrize("algorithm", ["meanfield", "fullrank"])
+@pytest.mark.parametrize("adapt", [False, True])
+def test_native_explicit_advi_checkpoint(models, tmp_path, algorithm, adapt):
+    model = models[0]
+    data = {"N": 3, "y": [0.2, 0.4, -0.3]}
+    options = dict(
+        initial={"mu": 0.0},
+        seed=42,
+        algorithm=algorithm,
+        eta=0.1,
+        adapt_engaged=adapt,
+        adapt_iter=50,
+        eval_elbo=5,
+        grad_samples=2,
+        elbo_samples=20,
+    )
+    with model.variational_session(data, **options) as baseline:
+        baseline.advance(20)
+        state = baseline._native.checkpoint()
+        fit = baseline.result(draws=12, seed=3)
+        assert baseline._native.checkpoint() == state
+    with model.variational_session(data, **options) as session:
+        session.advance(7)
+        saved = session._native.checkpoint()
+        path = session.save(tmp_path / "vi.zip")
+        session.result(draws=2, seed=8)
+        assert session._native.checkpoint() == saved
+    with model.load_checkpoint(path) as restored:
+        assert restored._native.checkpoint() == saved
+        restored.advance(13)
+        assert restored._native.checkpoint() == state
+        np.testing.assert_array_equal(restored.result(draws=12, seed=3).draws(), fit.draws())
+
+
+@pytest.mark.parametrize("metric", ["diag_e", "unit_e", "dense_e"])
+@pytest.mark.parametrize("split", [0, 7])
+def test_native_explicit_sampler_checkpoint(tmp_path, metric, split):
+    # RNG-generated quantities test the same-stream consumption, not merely
+    # equality of the final unconstrained position.
+    code = """parameters { vector[2] x; }
+    model { x ~ normal(0, 1); }
+    generated quantities { real y = normal_rng(x[1], 1); }"""
+    model = StanModel(model_code=code, build_jobs=2, services="all")
+    inverse = {"diag_e": [0.8, 1.2], "unit_e": None, "dense_e": [[0.8, 0.1], [0.1, 1.2]]}
+    options = dict(
+        initial={"x": [0.1, -0.2]},
+        seed=42,
+        metric=metric,
+        inverse_metric=inverse[metric],
+        stepsize=0.2,
+        stepsize_jitter=0.1,
+    )
+    with model.sampler(**options) as baseline:
+        fit = baseline.advance(20)
+        expected = baseline._native.checkpoint()
+    with model.sampler(**options) as session:
+        first = session.advance(split) if split else None
+        saved = session._native.checkpoint()
+        path = session.save(tmp_path / "nuts.zip")
+    with model.load_checkpoint(path) as restored:
+        assert restored._native.checkpoint() == saved
+        second = restored.advance(20 - split)
+        assert restored._native.checkpoint() == expected
+        actual = np.concatenate([first.draws(), second.draws()]) if split else second.draws()
+        np.testing.assert_array_equal(actual, fit.draws())

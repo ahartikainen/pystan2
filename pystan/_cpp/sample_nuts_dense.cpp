@@ -20,3 +20,15 @@ int ps::nuts_dense(Model& model, Context& init, const ps_options& o, Interrupt& 
       o.save_warmup != 0, 0, o.stepsize, o.jitter, o.max_depth,
       interrupt, logger, init_writer, writer, diagnostic_writer);
 }
+
+#include "sampler_state.hpp"
+std::unique_ptr<ps::AlgorithmState> ps::make_sampler_dense(Model& model, const ps_options& o,
+    const double* x, size_t n, const uint8_t* bytes, size_t length) {
+  validate_sampler_state(o, n);
+  auto ctx = initial_metric(o, [&] { return stan::services::util::create_unit_e_dense_inv_metric(n); });
+  Logger logger;
+  auto metric = stan::services::util::read_dense_inv_metric(*ctx, n, logger);
+  stan::services::util::validate_dense_inv_metric(metric, logger);
+  return std::make_unique<SamplerState<stan::mcmc::dense_e_nuts<Model, stan::rng_t>, 2>>(
+      model, o, std::move(metric), x, n, bytes, length);
+}

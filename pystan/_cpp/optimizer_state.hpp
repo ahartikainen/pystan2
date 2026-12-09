@@ -157,7 +157,7 @@ class Optimizer final : public AlgorithmState,
       restore(bytes, length);  // no gradient reevaluation on restoration
     } else {
       if (!initial || length) throw std::invalid_argument("Missing initial position");
-      Eigen::Map<const Eigen::VectorXd> x(initial, n_);
+      Eigen::VectorXd x = Eigen::Map<const Eigen::VectorXd>(initial, n_);
       if (!x.allFinite()) throw std::invalid_argument("Nonfinite initial position");
       this->initialize(x);
       // Stan does not read previous-step scalars until after step 1; initialize

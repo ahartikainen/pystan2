@@ -886,3 +886,43 @@ CMake/Ninja still build the Python extension.
   Windows and optional on-disk NetCDF/Zarr archive integrations also require
   CI. No mandatory dependency was added. Dynamic native budgets, explicit
   algorithm objects and serializable checkpoints remain separate work.
+
+## Explicit algorithm state and checkpoints (2026-12-09)
+
+- Private native ABI **19**, fit archive schema **5** unchanged. The new
+  algorithm-state archive has its own schema 1. Rebuild the extension and
+  compiled model libraries. No new mandatory dependency.
+- Persistent L-BFGS and BFGS wrap the pinned Stan minimizer's step method;
+  checkpoints retain the curvature update and previous line-search state.
+  Meanfield/fullrank ADVI use native gradient, ELBO and eta-adaptation methods
+  with explicit caller-controlled stochastic ascent. Fixed-tuning NUTS owns a
+  native sampler and advances one chain using the upstream transition and sample
+  writer. These are separate from the existing fixed-budget service sessions.
+- Built the pybind bridge with GCC and locally available pybind11 3.0.1 (not
+  pinned 3.1.0). The 23 focused explicit-state tests passed, including synthetic
+  plugin bitwise split/restore equivalence, separate-process continuation for
+  each algorithm, snapshot RNG isolation, provenance and integrity checks.
+  The actual Boost 1.83 MIXMAX codec test passed under GCC and Clang: 6,144
+  checkpoint states per compiler, including the exhausted cursor, each tested
+  with 31 subsequent exact draws. This does not substitute for the pinned
+  Boost version in the real Stan/Math build.
+- A full non-native regression timed out during the build-graph cases after
+  reporting a fixture failure. Fixed the test's assumption about the ordering
+  of instrumentation anchors. Then 61 focused tests passed, one skipped.
+  Reduced regression, excluding `test_single_model_make_graph` and all of
+  `tests/test_linux_build.py`: **276 passed, 39 skipped, 107 deselected**
+  (23.63 s). The deselected count includes 99 real-Stan cases and eight Make
+  graph cases; ignored Linux-build tests are not included in that count.
+  Ruff 0.17.6 lint and formatting passed.
+- The complete pinned Stan/Math tree is not available locally. Fourteen new
+  real-Stan parametrizations cover L-BFGS/BFGS, meanfield/fullrank ADVI,
+  diagonal/dense/unit NUTS, generated-quantity RNG and split/restore equality.
+  Actual Stan compilation, cross-platform inference, optional storage and
+  complete build-graph validation remain CI requirements. The fixture does
+  not prove actual Stan numerical equivalence.
+- Checkpoints require trusted input, the exact compiled model binary, original
+  data/settings and a compatible numerical runtime. Neither cross-platform
+  bitwise portability nor checkpoints of ordinary inference services are
+  promised. Newton, adaptive warmup, in-flight line search/eta adaptation/NUTS
+  transitions and automatic history retention are not supported by this
+  explicit-state API. Failed or nonfinite states cannot be checkpointed.

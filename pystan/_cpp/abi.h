@@ -107,6 +107,8 @@ PS_EXPORT int ps_state_step(void*, size_t, char*, size_t) noexcept;
 PS_EXPORT int ps_state_inspect(void*, ps_state_info*, double*, double*, size_t,
                                char*, size_t) noexcept;
 PS_EXPORT int ps_state_export(void*, uint8_t*, size_t, size_t*, char*, size_t) noexcept;
+PS_EXPORT int ps_state_details(void*, double*, size_t, size_t*, char*, size_t) noexcept;
+PS_EXPORT int ps_state_draw(void*, uint32_t, double*, size_t, size_t, char*, size_t) noexcept;
 PS_EXPORT int ps_run(void*, const char*, const ps_options*, double*, size_t,
                      size_t, size_t, const size_t*, ps_cancel_fn, void*, ps_progress_fn, void*, char*, size_t) noexcept;
 }

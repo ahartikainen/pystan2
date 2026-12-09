@@ -120,3 +120,12 @@ L-BFGS and BFGS have owned native minimizers, growable step counts and numerical
 state checkpoints at completed iterations. This is not a legacy PyStan 2 or
 PyStan 3 API and not a checkpoint of `model.session()`. Existing inference
 method signatures and result archive schemas are unchanged.
+
+`StanModel.variational_session()` extends this lifecycle to meanfield/fullrank
+ADVI after eta adaptation, with caller-controlled stochastic-ascent budgets and
+independent snapshot draws. `StanModel.sampler()` provides single-chain NUTS
+with fixed unit, diagonal or dense metrics and transition-boundary checkpoints.
+Neither is an exact checkpoint of the ordinary blocking inference service.
+Adaptive warmup and in-flight algorithm checkpoints are not yet supported.
+The explicit APIs produce existing result classes; no new fit archive schema
+or mandatory Python dependency is needed.

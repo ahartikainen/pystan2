@@ -20,3 +20,15 @@ int ps::nuts(Model& model, Context& init, const ps_options& o, Interrupt& interr
       o.save_warmup != 0, 0, o.stepsize, o.jitter, o.max_depth,
       interrupt, logger, init_writer, writer, diagnostic_writer);
 }
+
+#include "sampler_state.hpp"
+std::unique_ptr<ps::AlgorithmState> ps::make_sampler_diag(Model& model, const ps_options& o,
+    const double* x, size_t n, const uint8_t* bytes, size_t length) {
+  validate_sampler_state(o, n);
+  auto ctx = initial_metric(o, [&] { return stan::services::util::create_unit_e_diag_inv_metric(n); });
+  Logger logger;
+  auto metric = stan::services::util::read_diag_inv_metric(*ctx, n, logger);
+  stan::services::util::validate_diag_inv_metric(metric, logger);
+  return std::make_unique<SamplerState<stan::mcmc::diag_e_nuts<Model, stan::rng_t>, 0>>(
+      model, o, std::move(metric), x, n, bytes, length);
+}

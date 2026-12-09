@@ -1468,6 +1468,18 @@ class StanModel:
 
         return OptimizerSession(self, data, **kwargs)
 
+    def variational_session(self, data=None, **kwargs):
+        """Create an explicit meanfield/fullrank ADVI stochastic-ascent session."""
+        from ._variational_state import VariationalSession
+
+        return VariationalSession(self, data, **kwargs)
+
+    def sampler(self, data=None, **kwargs):
+        """Create a single explicit fixed-tuning NUTS chain; no warmup adaptation."""
+        from ._sampler_state import SamplerSession
+
+        return SamplerSession(self, data, **kwargs)
+
     def load_checkpoint(self, path):
         """Restore a trusted native checkpoint for this exact compiled model."""
         from ._optimizer_state import load_checkpoint

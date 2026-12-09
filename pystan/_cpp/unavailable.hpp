@@ -16,16 +16,28 @@ int pathfinder_multi(Model&, Context&, const ps_options&, Interrupt&, Logger&, W
 }
 #endif
 #ifndef PS_HAVE_NUTS
+std::unique_ptr<AlgorithmState> make_sampler_diag(Model&, const ps_options&,
+    const double*, size_t, const uint8_t*, size_t) {
+  throw std::runtime_error("Explicit NUTS metric is not compiled into this library");
+}
 int nuts(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&) {
   throw std::runtime_error("NUTS service is not compiled into this library");
 }
 #endif
 #ifndef PS_HAVE_NUTS_UNIT
+std::unique_ptr<AlgorithmState> make_sampler_unit(Model&, const ps_options&,
+    const double*, size_t, const uint8_t*, size_t) {
+  throw std::runtime_error("Explicit NUTS metric is not compiled into this library");
+}
 int nuts_unit(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&) {
   throw std::runtime_error("Unit NUTS service is not compiled into this library");
 }
 #endif
 #ifndef PS_HAVE_NUTS_DENSE
+std::unique_ptr<AlgorithmState> make_sampler_dense(Model&, const ps_options&,
+    const double*, size_t, const uint8_t*, size_t) {
+  throw std::runtime_error("Explicit NUTS metric is not compiled into this library");
+}
 int nuts_dense(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&) {
   throw std::runtime_error("Dense NUTS service is not compiled into this library");
 }
@@ -45,6 +57,10 @@ int optimize(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, 
 }
 #endif
 #ifndef PS_HAVE_VARIATIONAL
+std::unique_ptr<AlgorithmState> make_variational(Model&, const ps_options&,
+    const double*, size_t, const uint8_t*, size_t) {
+  throw std::runtime_error("Explicit variational state is not compiled into this library");
+}
 int variational(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&) {
   throw std::runtime_error("Variational service is not compiled into this library");
 }

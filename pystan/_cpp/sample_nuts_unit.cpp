@@ -19,3 +19,13 @@ int ps::nuts_unit(Model& model, Context& init, const ps_options& o, Interrupt& i
       o.save_warmup != 0, 0, o.stepsize, o.jitter, o.max_depth,
       interrupt, logger, init_writer, writer, diagnostic_writer);
 }
+
+#include "sampler_state.hpp"
+std::unique_ptr<ps::AlgorithmState> ps::make_sampler_unit(Model& model, const ps_options& o,
+    const double* x, size_t n, const uint8_t* bytes, size_t length) {
+  validate_sampler_state(o, n);
+  if (o.inverse_metric_json) throw std::invalid_argument("Unit metric cannot be customized");
+  Eigen::VectorXd metric = Eigen::VectorXd::Ones(n);
+  return std::make_unique<SamplerState<stan::mcmc::unit_e_nuts<Model, stan::rng_t>, 1>>(
+      model, o, std::move(metric), x, n, bytes, length);
+}
