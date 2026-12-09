@@ -681,3 +681,35 @@ Base: recovered `pystan2-2.2026.12.5-ipywidgets-dashboard.zip` (archive commit
   Canceled runs retain published batches, not always a complete structured
   partial fit. Independent CSV tests cover adapted NUTS; wider external
   compatibility and a hosted documentation version switcher remain open.
+
+## Standalone upstream installation and manual documentation
+
+This update replaces the former CmdStan-source-based bootstrap with separate
+pinned Stan, Stan Math, RapidJSON and stanc3 downloads. It preserves ABI 15 and
+uses a fresh standalone source directory; the old cache is not modified. The
+Unix build includes only Stan Math's compiler flags and library recipes, while
+the Windows build retains the native toolchain and private header overlays.
+The documentation workflow is manually dispatched from the selected branch;
+its generated build-information page and footer identify the checkout SHA.
+
+Local validation (Python 3.13, Ruff 0.17.6):
+
+- Installer and documentation provenance tests: 10 passed. Archives and
+  translator downloads were simulated; the streaming SHA-256 calculation was
+  tested on actual bytes. Checks cover version mismatches, archive cleanup,
+  reuse, rejected old-layout trees, platform asset selection, checksum rejection,
+  and actual Git HEAD versus the Actions event SHA.
+- Build graph, Windows build fixtures, documentation analysis and staging:
+  37 passed, 1 skipped. GCC/Clang compile and link the existing C++ stand-ins
+  through the new standalone Makefile adapter; this is not a real Stan build.
+- Paired benchmark and benchmark reporting tests: 12 passed.
+- Ruff formatting and linting, Python compilation and documentation staging
+  passed. The previous optional storage dependency skip remains.
+
+Network access to GitHub from the local build environment is unavailable;
+real upstream archive extraction, stanc3 execution, native Stan compilation,
+Windows builds, clean wheel installation and full MkDocs HTML rendering remain
+CI validation requirements. Source archive SHA-256 values are recorded, not
+compared against pinned source digests. Downloaded stanc3 release binaries are
+checked against published release digests. CmdStan reference comparisons remain
+optional and use a separate installation only when explicitly selected.

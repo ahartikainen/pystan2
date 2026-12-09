@@ -38,6 +38,7 @@ def test_single_model_make_graph(tmp_path, monkeypatch, compiler_name, use_pch, 
     sources = tmp_path / "bridge"
     sources.mkdir()
     shutil.copyfile(_build._CPP / "bridge.mk", sources / "bridge.mk")
+    shutil.copyfile(_build._CPP / "stan.mk", sources / "stan.mk")
     shutil.copyfile(_build._CPP / "model_pch.hpp", sources / "model_pch.hpp")
     header = root / "include/stan/model/model_header.hpp"
     header.parent.mkdir(parents=True)
@@ -72,16 +73,22 @@ def test_single_model_make_graph(tmp_path, monkeypatch, compiler_name, use_pch, 
         ),
         encoding="utf-8",
     )
-    (root / "makefile").write_text(
+    math_make = root / "math/make"
+    math_make.mkdir(parents=True)
+    (math_make / "compiler_flags").write_text(
         "OS := $(shell uname -s)\n"
         f"CXX_TYPE := {'clang' if 'clang' in compiler_name else 'gcc'}\n"
-        "CXXFLAGS += -std=c++17 -Iinclude\n"
-        ".PHONY: clean-sundials clean-tbb\n"
-        "clean-sundials clean-tbb:\n\t@true\n"
-        "bin/stanc:\n\t@mkdir -p bin\n"
-        "\t@printf '#!/bin/sh\\necho stanc3 v2.40.0\\n' > $@\n\t@chmod +x $@\n",
+        "CXXFLAGS += -std=c++17 -Iinclude $(INC_FIRST)\n",
         encoding="utf-8",
     )
+    (math_make / "libraries").write_text(
+        ".PHONY: clean-sundials clean-tbb\nclean-sundials clean-tbb:\n\t@true\n",
+        encoding="utf-8",
+    )
+    stanc = root / "bin/stanc"
+    stanc.parent.mkdir()
+    stanc.write_text("#!/bin/sh\necho stanc3 v2.40.0\n", encoding="utf-8")
+    stanc.chmod(0o755)
     monkeypatch.setattr(_build, "_CPP", sources)
     monkeypatch.setattr(_build, "_source_check", lambda path: path)
     monkeypatch.setenv("PYSTAN_CXX", compiler)
@@ -103,7 +110,8 @@ def test_single_model_make_graph(tmp_path, monkeypatch, compiler_name, use_pch, 
 
     monkeypatch.setattr(_build, "_run", record)
     _build._ensure_stanc(root, 3)
-    assert any("-j3" in call and "bin/stanc" in call for call in calls)
+    assert calls == [[str(stanc), "--version"]]
+    assert not (root / "makefile").exists()
     assert not list((root / _build._CACHE).glob("common-*"))
     cpp = """#include <stan/model/model_header.hpp>
 int services(); int sample_nuts(); int sample_fixed(); int optimize();

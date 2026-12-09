@@ -17,8 +17,9 @@ python -m pip install -e ".[docs,notebook]"
 python -m pystan install --jobs 2
 ```
 
-This installs the Python bridge, then downloads and prepares the complete pinned
-CmdStan 2.40.0 source distribution (Stan Math 5.4.0). Linux needs Make and a
+This installs the Python bridge, then downloads Stan 2.40.0, Stan Math 5.4.0,
+RapidJSON 1.1.0 and the stanc3 2.40.0 binary directly from upstream GitHub
+releases/tags. Neither CmdStan nor CmdStanPy is needed. Linux needs Make and a
 supported C++ compiler. Windows uses installed or portable clang-cl/MSVC with
 its matching SDK; follow the [toolchain instructions](reference.md#os-specific-toolchains-ci-targets-unverified-locally).
 The first build is expensive; subsequent model compilation reuses cached

@@ -10,10 +10,12 @@ Before tagging a release:
 
 1. Run Linux and Windows build-and-test workflows. macOS remains disabled.
 2. Run **Release validation** manually on the candidate branch, or push a
-   `release-validation/**` branch. It installs CmdStanPy 1.3.0, compares native
-   densities/gradients and NUTS CSV exchange, checks optional archives and
-   ArviZ versions, performs conjugate SBC, and builds wheel/source artifacts.
-3. Review the SBC JSON and paired same-host benchmark report. The analytic
+   `release-validation/**` branch. It checks optional archives and ArviZ
+   versions, performs conjugate SBC, and builds wheel/source artifacts.
+   Enable the optional `compare_cmdstan` input only if you want to install
+   a separate independent CmdStan reference and compare numerical/CSV results
+   and performance. Normal release validation does not install CmdStan.
+3. Review the SBC JSON and, if enabled, the paired same-host benchmark report. The analytic
    reference and empirical inference records are separate. SBC is not a proof
    of correctness; correlated MCMC ranks do not justify a multinomial test.
 4. Review the isolated wheel installation and package metadata checks. In CI,
@@ -29,17 +31,26 @@ Before tagging a release:
 ## Run the validation locally
 
 ```sh
-python -m pip install -e ".[test,docs]" cmdstanpy==1.3.0 psutil build twine
+python -m pip install -e ".[test,docs]" psutil build twine
 python -m pystan install --jobs 2
 python -m benchmarks.calibration --replications 100 --output reports/calibration.json
-python -m benchmarks.cmdstan_compare --output reports/cmdstan-comparison.json
 python -m build --sdist
 python -m pip wheel --no-deps . -w dist
 python tools/check_wheel.py dist --native
 ```
 
-Set `PYSTAN_RUN_NATIVE=1` and `PYSTAN_RUN_CMDSTAN=1` to enable the real
-independent integration tests. See [validation history](../VALIDATION.md).
+For optional independent comparisons only, install a separate CmdStan toolchain
+and enable its integration tests:
+
+```sh
+python -m pip install cmdstanpy==1.3.0
+python -c "import cmdstanpy; assert cmdstanpy.install_cmdstan(version='2.40.0', cores=2)"
+python -m benchmarks.cmdstan_compare --output reports/cmdstan-comparison.json
+```
+
+Set `PYSTAN_RUN_NATIVE=1` and `PYSTAN_RUN_CMDSTAN=1` to enable the independent
+comparison tests in `tests/test_cmdstan_interop.py`. Do not point `CMDSTAN` at
+the PyStan standalone source tree. See [validation history](../VALIDATION.md).
 The benchmark reports wall time and sampled process-tree RSS, not allocator
 peak or a guaranteed cold build. Use fresh environments and matched toolchains
 for publishable comparisons. Archive the raw JSON and Markdown summary.

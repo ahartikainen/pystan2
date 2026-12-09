@@ -13,7 +13,6 @@ from pathlib import Path
 
 from . import _toolchain as tc
 from ._build import (
-    STAN_VERSION,
     BuildError,
     _hash,
     _library_name,
@@ -103,10 +102,9 @@ def _one(directory, pattern):
 
 def dependency_paths(root):
     stan = root / "stan"
-    math = stan / "lib/stan_math"
+    math = root / "math"
     libs = math / "lib"
-    rapid = _one(stan / "lib", "rapidjson*")
-    rapid = rapid / "include" if (rapid / "include/rapidjson/document.h").is_file() else rapid
+    rapid = root / "rapidjson/include"
     if not (rapid / "rapidjson/document.h").is_file():
         raise BuildError(f"RapidJSON headers missing in {rapid}")
     return (
@@ -128,16 +126,6 @@ def _download(url, target):
         part.replace(target)
     finally:
         part.unlink(missing_ok=True)
-
-
-def ensure_stanc(root):
-    target = root / "bin/stanc.exe"
-    if not target.is_file():
-        target.parent.mkdir(exist_ok=True)
-        _download(
-            f"https://github.com/stan-dev/stanc3/releases/download/v{STAN_VERSION}/windows-stanc",
-            target,
-        )
 
 
 def _prepare_tbb(tbb_include, common):

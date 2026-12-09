@@ -77,9 +77,10 @@ def run(root, *, repeats=3, seed=42, draws=500, warmup=500, chains=2):
         code = MODELS["normal"] + "\n// unique comparison " + tmp.name + "\n"
         path.write_text(code, encoding="utf-8")
         stan_home = pystan.install_stan(prepare=False)
-        cmdstanpy.set_cmdstan_path(str(stan_home))
-        # Shared preparation and order are recorded rather than claiming fully
-        # cold toolchains. PyStan's model cache can still reuse translated code.
+        if Path(cmdstanpy.cmdstan_path()).resolve() == stan_home:
+            raise ValueError("CmdStan comparison requires its own separate installation")
+        # Each interface has its own tree. Neither toolchain is guaranteed cold.
+        # PyStan's model cache can still reuse translated code.
         model, build_py = measured(lambda: pystan.StanModel(file=str(path), build_jobs=2))
         other, build_cmd = measured(lambda: cmdstanpy.CmdStanModel(stan_file=str(path)))
         _, warm_py = measured(lambda: pystan.StanModel(file=str(path), build_jobs=2))
@@ -140,7 +141,7 @@ def run(root, *, repeats=3, seed=42, draws=500, warmup=500, chains=2):
             "records": records,
             "limitations": [
                 "RSS sampled every 20 ms; shared pages may be counted multiple times",
-                "First builds share upstream preparation and are not necessarily cold",
+                "First builds use separate upstream trees and are not necessarily cold",
                 "CmdStanPy may load draws as part of sampling; report both inference and access",
                 "Identical model, seed and budgets do not guarantee identical RNG consumption",
             ],

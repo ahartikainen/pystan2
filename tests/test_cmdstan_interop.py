@@ -29,7 +29,9 @@ def comparison(tmp_path_factory):
     import cmdstanpy
 
     model = StanModel(model_code=CODE, build_jobs=2)
-    cmdstanpy.set_cmdstan_path(str(model._stan_home))
+    # The independent comparator has its own installation, never PyStan home.
+    assert cmdstanpy.cmdstan_version() in {(2, 40), (2, 40, 0)}
+    assert os.path.realpath(cmdstanpy.cmdstan_path()) != os.path.realpath(model._stan_home)
     path = tmp_path_factory.mktemp("cmdstan") / "compare.stan"
     path.write_text(CODE, encoding="utf-8")
     other = cmdstanpy.CmdStanModel(stan_file=str(path))

@@ -20,7 +20,8 @@ experimental; see [VALIDATION.md](../VALIDATION.md) for verified test scope.
 | Component | Choice |
 | --- | --- |
 | Python | CPython 3.12+ (normal GIL-enabled builds) |
-| Stan / stanc3 / CmdStan | 2.40.0 |
+| Stan / stanc3 | 2.40.0 |
+| RapidJSON | 1.1.0 |
 | Stan Math | 5.4.0 (matching upstream bundled dependencies, including Eigen 5.0.1) |
 | Python native binding | pybind11 3.1.0, CMake 3.24+, scikit-build-core |
 | Model toolchain | C++17; GNU Make + GCC/Clang on Unix, native clang-cl/MSVC on Windows |
@@ -29,8 +30,10 @@ experimental; see [VALIDATION.md](../VALIDATION.md) for verified test scope.
 
 Inspired by httpstan's reuse of model-independent compilation units and CmdStanPy's
 in-memory draw access interface, but without an HTTP server or per-chain CmdStan
-processes. CmdStan supplies the pinned source tree, stanc3 and dependency build
-rules. It is not the sampler executable used at runtime.
+processes. As in httpstan, the source dependencies are fetched independently
+from their upstream repositories. The native library build uses Stan Math’s
+own compiler flags and dependency rules via our small `stan.mk` adapter.
+CmdStan and CmdStanPy are not installation or inference dependencies.
 
 ```text
 Stan source -> stanc3 -> generated C++ -> model.o ------+
@@ -66,31 +69,47 @@ python -m pip install -e ".[analysis,test,interop]"
 python -m pystan install --jobs 2
 ```
 
-The second command downloads the complete **version-pinned** CmdStan release archive
-and prepares the common objects and precompiled header. It validates source header and stanc versions.
-It does not verify a separately pinned cryptographic digest of the archive. The
-first install requires network access to GitHub and PyPI and sufficient disk space
-and RAM for a native Stan build. Once the source tree and wheels exist, compiling
-new models and sampling need not access the network.
+The second command downloads the pinned Stan and Stan Math source archives,
+RapidJSON, and the standalone stanc3 compiler for the platform. It prepares the
+common objects, native dependency libraries and precompiled header. The installer
+validates version headers, required bundled dependency files and the translator
+version; downloaded stanc3 release binaries must match their published SHA-256.
+Source archives use version tags; their actual SHA-256 values and URLs are recorded
+in `source-manifest.json`, not compared against independently pinned archive hashes.
+The first install requires network access to GitHub and PyPI, sufficient disk
+space and RAM for the native build. No CmdStan archive is downloaded.
 
-To reuse an existing release tree, use a dedicated copy of the complete CmdStan
-2.40.0 source distribution (not a GitHub source snapshot with empty submodules):
+The standalone source layout is:
+
+```text
+stan-2.40.0-math-5.4.0/
+    stan/                 Stan source from its GitHub tag
+    math/                 Stan Math, with bundled numerical dependencies
+    rapidjson/            RapidJSON source from its GitHub tag
+    bin/stanc             stanc.exe on Windows
+    source-manifest.json  Download provenance
+    pystan-poc/           Native model and common-object caches
+```
+
+To prepare an existing standalone source tree, run:
 
 ```sh
-python -m pystan prepare --stan-home /path/to/cmdstan-2.40.0 --jobs 2
+python -m pystan prepare --stan-home /path/to/stan-2.40.0-math-5.4.0 --jobs 2
 ```
 
 Set `PYSTAN_STAN_HOME` to that same location for subsequent Python sessions, or pass
 `stan_home=` to model-building functions. The default is a platform-specific
 user cache. On Unix the path must not contain spaces or shell/make metacharacters.
 The native Windows backend passes paths as individual subprocess arguments. The
-installer does not overwrite existing trees. On Unix, preparation rebuilds TBB and Sundials if this is the first preparation of
-that tree; keep `make/local` empty. Do not share a source tree with an active
-CmdStan build. Windows keeps its patched headers and objects in a private cache
-without modifying the upstream headers. The cache uses locks and
-content-addressed model names; it is local to the prepared toolchain.
-Treat the pinned upstream Stan tree as immutable: do not edit or replace headers
-in place. Use a fresh tree when updating upstream dependencies.
+installer does not overwrite existing trees. The previous CmdStan-based cache
+is not reused: remove its `PYSTAN_STAN_HOME` override or choose a new directory.
+There is no need to delete the old cache. On Unix, first preparation rebuilds
+TBB and Sundials; keep `math/make/local` empty. Windows keeps its patched headers
+and objects in a private cache without modifying upstream headers. The cache uses
+locks and content-addressed model names; it is local to the prepared toolchain.
+Treat the pinned upstream tree as immutable: use a fresh tree when updating
+upstream dependencies. Once prepared, normal model compilation and inference
+can run offline.
 
 ### OS-specific toolchains (CI targets; unverified locally)
 
@@ -123,7 +142,7 @@ For an existing portable compiler, from the repository root in cmd.exe:
 
 ```bat
 set "PYSTAN_WINDOWS_PROFILE=portable-clang-cl"
-set "PYSTAN_STAN_HOME=C:\stan\cmdstan-2.40.0"
+set "PYSTAN_STAN_HOME=C:\stan\stan-2.40.0-math-5.4.0"
 python -m pip install ninja
 python pystan\_toolchain.py --profile portable-clang-cl -- python -m pip install -e ".[analysis,test,interop]"
 python -m pystan install --jobs 4
@@ -535,7 +554,8 @@ measure compilation, sampler runtime, extraction and peak resident memory separa
 
 ## Upstream references
 
-- Stan and CmdStan: https://github.com/stan-dev/cmdstan/tree/v2.40.0
+- Stan: https://github.com/stan-dev/stan/tree/v2.40.0
+- httpstan dependency-build example: https://github.com/stan-dev/httpstan/blob/main/Makefile.libraries
 - Stan Math: https://github.com/stan-dev/math/tree/v5.4.0
 - httpstan: https://github.com/stan-dev/httpstan
 - CmdStanPy: https://github.com/stan-dev/cmdstanpy

@@ -22,6 +22,45 @@ from platformdirs import user_cache_dir
 
 STAN_VERSION = "2.40.0"
 MATH_VERSION = "5.4.0"
+RAPIDJSON_VERSION = "1.1.0"
+_SOURCE_NAME = f"stan-{STAN_VERSION}-math-{MATH_VERSION}"
+_SOURCE_ARCHIVES = (
+    ("stan", "stan-dev/stan", "stan", STAN_VERSION),
+    ("math", "stan-dev/math", "math", MATH_VERSION),
+    ("rapidjson", "Tencent/rapidjson", "rapidjson", RAPIDJSON_VERSION),
+)
+# Published SHA-256 values for the standalone stanc3 v2.40.0 release assets.
+# Update together with STAN_VERSION, never choose a floating nightly build.
+_STANC_ASSETS = {
+    ("Linux", "x86_64"): (
+        "linux-stanc",
+        "29306a35092c7f6c1aa20df903ddb9dcd83af5995ba37630324a2e019d05e6f4",
+    ),
+    ("Linux", "aarch64"): (
+        "linux-arm64-stanc",
+        "695c7a109450dede5bf1201d75b33c046463cdc0d81a3aac511caa9e32aa17f5",
+    ),
+    ("Linux", "ppc64le"): (
+        "linux-ppc64el-stanc",
+        "34de498c4569fded118791d34bfc55854c632a599d7cf7169f669b9ad9d593d5",
+    ),
+    ("Linux", "s390x"): (
+        "linux-s390x-stanc",
+        "a864547e202e89c8d78d282673481698312b8528d52da1faf558f68110a27b3b",
+    ),
+    ("Darwin", "x86_64"): (
+        "mac-x86-stanc",
+        "697b68785ba5f4884ee1314c3f4a76208a96f273624abcdb1a3790dfd7500e21",
+    ),
+    ("Darwin", "aarch64"): (
+        "mac-arm64-stanc",
+        "20757f432d6190bab468f4b5cb71900ff4af2a472e119beb5dec7a59b8002a1d",
+    ),
+    ("Windows", "x86_64"): (
+        "windows-stanc",
+        "ae112bf8c8a2e3834decc0fc942c910b2976db46b8519596999ed0c97947719d",
+    ),
+}
 _CPP = Path(__file__).with_name("_cpp")
 _CACHE = "pystan-poc"
 _EXE = ".exe" if os.name == "nt" else ""
@@ -252,7 +291,7 @@ def _root_path(root=None):
         Path(
             root
             or os.environ.get("PYSTAN_STAN_HOME")
-            or Path(user_cache_dir("pystan2-poc")) / f"cmdstan-{STAN_VERSION}"
+            or Path(user_cache_dir("pystan2-poc")) / _SOURCE_NAME
         )
         .expanduser()
         .resolve()
@@ -271,20 +310,36 @@ def _check_path(root):
 
 def _source_check(root):
     _check_path(root)
-    required = ("makefile", "stan/src/stan/version.hpp", "stan/lib/stan_math/stan/math/version.hpp")
-    if not all((root / p).is_file() for p in required):
-        raise BuildError(f"Stan source tree is missing at {root}. Run python -m pystan install.")
-    makefile = (root / "makefile").read_text(encoding="utf-8")
-    if not re.search(rf"(?m)^CMDSTAN_VERSION\s*:?=\s*{re.escape(STAN_VERSION)}\s*$", makefile):
-        raise BuildError(f"Expected the CmdStan {STAN_VERSION} source release")
-    # The release tarball has the matching Stan and Math submodules. Check the headers too.
+    required = (
+        "stan/src/stan/version.hpp",
+        "math/stan/math/version.hpp",
+        "rapidjson/include/rapidjson/rapidjson.h",
+        "rapidjson/include/rapidjson/document.h",
+        "math/make/compiler_flags",
+        "math/make/libraries",
+        "stan/src/stan/model/model_header.hpp",
+        "math/stan/math.hpp",
+        "math/lib/boost_1.87.0/boost/version.hpp",
+        "math/lib/eigen_5.0.1/Eigen/Core",
+        "math/lib/tbb_2020.3/include/tbb/tbb.h",
+        "math/lib/sundials_6.1.1/include/sundials/sundials_types.h",
+    )
+    missing = [p for p in required if not (root / p).is_file()]
+    if missing:
+        raise BuildError(
+            f"Standalone Stan source tree is missing/incomplete at {root}: {missing[0]}. "
+            "Run python -m pystan install with a new --stan-home. "
+            "Old CmdStan-based trees are not reused."
+        )
     for path, version, prefix in (
-        (required[1], STAN_VERSION, "STAN"),
-        (required[2], MATH_VERSION, "STAN_MATH"),
+        (required[0], STAN_VERSION, "STAN"),
+        (required[1], MATH_VERSION, "STAN_MATH"),
+        (required[2], RAPIDJSON_VERSION, "RAPIDJSON"),
     ):
         header = (root / path).read_text(encoding="utf-8")
         for field, part in zip(("MAJOR", "MINOR", "PATCH"), version.split("."), strict=True):
-            match = re.search(rf"\b{prefix}_{field}\b\s+(\d+)", header)
+            macro = f"{prefix}_{field}" + ("_VERSION" if prefix == "RAPIDJSON" else "")
+            match = re.search(rf"\b{macro}\b\s+(\d+)", header)
             if not match or match.group(1) != part:
                 raise BuildError(f"Version mismatch in {path}: expected {version}")
     return root
@@ -392,10 +447,10 @@ def _config(root, *, build_profile=None, cpu_target=None, derivatives=None, lto=
             linker,
         )
     version = _run([str(compiler), "--version"], root)
-    # Do not silently mix objects built with a user's CmdStan flags.
-    local = root / "make" / "local"
+    # Do not mix our immutable standalone sources with local Make overrides.
+    local = root / "math" / "make" / "local"
     if local.exists() and local.read_text(encoding="utf-8").strip():
-        raise BuildError("Use a dedicated Stan tree with an empty make/local for this PoC")
+        raise BuildError("Use a dedicated Stan tree with an empty math/make/local")
     environment = {
         name: os.environ.get(name, "")
         for name in (
@@ -444,15 +499,13 @@ def _make_args(root, common, config, jobs, variant="all"):
     return [
         _make(),
         "-f",
-        "makefile",
+        f"{common}/stan.mk",
         "-f",
         f"{common}/bridge.mk",
         f"-j{jobs}",
         f"CXX={compiler.as_posix()}",
         f"O={opt}",
         "STAN_THREADS=true",
-        "PRECOMPILED_HEADERS=false",
-        f"STANC3_VERSION=v{STAN_VERSION}",
         f"PS_COMMON={common}",
         f"PS_PCH={str(pch).lower()}",
         "PS_EXTRA_FLAGS=" + " ".join(extra),
@@ -498,7 +551,7 @@ def _common_sources(root, config):
             [
                 _make(),
                 "-f",
-                "makefile",
+                str(_CPP / "stan.mk"),
                 f"CXX={config[0].as_posix()}",
                 "clean-sundials",
                 "clean-tbb",
@@ -534,31 +587,46 @@ def _check_stanc(root):
     return stanc
 
 
+def _download(url, target):
+    """Stream a download to disk and return its SHA-256 (without buffering it)."""
+    digest = hashlib.sha256()
+    with urllib.request.urlopen(url, timeout=120) as response, target.open("wb") as handle:
+        while chunk := response.read(1024 * 1024):
+            digest.update(chunk)
+            handle.write(chunk)
+    return digest.hexdigest()
+
+
+def _stanc_asset(system=None, machine=None):
+    system = platform.system() if system is None else system
+    machine = platform.machine().lower() if machine is None else machine.lower()
+    machine = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+    try:
+        return _STANC_ASSETS[system, machine]
+    except KeyError as exc:
+        raise BuildError(f"No pinned stanc3 release binary for {system}/{machine}") from exc
+
+
 def _ensure_stanc(root, jobs):
-    """Obtain just the translator; do not serialize cold model builds behind preparation."""
+    """Fetch the standalone translator directly from stanc3, independently of Make."""
     cache = root / _CACHE
     cache.mkdir(exist_ok=True)
     with FileLock(str(cache / "prepare.lock")):
-        if os.name == "nt":
-            from . import _windows_build
-
-            _windows_build.ensure_stanc(root)
-            return _check_stanc(root)
-        if not (root / "bin" / f"stanc{_EXE}").is_file():
-            _run(
-                [
-                    _make(),
-                    "-f",
-                    "makefile",
-                    f"-j{jobs}",
-                    f"CXX={_compiler().as_posix()}",
-                    "PRECOMPILED_HEADERS=false",
-                    f"STANC3_VERSION=v{STAN_VERSION}",
-                    f"bin/stanc{_EXE}",
-                ],
-                root,
-                log=cache / "stanc.log",
-            )
+        target = root / "bin" / f"stanc{_EXE}"
+        if not target.is_file():
+            asset, expected = _stanc_asset()
+            url = f"https://github.com/stan-dev/stanc3/releases/download/v{STAN_VERSION}/{asset}"
+            target.parent.mkdir(exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+                binary = Path(temp) / target.name
+                try:
+                    actual = _download(url, binary)
+                except OSError as exc:
+                    raise BuildError(f"Cannot download stanc3 {STAN_VERSION}: {exc}") from exc
+                if actual != expected:
+                    raise BuildError(f"SHA-256 mismatch for {asset}")
+                binary.chmod(0o755)
+                binary.replace(target)
         return _check_stanc(root)
 
 
@@ -566,6 +634,7 @@ def prepare_stan(root=None, *, jobs=None, services=None, lto=None):
     """Precompile the common header, Stan libraries and selected service objects."""
     root = _source_check(_root_path(root))
     jobs = _jobs(jobs)
+    _ensure_stanc(root, jobs)
     config = _config(root, lto=lto)
     variant = _service_variant(services)
     cache = root / _CACHE
@@ -577,7 +646,6 @@ def prepare_stan(root=None, *, jobs=None, services=None, lto=None):
         if os.name == "nt":
             from . import _windows_build
 
-            _windows_build.ensure_stanc(root)
             if not _common_ready(root, common, config, variant):
                 marker.unlink(missing_ok=True)
                 _windows_build.build(root, folder, config, jobs, variant=variant)
@@ -598,27 +666,35 @@ def prepare_stan(root=None, *, jobs=None, services=None, lto=None):
 
 
 def install_stan(root=None, *, jobs=None, prepare=True, services=None, lto=None):
-    """Fetch the official, complete source tarball; never overwrite an existing tree."""
+    """Fetch independent upstream source tags; never overwrite an existing tree."""
     root = _root_path(root)
     _check_path(root)
     root.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(root.parent / (root.name + ".install.lock"))):
         if not root.exists():
-            url = f"https://github.com/stan-dev/cmdstan/releases/download/v{STAN_VERSION}/cmdstan-{STAN_VERSION}.tar.gz"
             with tempfile.TemporaryDirectory(dir=root.parent) as temp:
                 temp = Path(temp)
-                archive = temp / "cmdstan.tar.gz"
-                try:
-                    with (
-                        urllib.request.urlopen(url, timeout=120) as response,
-                        archive.open("wb") as handle,
-                    ):
-                        shutil.copyfileobj(response, handle)
-                    with tarfile.open(archive, "r:gz") as tar:
-                        tar.extractall(temp, filter="data")
-                except (OSError, tarfile.TarError) as exc:
-                    raise BuildError(f"Cannot install Stan {STAN_VERSION}: {exc}") from exc
-                source = temp / f"cmdstan-{STAN_VERSION}"
+                source = temp / "source"
+                source.mkdir()
+                manifest = {}
+                for name, repo, prefix, version in _SOURCE_ARCHIVES:
+                    url = f"https://github.com/{repo}/archive/refs/tags/v{version}.tar.gz"
+                    archive = temp / f"{name}.tar.gz"
+                    extracted = temp / f"{name}-archive"
+                    extracted.mkdir()
+                    try:
+                        digest = _download(url, archive)
+                        with tarfile.open(archive, "r:gz") as tar:
+                            tar.extractall(extracted, filter="data")
+                        (extracted / f"{prefix}-{version}").rename(source / name)
+                    except (OSError, tarfile.TarError) as exc:
+                        raise BuildError(f"Cannot install {repo} v{version}: {exc}") from exc
+                    finally:
+                        archive.unlink(missing_ok=True)
+                    manifest[name] = {"url": url, "version": version, "archive_sha256": digest}
+                (source / "source-manifest.json").write_text(
+                    json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+                )
                 _source_check(source)
                 source.rename(root)
         _source_check(root)

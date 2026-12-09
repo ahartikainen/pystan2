@@ -1,4 +1,4 @@
-# Included AFTER CmdStan's makefile. Targets are relative to the CmdStan root.
+# Included after stan.mk. Targets are relative to the standalone source root.
 # Stan sources are not compiled using the Python extension compiler.
 # Optional per-recipe elapsed timing; does not change compiler arguments.
 PS_RUN = $(if $(PS_TIMING_DIR),$(PS_TIMER) "$(PS_TIMING_DIR)" "$@" --,)
@@ -18,7 +18,7 @@ else
   endif
 endif
 
-# Use a private PCH rather than CmdStan's executable PCH: it must be compiled
+# Use our own private PCH: it must be compiled
 # with exactly the same flags (including PIC/visibility) as our shared objects.
 # The explicit prerequisite prevents readers from seeing a partially built PCH.
 ifeq ($(PS_PCH),true)

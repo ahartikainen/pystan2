@@ -549,7 +549,7 @@ def run(args):
                 lambda: _build.install_stan(workspace / "source", prepare=False)
             )
             report["source_install_seconds"] = elapsed
-            report["source_origin"] = "fresh official source archive"
+            report["source_origin"] = "fresh pinned upstream source archives"
         settings = {
             name: {**BASE, "build_jobs": args.jobs, **override, "stan_home": workspace / name}
             for name, override in PROFILES[args.comparison].items()

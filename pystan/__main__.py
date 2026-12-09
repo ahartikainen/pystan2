@@ -8,7 +8,7 @@ from ._build import install_stan, prepare_stan
 def main():
     parser = argparse.ArgumentParser(prog="python -m pystan")
     parser.add_argument("command", choices=("install", "prepare"))
-    parser.add_argument("--stan-home", help="Dedicated CmdStan source directory")
+    parser.add_argument("--stan-home", help="Dedicated standalone Stan/Math source directory")
     parser.add_argument("--jobs", help="Positive integer or auto (default: environment/auto)")
     parser.add_argument(
         "--services",

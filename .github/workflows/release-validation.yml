@@ -2,6 +2,10 @@ name: Release validation
 on:
   workflow_dispatch:
     inputs:
+      compare_cmdstan:
+        description: Optional independent CmdStan numerical, CSV and performance comparisons
+        type: boolean
+        default: false
       sbc_replications:
         description: Simulated data sets per conjugate model
         type: number
@@ -25,10 +29,16 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - run: echo "PYSTAN_STAN_HOME=$RUNNER_TEMP/cmdstan-2.40.0" >> "$GITHUB_ENV"
-      - run: python -m pip install -e ".[test,docs]" cmdstanpy==1.3.0 psutil build twine
+      - run: echo "PYSTAN_STAN_HOME=$RUNNER_TEMP/stan-2.40.0-math-5.4.0" >> "$GITHUB_ENV"
+      - run: python -m pip install -e ".[test,docs]" psutil build twine
       - run: python -m pystan install --jobs 2
+      - name: Install independent comparison toolchain
+        if: inputs.compare_cmdstan
+        run: |
+          python -m pip install cmdstanpy==1.3.0
+          python -c "import cmdstanpy; assert cmdstanpy.install_cmdstan(version='2.40.0', cores=2)"
       - name: Independent CmdStan numerical and CSV comparison
+        if: inputs.compare_cmdstan
         env:
           PYSTAN_RUN_NATIVE: '1'
           PYSTAN_RUN_CMDSTAN: '1'
@@ -42,6 +52,7 @@ jobs:
           REPLICATIONS: ${{ inputs.sbc_replications || 100 }}
         run: python -m benchmarks.calibration --replications "$REPLICATIONS" --output reports/calibration.json
       - name: Paired native benchmark
+        if: inputs.compare_cmdstan
         run: python -m benchmarks.cmdstan_compare --output reports/cmdstan-comparison.json
       - name: Build and verify distributions
         run: |

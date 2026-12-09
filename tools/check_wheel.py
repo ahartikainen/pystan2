@@ -18,7 +18,9 @@ root = pathlib.Path(sys.prefix).resolve()
 assert pathlib.Path(pystan.__file__).resolve().is_relative_to(root)
 assert pathlib.Path(_native.__file__).resolve().is_relative_to(root)
 assert importlib.util.find_spec("arviz") is None
+assert importlib.util.find_spec("cmdstanpy") is None
 assert (pathlib.Path(pystan.__file__).parent / "_cpp" / "bridge.mk").is_file()
+assert (pathlib.Path(pystan.__file__).parent / "_cpp" / "stan.mk").is_file()
 print(pystan.__version__, pystan.__file__)
 if sys.argv[1] == "native":
     model = pystan.StanModel(model_code="parameters { real mu; } model { mu ~ normal(0, 1); }", build_jobs=2)

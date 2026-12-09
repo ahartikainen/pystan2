@@ -64,7 +64,7 @@ jobs:
           clang++ --version
           "$linker" --version
       - shell: bash
-        run: echo "PYSTAN_STAN_HOME=$RUNNER_TEMP/cmdstan-2.40.0" >> "$GITHUB_ENV"
+        run: echo "PYSTAN_STAN_HOME=$RUNNER_TEMP/stan-2.40.0-math-5.4.0" >> "$GITHUB_ENV"
       - run: python -m pip install -e "${{ matrix.cold && '.[test,docs]' || '.[test,analysis,interop]' }}"
       - run: |
           python -m ruff format --check .
@@ -125,7 +125,7 @@ jobs:
     timeout-minutes: 120
     env:
       PYSTAN_WINDOWS_PROFILE: ${{ matrix.profile }}
-      PYSTAN_STAN_HOME: C:\stan-ci\cmdstan-2.40.0
+      PYSTAN_STAN_HOME: C:\stan-ci\stan-2.40.0-math-5.4.0
       PYSTAN_OPT_LEVEL: '2'
       PYTHONUTF8: '1'
     steps:
@@ -168,7 +168,7 @@ jobs:
     timeout-minutes: 150
     env:
       PYSTAN_WINDOWS_PROFILE: ${{ matrix.profile }}
-      PYSTAN_STAN_HOME: C:\stan-ci\cmdstan-2.40.0
+      PYSTAN_STAN_HOME: C:\stan-ci\stan-2.40.0-math-5.4.0
       PYSTAN_TOOLCHAIN_DIR: C:\stan-ci\toolchain
       PYSTAN_OPT_LEVEL: '2'
       PYTHONUTF8: '1'
