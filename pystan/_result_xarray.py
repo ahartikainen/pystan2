@@ -25,6 +25,8 @@ def _dataset(values, coords, dims, sample_coords=None, aliases=None):
         value = np.asarray(value)
         ndim = value.ndim - len(sample_coords)
         named = dims.get(name, dims.get(aliases.get(name, "")))
+        if isinstance(named, str):
+            named = (named,)
         axes = tuple(named if named is not None else (f"{name}_dim_{i}" for i in range(ndim)))
         if len(axes) != ndim or len(set(axes)) != len(axes) or set(axes) & _RESERVED:
             raise ValueError(f"Invalid parameter dimensions for {name}: {axes}")
@@ -48,6 +50,7 @@ def _attrs(fit):
     metadata = fit.metadata
     return {
         "creation_library": "pystan",
+        "creation_library_language": "Python",
         "creation_library_version": metadata.get("pystan_version", "unknown"),
         "inference_library": "stan",
         "inference_library_version": metadata.get("stan_version", "unknown"),
@@ -97,7 +100,15 @@ def history_dataset(fit, *, coords=None, dims=None):
         values["lp__"] = raw[:, 0]
         codes = raw[:, 1]
         values["converged__"] = codes.astype(np.int64) if np.isfinite(codes).all() else codes
-        used = set(values) | set(coords) | {axis for axes in dims.values() for axis in axes}
+        used = (
+            set(values)
+            | set(coords)
+            | {
+                axis
+                for axes in dims.values()
+                for axis in ((axes,) if isinstance(axes, str) else axes)
+            }
+        )
         axis = "iteration" if "iteration" not in used else "iteration__"
         while axis in used:
             axis += "_"
@@ -163,6 +174,8 @@ def draw_tree(fit, *, coords=None, dims=None, save_warmup=True, **kwargs):
     import xarray as xr
 
     coords, dims = _labels(fit, coords, dims)
+    pred_coords = kwargs.pop("pred_coords", None) or {}
+    pred_dims = kwargs.pop("pred_dims", None) or {}
     options = {"log_likelihood": False, **getattr(fit, "_group_options", {}), **kwargs}
     groups = fit._groups(save_warmup=save_warmup, **options)
     ll = options.get("log_likelihood")
@@ -194,10 +207,11 @@ def draw_tree(fit, *, coords=None, dims=None, save_warmup=True, **kwargs):
             key = fit._primary_group
         if name == "sample_stats" and fit._primary_group == "fixed_param":
             key = "sample_stats_fixed_param"
+        is_prediction = name in {"predictions", "predictions_constant_data", "warmup_predictions"}
         result[key] = _dataset(
             values,
-            coords,
-            dims,
+            {**coords, **pred_coords} if is_prediction else coords,
+            {**dims, **pred_dims} if is_prediction else dims,
             sample_coords,
             aliases if name.endswith("log_likelihood") else None,
         )
@@ -257,7 +271,9 @@ def draw_tree(fit, *, coords=None, dims=None, save_warmup=True, **kwargs):
             result[fit._primary_group].attrs["sampled_variables"] = sampled
             if "warmup_posterior" in result:
                 result["warmup_posterior"].attrs["sampled_variables"] = sampled
-    return xr.DataTree.from_dict({"/": xr.Dataset(attrs=_attrs(fit)), **result})
+    return xr.DataTree.from_dict(
+        {"/": xr.Dataset(attrs={**_attrs(fit), "name": fit.model_name}), **result}
+    )
 
 
 def optimization_tree(fit, *, coords=None, dims=None):

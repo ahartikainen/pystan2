@@ -251,6 +251,12 @@ class Result(Mapping):
         """Available profiling measurements, or None."""
         return getattr(self, "_sampling_profile", None)
 
+    def to_arviz(self, **kwargs):
+        """Convert to the installed ArviZ generation; analysis remains optional."""
+        from ._arviz import to_arviz
+
+        return to_arviz(self, **kwargs)
+
     def to_xarray(self, group=None, **kwargs):
         """Return the primary labeled Dataset, or the requested group."""
         tree = self.to_datatree(**kwargs)

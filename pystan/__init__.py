@@ -1,5 +1,6 @@
 """Experimental PyStan 2-style, in-process interface to modern Stan."""
 
+from ._arviz import inference_tree, to_arviz
 from ._build import MATH_VERSION, STAN_VERSION, BuildError, install_stan, prepare_stan, stanc
 from ._cancel import CancellationToken, InferenceCancelled
 from ._csv import load_csv
@@ -11,6 +12,7 @@ from ._result_io import load_fit
 from ._session import InferenceSession, SessionStatus
 from ._stream import BatchJournal, read_batches
 from ._tuning import SamplingTuning
+from .diagnostics import check_hmc_diagnostics
 from .fit import (
     StanFit,
     StanFixedParam,
@@ -21,11 +23,18 @@ from .fit import (
     StanPathfinder,
     StanVariational,
 )
+from .misc import read_rdump, stan_rdump, stansummary
 from .model import StanModel, stan
 
 __version__ = "2.2026.12.5"
 __all__ = [
     "StanModel",
+    "check_hmc_diagnostics",
+    "stan_rdump",
+    "read_rdump",
+    "stansummary",
+    "inference_tree",
+    "to_arviz",
     "ExternalFunction",
     "CancellationToken",
     "InferenceCancelled",

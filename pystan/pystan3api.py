@@ -4,11 +4,16 @@ Use ``from pystan import pystan3api as stan``. This does not install or
 replace the top-level ``stan`` package, start httpstan, or emulate its HTTP API.
 """
 
+import asyncio
 from collections.abc import Mapping
+from contextlib import suppress
 from copy import deepcopy
 
 import numpy as np
 
+from ._arviz import inference_tree as inference_tree
+from ._arviz import to_arviz as to_arviz
+from ._cancel import CancellationToken
 from .model import StanModel, _json_mapping, _seed
 
 
@@ -69,8 +74,17 @@ class Fit(Mapping):
         frame.columns.name = "parameters"
         return frame
 
-    def to_xarray(self, **kwargs):
-        return self.native_fit.to_xarray(**kwargs)
+    def to_xarray(self, group=None, **kwargs):
+        return self.native_fit.to_xarray(group=group, **kwargs)
+
+    def to_arviz(self, **kwargs):
+        return self.native_fit.to_arviz(**kwargs)
+
+    def to_inference_data(self, **kwargs):
+        return self.native_fit.to_inference_data(**kwargs)
+
+    def save(self, path, **kwargs):
+        return self.native_fit.save(path, **kwargs)
 
     def to_csv(self, directory, **kwargs):
         return self.native_fit.to_csv(directory, **kwargs)
@@ -86,6 +100,33 @@ class Fit(Mapping):
 
     def __repr__(self):
         return f"<pystan3api.Fit {len(self)} variables, {self.num_chains} chains>"
+
+
+async def _run_async(method, kwargs):
+    """Keep the event loop responsive and request native cooperative cancellation."""
+    options = dict(kwargs)
+    token = options.get("cancel_token")
+    if token is None:
+        token = options["cancel_token"] = CancellationToken()
+    if not isinstance(token, CancellationToken):
+        raise TypeError("cancel_token must be a CancellationToken")
+    task = asyncio.create_task(asyncio.to_thread(method, **options))
+
+    def consume_failure(done):
+        if not done.cancelled():
+            done.exception()
+
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        token.request()
+        task.add_done_callback(consume_failure)
+        # Do not release the session while a native worker is still running.
+        # A second cancellation may interrupt this wait, but the worker still
+        # receives the sticky stop request and owns its resources.
+        with suppress(Exception):
+            await asyncio.shield(task)
+        raise
 
 
 _CONTROL = {
@@ -197,6 +238,38 @@ class Model:
     def laplace_sample(self, **kwargs):
         return self._inference("laplace_sample", kwargs)
 
+    def optimize_restarts(self, **kwargs):
+        return self._inference("optimize_restarts", kwargs)
+
+    def vi_restarts(self, **kwargs):
+        return self._inference("vi_restarts", kwargs)
+
+    async def sample_async(self, **kwargs):
+        return await _run_async(self.sample, kwargs)
+
+    async def fixed_param_async(self, **kwargs):
+        return await _run_async(self.fixed_param, kwargs)
+
+    async def optimize_async(self, **kwargs):
+        return await _run_async(self.optimize, kwargs)
+
+    async def vi_async(self, **kwargs):
+        return await _run_async(self.vi, kwargs)
+
+    variational_async = vi_async
+
+    async def pathfinder_async(self, **kwargs):
+        return await _run_async(self.pathfinder, kwargs)
+
+    async def laplace_sample_async(self, **kwargs):
+        return await _run_async(self.laplace_sample, kwargs)
+
+    async def optimize_restarts_async(self, **kwargs):
+        return await _run_async(self.optimize_restarts, kwargs)
+
+    async def vi_restarts_async(self, **kwargs):
+        return await _run_async(self.vi_restarts, kwargs)
+
     def generate_quantities(self, *, previous_fit, **kwargs):
         if isinstance(previous_fit, Fit):
             previous_fit = previous_fit.native_fit
@@ -238,6 +311,11 @@ def build(program_code, data=None, random_seed=None, **build_options):
     return Model(StanModel(model_code=program_code, **build_options), data, random_seed)
 
 
+async def build_async(program_code, data=None, random_seed=None, **build_options):
+    """Compile off the event loop. Compilation itself is not interruptible."""
+    return await asyncio.to_thread(build, program_code, data, random_seed, **build_options)
+
+
 def load_model(path, data=None, random_seed=None, **build_options):
     """Load a portable model bundle and bind data."""
     return Model(StanModel.load(path, **build_options), data, random_seed)
@@ -249,4 +327,13 @@ def load_fit(path, **kwargs):
     from .fit import StanFixedParam, StanMCMC
 
     fit = restore(path, **kwargs)
+    return Fit(fit) if isinstance(fit, (StanMCMC, StanFixedParam)) else fit
+
+
+def load_csv(paths, **kwargs):
+    """Restore sampling adapter results from supported numerical CSV files."""
+    from ._csv import load_csv as restore
+    from .fit import StanFixedParam, StanMCMC
+
+    fit = restore(paths, **kwargs)
     return Fit(fit) if isinstance(fit, (StanMCMC, StanFixedParam)) else fit

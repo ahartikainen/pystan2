@@ -960,7 +960,22 @@ class StanModel:
         threads_per_chain = kwargs.pop("threads_per_chain", 1)
         coords = kwargs.pop("coords", None)
         dims = kwargs.pop("dims", None)
-        kwargs.pop("check_hmc_diagnostics", None)
+        check_diagnostics = kwargs.pop("check_hmc_diagnostics", False)
+        if check_diagnostics is not None and not isinstance(check_diagnostics, (bool, np.bool_)):
+            raise TypeError("check_hmc_diagnostics must be boolean or None")
+        control = dict(control or {})
+        if "inv_metric" in control:
+            if inverse_metric is not None:
+                raise ValueError("Specify inverse_metric or control['inv_metric'], not both")
+            inverse_metric = control.pop("inv_metric")
+            if isinstance(inverse_metric, (str, os.PathLike)):
+                raise NotImplementedError(
+                    "Use a numerical inverse metric array rather than a legacy metric file"
+                )
+        if "stepsize" in control and not np.isscalar(control["stepsize"]):
+            if step_size is not None:
+                raise ValueError("Specify step_size or control['stepsize'], not both")
+            step_size = control.pop("stepsize")
         draws_path = kwargs.pop("draws_path", None)
         cancel_token = kwargs.pop("cancel_token", None)
         if kwargs.pop("append_samples", False):
@@ -1006,6 +1021,21 @@ class StanModel:
             from ._csv import save_sample_file
 
             save_sample_file(fit, sample_file)
+        if verbose:
+            for chain, message in zip(fit.chain_ids, fit.messages, strict=True):
+                if message:
+                    logger.info("Chain %s: %s", chain, message.rstrip())
+        if (
+            not fixed
+            and check_diagnostics is not False
+            and (check_diagnostics is None or bool(check_diagnostics))
+        ):
+            checks = (
+                ["divergence", "treedepth", "energy"]
+                if check_diagnostics is None and len(fit.flatnames) > 1000
+                else None
+            )
+            fit.check_hmc_diagnostics(checks=checks)
         return fit
 
     def bind(self, data=None, *, seed=None, batch_workers=1):

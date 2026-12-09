@@ -528,7 +528,15 @@ class StanFit(Result):
         return summary_string(self, pars, probs, digits_summary, diagnostics=diagnostics)
 
     def to_dataframe(
-        self, pars=None, permuted=False, dtypes=None, inc_warmup=False, diagnostics=True
+        self,
+        pars=None,
+        permuted=False,
+        dtypes=None,
+        inc_warmup=False,
+        diagnostics=True,
+        header=True,
+        *,
+        legacy_header=None,
     ):
         """Legacy tabular export with bracket names and chain/draw identifiers."""
         import pandas as pd
@@ -549,12 +557,20 @@ class StanFit(Result):
             else:
                 warmup = 0
             n, chains = raw.shape[:2]
+            legacy = (
+                getattr(self, "_legacy_defaults", False) if legacy_header is None else legacy_header
+            )
+            base = 0 if legacy else 1
+            ids = np.arange(chains) if legacy else self.chain_ids
             frame = pd.DataFrame(
                 {
-                    "chain": np.repeat(self.chain_ids, n),
-                    "draw": np.tile(np.arange(1 - warmup, n + 1 - warmup), chains),
+                    "chain": np.repeat(ids, n),
+                    "draw": np.tile(np.arange(base - warmup, n + base - warmup), chains),
                     "warmup": np.tile(np.arange(n) < warmup, chains).astype(np.int64),
                 }
+                if header
+                else {},
+                index=range(n * chains),
             )
             if diagnostics:
                 names += [name for name in self._layout.diagnostics if name not in names]
@@ -564,7 +580,11 @@ class StanFit(Result):
                     raise ValueError(
                         f"Variable conflicts with a reserved dataframe column: {label}"
                     )
-                frame[label] = raw[:, :, self._layout.lookup[name]].ravel(order="F")
+                values = raw[:, :, self._layout.lookup[name]].ravel(order="F")
+                if legacy and name in {"divergent__", "treedepth__", "n_leapfrog__"}:
+                    if np.isfinite(values).all():
+                        values = values.astype(np.int64)
+                frame[label] = values
         if dtypes:
             for name, dtype in dtypes.items():
                 for column in frame.columns:
@@ -578,7 +598,11 @@ class StanFit(Result):
 
         if not hasattr(az, "plot_trace"):
             raise RuntimeError("The installed ArviZ does not provide plot_trace")
-        data = self.to_inference_data() if hasattr(az, "InferenceData") else self.to_datatree()
+        if self.method != "sample":
+            raise ValueError(
+                "Trace plots require MCMC chains; use distribution plots for other methods"
+            )
+        data = self.to_arviz(save_warmup=False)
         return az.plot_trace(data, var_names=_names(pars) if pars is not None else None, **kwargs)
 
     traceplot = plot
@@ -627,6 +651,12 @@ class StanFit(Result):
             OrderedDict((n, a[:, c]) for n, a in stats.items() if n != "lp__")
             for c in range(self.chains)
         ]
+
+    def check_hmc_diagnostics(self, *args, **kwargs):
+        """Run available post-warmup HMC checks."""
+        from .diagnostics import check_hmc_diagnostics
+
+        return check_hmc_diagnostics(self, *args, **kwargs)
 
     def get_logposterior(self, inc_warmup=True):
         stats = self.method_variables(inc_warmup=inc_warmup)
@@ -692,7 +722,7 @@ class StanFit(Result):
             result = {}
             for key, name in mapping.items():
                 arr = self._layout.variable(name, raw).swapaxes(0, 1)
-                dtype = (dtypes or {}).get(name)
+                dtype = (dtypes or {}).get(key, (dtypes or {}).get(name))
                 result[key] = arr if dtype is None else arr.astype(dtype, copy=False)
             return result
 
@@ -705,6 +735,9 @@ class StanFit(Result):
                 key, dtype = _STATS[name]
                 arr = raw[:, :, i].T
                 stats[key] = arr if dtype is None else arr.astype(dtype, copy=False)
+            max_depth = self.metadata["settings"].get("max_depth")
+            if "tree_depth" in stats and max_depth is not None:
+                stats["reached_max_treedepth"] = stats["tree_depth"] >= max_depth
             return {
                 k: v
                 for k, v in {
@@ -728,7 +761,12 @@ class StanFit(Result):
             ("predictions_constant_data", predictions_constant_data),
         ):
             if keys is not None:
-                groups[name] = {key: np.asarray(self.data[key]) for key in _names(keys)}
+                values = {
+                    key: np.asarray(self.data[key], dtype=(dtypes or {}).get(key))
+                    for key in _names(keys)
+                }
+                if values:
+                    groups[name] = values
         return groups
 
     def to_datatree(self, *, coords=None, dims=None, save_warmup=True, **kwargs):
@@ -738,18 +776,8 @@ class StanFit(Result):
         return draw_tree(self, coords=coords, dims=dims, save_warmup=save_warmup, **kwargs)
 
     def to_inference_data(self, *, coords=None, dims=None, save_warmup=False, **kwargs):
-        """Explicit adapter for older ArviZ 0.x InferenceData installations."""
-        import arviz as az
-
-        if not hasattr(az, "InferenceData"):
-            raise RuntimeError("ArviZ 1.x uses DataTree; use fit.to_datatree()")
-        groups = self._groups(save_warmup=save_warmup, **kwargs)
-        return az.from_dict(
-            **groups,
-            coords={**(coords or {}), "chain": list(self.chain_ids)},
-            dims=dims,
-            save_warmup=save_warmup,
-        )
+        """Compatibility spelling: InferenceData on 0.x, DataTree on 1.x."""
+        return self.to_arviz(coords=coords, dims=dims, save_warmup=save_warmup, **kwargs)
 
     def __getstate__(self):
         state = self.__dict__.copy()

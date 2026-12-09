@@ -287,9 +287,13 @@ with az.from_netcdf("fit.nc", engine="h5netcdf") as restored:
 
 The `analysis` extra includes a NetCDF backend; install `interop` for optional ArviZ tests. CI verifies the round trip of
 posterior, statistics, log likelihood, predictive/observed data and warmup groups.
-ArviZ 0.x is optional; the `to_inference_data` adapter and lazy `sim` shim are
-best-effort compatibility for old consumers, not the primary analysis API.
-New code should use PyStan 2-style sampling with the current ArviZ DataTree.
+`fit.to_arviz()` automatically chooses a DataTree for ArviZ 1.x or
+InferenceData for ArviZ 0.x. `to_inference_data()` is a compatibility alias
+with warmup excluded by default. Unlike `to_datatree()`, `to_arviz()` recognizes
+`log_lik` by convention (use `log_likelihood=False` to disable). Supply prior
+runs explicitly with `pystan.inference_tree(posterior=fit, prior=prior_fit)`;
+see `API_COMPATIBILITY.md` for predictive groups, independent approximate draws,
+legacy diagnostics, numerical R dump utilities and async adapter methods.
 
 ### Selected PyStan 2 compatibility
 
@@ -321,8 +325,10 @@ As with all Python pickles, never unpickle untrusted data.
 
 NUTS with diagonal, unit or dense metric (adapted or not) and fixed-parameter sampling remain
 available. Legacy arguments not supported raise explicit errors.
-`check_hmc_diagnostics`, `verbose` and model-name obfuscation are compatibility
-placeholders. Diagnostics and plotting are opt-in, not performed during sampling.
+`check_hmc_diagnostics` enables post-sampling checks and `verbose` logs native
+messages. The modern default is opt-in; the PyStan 2 adapter defaults to legacy
+automatic checks. ESS and R-hat require an optional analysis backend. Model-name
+obfuscation remains a compatibility placeholder.
 
 For historical default extraction, use `from pystan import pystan2api as pystan`
 when constructing the model. That namespace returns permuted dictionaries from
@@ -1649,3 +1655,19 @@ its negative inverse. It is a dense O(P^2) result and may be large. The
 structured capture does not add model evaluations or change inference RNG
 consumption. Histories are separate DataTree groups and are restored by
 `load_fit`. Archive schema 3 reads schema 1 and 2 as well.
+
+### Async calls in the PyStan 3-style adapter
+
+```python
+from pystan import pystan3api as stan
+
+model = await stan.build_async(model_code, data=data, random_seed=42)
+fit = await model.sample_async(num_chains=4, num_samples=1000)
+idata = fit.to_arviz()
+```
+
+Async optimize, VI, Pathfinder, Laplace, fixed parameter and restart methods
+use the same native service as their synchronous counterparts. Cancellation
+of an inference task requests cooperative native cancellation and normally
+waits for cleanup. Compilation itself is not interruptible. These are local
+async extensions, not an httpstan server or its generated HTTP API.

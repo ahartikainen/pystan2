@@ -18,7 +18,10 @@ pretends to be a complete drop-in replacement for a historical binary package.
 | Density / transforms | `bind`, fit operations | Same | Bound-model operations |
 | Model persistence | Source bundle | Source bundle | Source bundle; re-supply data |
 | Fit persistence | DataTree, NetCDF, Zarr | Same; extraction flag saved | Native fit archive; sampling wrapper on load |
-| Analysis | NumPy summaries, optional diagnostic backend | Legacy-shaped tables | Via native fit |
+| Analysis | NumPy summaries, optional diagnostic backend | Legacy-shaped tables and HMC checks | Delegated conversion, via native fit |
+| ArviZ | `to_arviz()` / `inference_tree()` | Same, legacy `sim` shim | `Fit.to_arviz()` |
+| Async | Notebook awaitable / sessions | Same | `build_async`, `sample_async`, method-specific async extensions |
+| R dump | Safe numeric read/write | `misc`, `stan_rdump`, `read_rdump` | Native utilities |
 | Notebook and session | Native | Same | Bound-data extensions |
 
 ## Result protocol
@@ -35,12 +38,17 @@ compile, infer, extract or save results.
 ## Known limits
 
 - Historical Cython model/fit pickles, exact historical permutations and all
-  legacy `misc`, `diagnostics` and Cython-specific attributes are not emulated.
-- Full PyStan 3/httpstan asynchronous and generated service APIs are not
-  replicated. New non-sampling methods in the adapter are extensions.
+  legacy Cython-specific attributes are not emulated. The `misc` module handles
+  finite numeric R dump syntax, not arbitrary R expressions or every legacy
+  utility. The legacy HMC checks delegate ESS and R-hat to the optional modern
+  diagnostic estimators; these are not the historical Cython implementations.
+- The PyStan 3 adapter does not provide the httpstan REST protocol or every
+  upstream generated service name. Explicit `*_async` methods offload existing
+  inference calls and request cooperative cancellation when cancelled. Native
+  compilation cannot be interrupted.
 - Static HMC, raw diagnostic CSV, CSV append and multipath/PSIS Pathfinder are
-  not implemented. Legacy `check_hmc_diagnostics`/`verbose` remain placeholders;
-  use explicit diagnostics and progress interfaces.
+  not implemented. Legacy `check_hmc_diagnostics` and `verbose` are functional;
+  logging is not an exact reproduction of the historical console output.
 - CSV supports the documented numerical column schemas and own exporter;
   actual CmdStanPy interoperability needs independent tests. Unknown optimizer
   convergence is represented by `None`; missing metadata is not fabricated.
@@ -52,3 +60,42 @@ compile, infer, extract or save results.
   histories remain separate work. There is no WASM backend in this release.
 - Real pinned Stan/Math builds and optional storage/plotting packages need CI
   validation. See `VALIDATION.md` for exact local test scope.
+
+## ArviZ interoperability contract
+
+`fit.to_datatree()` and `pystan.inference_tree(posterior=fit, prior=prior)`
+construct xarray objects independently of ArviZ. `fit.to_arviz()` returns a
+DataTree with ArviZ 1.x and InferenceData with ArviZ 0.x, chosen by version,
+not the presence of migration aliases. `to_inference_data()` is a compatibility
+spelling with saved warmup excluded by default. `to_arviz()` recognizes
+`log_lik` unless explicitly disabled; `to_datatree()` requires an explicit
+mapping or opt-in (or a saved mapping). For example:
+
+```python
+import arviz as az
+
+idata = fit.to_arviz(
+    log_likelihood={"y": "log_lik"},
+    observed_data="y",
+    posterior_predictive="y_rep",
+    dims={"y": "obs", "y_rep": "obs"},
+)
+print(az.summary(idata))
+print(az.loo(idata, pointwise=True))
+```
+
+Separate prior draws are supplied explicitly. Their chain/draw coordinates
+are not aligned with the posterior. Predictions can use separate `pred_dims`
+and `pred_coords`. Set `dtypes` for integer generated quantities when needed;
+Stan's raw numerical buffer is float64. Sampler stats use ArviZ names, and
+`reached_max_treedepth` is included only when the actual limit was recorded.
+Fixed-parameter draws remain simulation output unless explicitly assigned to
+prior. Optimization remains a point estimate. ADVI, Laplace and Pathfinder
+use `sample`, not `chain`/`draw`, in modern output. For descriptive summaries
+of these independent draws use `az.summary(data, kind="stats", sample_dims=["sample"])`
+with ArviZ 1.x. Older ArviZ needs a singleton storage-chain axis; this is marked
+`independent_samples` and does not imply MCMC convergence diagnostics apply.
+
+Use the explicit conversion for all three Python interfaces. ArviZ 1.x does
+not require or provide the old `az.from_pystan` dispatch. The legacy converter
+is separately checked for native sampling results in the ArviZ 0.x CI job.

@@ -110,7 +110,7 @@ def test_pandas_xarray(fit):
 
 def test_arviz_legacy(fit):
     az = pytest.importorskip("arviz")
-    if not hasattr(az, "from_pystan"):
+    if int(az.__version__.split(".")[0]) >= 1:
         pytest.skip("ArviZ 0.x only")
     tree = fit.to_inference_data(observed_data="y")
     assert tree.posterior.theta.shape == (3, 5)
@@ -120,7 +120,7 @@ def test_arviz_legacy(fit):
 
 def test_current_arviz_analysis(fit):
     az = pytest.importorskip("arviz")
-    if not hasattr(az, "convert_to_datatree"):
+    if int(az.__version__.split(".")[0]) < 1:
         pytest.skip("Current ArviZ DataTree API required")
     tree = fit.to_datatree(log_likelihood={"y": "log_lik"}, observed_data="y")
     assert az.convert_to_datatree(tree) is tree
@@ -134,7 +134,7 @@ def test_arviz_netcdf_roundtrip(fit, tmp_path):
     az = pytest.importorskip("arviz")
     pytest.importorskip("h5netcdf")
     xr = pytest.importorskip("xarray")
-    if not hasattr(az, "convert_to_datatree"):
+    if int(az.__version__.split(".")[0]) < 1:
         pytest.skip("Current ArviZ DataTree API required")
     tree = fit.to_datatree(
         posterior_predictive="y_rep",

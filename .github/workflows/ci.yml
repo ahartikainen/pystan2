@@ -13,6 +13,19 @@ permissions:
   contents: read
 
 jobs:
+  arviz-legacy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e ".[test,legacy-analysis]"
+      - run: |
+          python -c "import arviz; print(arviz.__version__); assert arviz.__version__.startswith('0.')"
+          python -m pytest -q tests/test_arviz_interop.py tests/test_fit.py tests/test_public_interface.py
+
   unix:
     strategy:
       fail-fast: false

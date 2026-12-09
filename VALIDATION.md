@@ -600,3 +600,24 @@ Base: recovered `pystan2-2.2026.12.5-ipywidgets-dashboard.zip` (archive commit
   round trips include the accepted initialization and legacy extraction flag.
   Optional disk storage/diagnostic/plotting packages and actual native inference
   remain validation gaps. See `API_COMPATIBILITY.md` for interface boundaries.
+
+## Public interface and ArviZ update - 2026-12-09
+
+- Local Python 3.13, NumPy 2.3.5, xarray 2026.4.0, ArviZ 1.1.0 and
+  ArviZ Stats/Base/Plots 1.1.0. Exercised real ArviZ summaries, diagnostic
+  statistics, PSIS-LOO and a Matplotlib trace plot on deterministic synthetic
+  draw buffers. Checked log-likelihood aliases, independent prior coordinates,
+  predictive groups, data types, warmup and the recorded maximum tree depth.
+- Checked no-ArviZ DataTree construction, independent approximation sample
+  axes, migration-alias dispatch, R dump, async cancellation, and adapter CSV
+  loading. The legacy dispatch test uses a stub when legacy ArviZ is absent.
+- Full non-native regression before the final two focused adapter/dispatch
+  tests: 170 passed, 35 skipped, 60 native deselected (72.07 s). Final focused
+  public interface/ArviZ tests: 11 passed. Ruff 0.17.6 formatting and linting
+  passed. The native bridge ABI remains 14; this update is Python-only.
+- Added independent ArviZ 0.x CI coverage; the existing interop CI targets
+  ArviZ >=1.3 and arviz-base >=1.3.1. Neither the old ArviZ installation nor
+  the newer CI versions could be installed locally. NetCDF/Zarr dependencies
+  and CmdStanPy were unavailable. Real pinned Stan/Math inference and actual
+  CmdStanPy exchange still require separate validation. The synthetic fixtures
+  do not establish numerical correctness of native Stan algorithms.
