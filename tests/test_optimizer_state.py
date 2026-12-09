@@ -132,7 +132,7 @@ def test_checkpoint_rejects_mismatch_and_invalid_payload(fake_model, tmp_path): 
     with pytest.raises(ValueError, match="Initial"):
         fake_model.optimizer(initial=[float("inf")])
     with pytest.raises(ValueError, match="LBFGS"):
-        fake_model.optimizer(algorithm="Newton")
+        fake_model.optimizer(algorithm="SGD")
     with pytest.raises(ValueError, match="init_alpha"):
         fake_model.optimizer(init_alpha=0)
     model = object.__new__(StanModel)

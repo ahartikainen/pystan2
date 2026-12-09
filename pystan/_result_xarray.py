@@ -320,7 +320,14 @@ def draw_tree(fit, *, coords=None, dims=None, save_warmup=True, **kwargs):
     source_method = getattr(fit, "_source_method", fit.method)
     approximate = source_method in _APPROXIMATE
     point = source_method == "optimize"
-    thin = fit.metadata["settings"].get("thin", 1)
+    settings = fit.metadata["settings"]
+    thin = settings.get("thin", 1)
+    # Explicit posterior blocks are consecutive transitions of the same chain.
+    # Retain sampling indices on save/restore and concatenation. Warmup blocks
+    # are assigned their own indices by the explicit session interface.
+    draw_start = 0
+    if source_method == "sample" and settings.get("stateful_phase") == "posterior":
+        draw_start = settings["transition_start"] - settings["stateful_warmup"]
     for name, values in groups.items():
         sample_coords = {}
         if name not in {"observed_data", "constant_data", "predictions_constant_data"}:
@@ -338,7 +345,7 @@ def draw_tree(fit, *, coords=None, dims=None, save_warmup=True, **kwargs):
             else:
                 sample_coords = {
                     "chain": np.asarray(fit.chain_ids),
-                    "draw": np.arange(draws) * thin,
+                    "draw": draw_start + np.arange(draws) * thin,
                 }
         key = name
         if name == "posterior" and fit._primary_group != "posterior":
@@ -368,7 +375,7 @@ def draw_tree(fit, *, coords=None, dims=None, save_warmup=True, **kwargs):
         else:
             sc = {
                 "chain": np.asarray(fit.chain_ids),
-                "draw": np.arange(fit.num_draws_sampling) * thin,
+                "draw": draw_start + np.arange(fit.num_draws_sampling) * thin,
             }
         result[fit._primary_group] = _dataset({}, coords, dims, sc)
     if hasattr(fit, "variational_mean"):

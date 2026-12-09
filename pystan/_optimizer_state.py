@@ -1,4 +1,4 @@
-"""Stepwise native Stan quasi-Newton optimizers and exact state checkpoints."""
+"""Stepwise native Stan optimizers and exact state checkpoints."""
 
 from collections.abc import Mapping
 from copy import deepcopy
@@ -12,7 +12,7 @@ from . import _checkpoint
 from .fit import OPT_COLUMNS, StanOptimization, _Layout
 from .model import _int, _json_mapping, _optimizer_options, _real, _seed
 
-_ALGORITHMS = {"LBFGS": 2, "BFGS": 3}
+_ALGORITHMS = {"LBFGS": 2, "BFGS": 3, "NEWTON": 4}
 _CODES = {
     0: "active",
     10: "converged_parameter",
@@ -88,7 +88,20 @@ def _settings(
 ):
     algorithm = algorithm.upper()
     if algorithm not in _ALGORITHMS:
-        raise ValueError("Explicit optimizer supports LBFGS and BFGS")
+        raise ValueError("Explicit optimizer supports LBFGS, BFGS and Newton")
+    if tol_obj is None:
+        tol_obj = 1e-8 if algorithm == "NEWTON" else 1e-12
+    if algorithm == "NEWTON" and (
+        history_size,
+        init_alpha,
+        tol_rel_obj,
+        tol_grad,
+        tol_rel_grad,
+        tol_param,
+    ) != (5, 0.001, 1e4, 1e-8, 1e7, 1e-8):
+        raise ValueError(
+            "Newton uses only tol_obj; quasi-Newton options must retain their defaults"
+        )
     return {
         **_optimizer_options(
             history_size, init_alpha, tol_obj, tol_rel_obj, tol_grad, tol_rel_grad, tol_param
@@ -226,7 +239,7 @@ class _ExplicitSession:
 
 
 class OptimizerSession(_ExplicitSession):
-    """An explicitly owned Stan LBFGS/BFGS minimizer, without a service worker.
+    """An explicitly owned Stan LBFGS/BFGS/Newton optimizer, without a service worker.
 
     The native minimizer performs the same upstream steps and line searches as
     optimize(). Call advance(n) repeatedly: no fixed iteration budget is built
@@ -250,7 +263,7 @@ class OptimizerSession(_ExplicitSession):
         jacobian=False,
         history_size=5,
         init_alpha=0.001,
-        tol_obj=1e-12,
+        tol_obj=None,
         tol_rel_obj=1e4,
         tol_grad=1e-8,
         tol_rel_grad=1e7,
@@ -335,6 +348,20 @@ class OptimizerSession(_ExplicitSession):
             self._native.step(n)
             return self.state
 
+    def iter_states(self, n, *, block_size=1):
+        """Yield detached states after each completed block; stop on convergence."""
+        n = _int(n, "n", 1)
+        size = _int(block_size, "block_size", 1)
+        while n:
+            count = min(n, size)
+            if self.state.termination_code != 0:
+                return
+            state = self.advance(count)
+            yield state
+            if state.termination_code != 0:
+                return
+            n -= count
+
     def result(self, *, include_generated=False, seed=None, coords=None, dims=None):
         """Produce a point-estimate result at the current iterate, even before convergence.
 
@@ -394,4 +421,8 @@ def load_checkpoint(path, *, model):
         from ._sampler_state import SamplerSession
 
         return SamplerSession._restore(model, metadata, state)
+    if metadata.get("kind") == "sampler_collection":
+        from ._sampler_collection import SamplerCollection
+
+        return SamplerCollection._restore(model, metadata, state)
     raise ValueError("Unknown checkpoint algorithm kind")

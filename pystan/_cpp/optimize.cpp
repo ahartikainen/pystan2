@@ -32,11 +32,17 @@ int ps::optimize(Model& model, Context& init, const ps_options& o, Interrupt& in
 }
 
 #include "optimizer_state.hpp"
+#include "newton_state.hpp"
 std::unique_ptr<ps::AlgorithmState> ps::make_optimizer(Model& model, const ps_options& o,
     const double* initial, size_t n, const uint8_t* bytes, size_t length) {
   using namespace optimizer_state;
+  if (o.algorithm == 4) {
+    if (!n || n > ps_state::max_bytes/32) throw std::invalid_argument("Unsupported Newton state dimension");
+    if (o.jacobian) return std::make_unique<NewtonState<true>>(model, o, initial, n, bytes, length);
+    return std::make_unique<NewtonState<false>>(model, o, initial, n, bytes, length);
+  }
   if (o.history_size < 1 || (o.algorithm != 2 && o.algorithm != 3))
-    throw std::invalid_argument("Explicit state supports L-BFGS and BFGS");
+    throw std::invalid_argument("Explicit state supports L-BFGS, BFGS and Newton");
   if (o.algorithm == 2) {
     if (o.jacobian) return std::make_unique<Optimizer<Limited, true>>(model, o, initial, n, bytes, length);
     return std::make_unique<Optimizer<Limited, false>>(model, o, initial, n, bytes, length);

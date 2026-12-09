@@ -96,3 +96,36 @@ int ps::static_hmc(Model& model, Context& init, const ps_options& o, Interrupt& 
   }
 #undef PS_STATIC
 }
+
+#include "sampler_state.hpp"
+std::unique_ptr<ps::AlgorithmState> ps::make_sampler_static(Model& model, const ps_options& o,
+    const double* x, size_t n, const uint8_t* bytes, size_t length) {
+  validate_sampler_state(o, n);
+  using namespace stan::mcmc;
+  using Rng = stan::rng_t;
+  Logger logger;
+  if (o.metric == 0) {
+    auto ctx = initial_metric(o, [&] { return util::create_unit_e_diag_inv_metric(n); });
+    auto metric = util::read_diag_inv_metric(*ctx, n, logger);
+    util::validate_diag_inv_metric(metric, logger);
+    if (o.adapt) return std::make_unique<SamplerState<adapt_diag_e_static_hmc<Model,Rng>,0,true,true>>(
+        model, o, std::move(metric), x, n, bytes, length);
+    return std::make_unique<SamplerState<diag_e_static_hmc<Model,Rng>,0,false,true>>(
+        model, o, std::move(metric), x, n, bytes, length);
+  }
+  if (o.metric == 2) {
+    auto ctx = initial_metric(o, [&] { return util::create_unit_e_dense_inv_metric(n); });
+    auto metric = util::read_dense_inv_metric(*ctx, n, logger);
+    util::validate_dense_inv_metric(metric, logger);
+    if (o.adapt) return std::make_unique<SamplerState<adapt_dense_e_static_hmc<Model,Rng>,2,true,true>>(
+        model, o, std::move(metric), x, n, bytes, length);
+    return std::make_unique<SamplerState<dense_e_static_hmc<Model,Rng>,2,false,true>>(
+        model, o, std::move(metric), x, n, bytes, length);
+  }
+  if (o.inverse_metric_json) throw std::invalid_argument("Unit metric cannot be customized");
+  Eigen::VectorXd metric = Eigen::VectorXd::Ones(n);
+  if (o.adapt) return std::make_unique<SamplerState<adapt_unit_e_static_hmc<Model,Rng>,1,true,true>>(
+      model, o, std::move(metric), x, n, bytes, length);
+  return std::make_unique<SamplerState<unit_e_static_hmc<Model,Rng>,1,false,true>>(
+      model, o, std::move(metric), x, n, bytes, length);
+}

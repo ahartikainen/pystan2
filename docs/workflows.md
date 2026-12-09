@@ -410,9 +410,9 @@ selections you need before leaving the context manager. `load_fit()` retains
 its existing eager behavior. This is a storage reader, not a lazy native
 `StanFit` or a live inference checkpoint.
 
-## Explicit quasi-Newton state and exact checkpoints
+## Explicit optimizer state and exact checkpoints
 
-Use `model.optimizer()` to create a native L-BFGS or BFGS minimizer without
+Use `model.optimizer()` to create a native L-BFGS, BFGS or Newton minimizer without
 starting a service thread or choosing a fixed maximum iteration count:
 
 ```python
@@ -437,8 +437,13 @@ not supported. `result()` produces a point estimate, not a posterior; it does
 not imply convergence. Optional generated quantities use an independent seed
 and do not alter the optimizer state.
 
-The checkpoint retains the previous iterate, search direction, previous step
-length and curvature updates, not just the point estimate. It is a trusted-input
+L-BFGS/BFGS checkpoints retain the previous iterate, search direction, previous
+step length and curvature updates, not just the point estimate. Newton retains
+the accepted point and gradient, proportional objective, evaluation counters
+and termination status; each complete step uses Stan's original Hessian and
+backtracking routine. Newton accepts `tol_obj` (default `1e-8`, absolute log
+density change); other quasi-Newton settings must retain their defaults.
+The checkpoint is a trusted-input
 archive containing the original data, settings, model fingerprint, binary hash,
 layout hash and checksums. Reuse the exact compiled library and compatible runtime
 (including numerical libraries and CPU floating-point behavior). It is not a
@@ -453,7 +458,7 @@ and ordinary streamed histories. The new explicit optimizer is independent of
 that API and currently does not stream internal histories or allow restoring
 inside a line search.
 
-## Explicit variational state and NUTS
+## Explicit variational state and HMC
 
 `variational_session()` owns Stan's variational family, gradient and squared
 gradient accumulator, current eta, iteration count and the entire training RNG.
@@ -478,7 +483,7 @@ is supported after eta adaptation, not partway through it. The meanfield scale
 is log standard deviation; fullrank scale is the lower covariance factor.
 `state.covariance()` constructs the covariance on demand.
 
-`sampler()` owns a single explicit NUTS chain. With `num_warmup=0` (the
+`sampler()` owns a single explicit NUTS or static HMC chain. With `num_warmup=0` (the
 backward-compatible default), it uses fixed tuning. You may first obtain
 suitable tuning from ordinary adapted sampling, then start a new chain:
 
@@ -511,7 +516,7 @@ along chain. The checkpoint does not contain previous output blocks.
 ### Checkpoint during adaptive warmup
 
 With `num_warmup > 0`, the explicit session uses the corresponding upstream
-adaptive unit, diagonal or dense NUTS sampler. It performs native step-size
+adaptive unit, diagonal or dense NUTS or static HMC sampler. It performs native step-size
 initialization once at creation. `warmup(n)` writes a block of adaptive
 transitions; `warmup()` finishes the remaining schedule. After the final
 warmup transition the native adapter finalizes the step size and disengages.
@@ -557,12 +562,77 @@ metric and nominal step size. Posterior blocks carry the final tuning.
 These APIs are experimental. Checkpoints require the exact compiled model
 binary, compatible runtime, original settings and trusted input, as described
 above. Cross-process continuation has been tested with a synthetic native
-plugin; real Stan numerical equivalence is a separate CI requirement. Current
-explicit state is single-threaded, and does not provide in-flight cancellation,
-ordinary service history callbacks, Newton state, or
-checkpoints inside a line search, eta adaptation or a NUTS transition. Use
-ordinary inference services for those existing features that do not require
-explicit checkpoints. The adaptive warmup implementation changes the private
-sampler state payload to version 2 and native ABI to 20. Earlier checkpoints
-remain usable only with their exact older compiled model and compatible
-PyStan extension; do not expect to restore them after a rebuild.
+plugin; real Stan numerical equivalence is a separate CI requirement. Each explicit chain is single-threaded. Independent chains can run in parallel
+through `samplers()`. In-flight cancellation, ordinary service history callbacks,
+and checkpoints inside a line search, eta adaptation or a Hamiltonian transition
+are not supported. Use ordinary inference services for those existing features
+that do not require explicit checkpoints. Native ABI 21 changes the state draw
+interface to support strided output. NUTS uses native payload version 2, static
+HMC version 3 and Newton version 1. Earlier checkpoints require their exact older
+compiled model and compatible extension; do not expect to restore them after a
+rebuild.
+
+### Static HMC and multichain checkpoint collections
+
+Use `algorithm="hmc"` (or `"static"`) and positive `int_time` (default 1.0 in
+explicit sessions) for static HMC. `max_depth` applies only to NUTS. The state
+preserves the actual leapfrog count, including after final adaptation, rather
+than deriving it from the nominal step size. `state.integration_time` and
+`state.leapfrog_steps` report these native settings. All three metrics support
+fixed and adaptive tuning.
+
+```python
+with model.samplers(
+    data,
+    chain_ids=[1, 3, 5, 7],
+    parallel_chains=4,
+    algorithm="hmc",
+    int_time=1.0,
+    num_warmup=1000,
+    seed=42,
+) as group:
+    group.warmup(300)
+    group.save("chains-checkpoint.zip")
+
+with model.load_checkpoint("chains-checkpoint.zip") as group:
+    group.warmup()
+    fit = group.advance(500, draws_path="posterior.npy")
+    print([state.step_size for state in group.state])
+```
+
+A collection owns independent chains with a common data, seed, algorithm and
+warmup schedule. Chain IDs select independent Stan RNG streams. Supply
+`initials`, a vector of `stepsize` values or one `inverse_metric` per chain for
+chain-specific settings. `parallel_chains=1` executes the same chains serially.
+Each block advances all chains by the same number of transitions. A single
+checksummed archive holds every synchronized chain's numerical state. A failed
+block poisons the session or collection; restore a prior saved checkpoint, not a
+partially advanced group. The raw `.npy` incomplete marker prevents treating
+unwritten rows as draws. Checkpoints do not include previously returned blocks.
+
+### Boundary snapshots and disk-backed explicit output
+
+`warmup()` and `advance()` on either a single sampler or a collection accept
+`draws_path` for direct writes to a new Fortran-order float64 `.npy` file with
+shape `(draw, chain, column)`. The array is not copied per chain. The result
+uses the allocated buffer; analysis and conversion may still allocate memory.
+
+```python
+with model.samplers(data, chains=4, seed=42) as group:
+    for block in group.iter_draws(5000, block_size=500, draws_directory="blocks"):
+        print(block.draws().shape)
+        group.save("latest-state.zip", overwrite=True)
+```
+
+`iter_warmup()` similarly yields warmup-only trees. Use one consumer per
+session; stop iterating to suspend at a completed block boundary. Posterior
+blocks have consecutive zero-based posterior draw coordinates. Concatenate
+along `draw`, not `chain`. The raw `.npy` allocation is not a full fit archive;
+keep the labeled fit metadata or export the result separately. New output paths
+are required. `optimizer.iter_states(n)` and `vi.iter_states(n)` yield detached
+numerical snapshots at completed steps (use `block_size` to control cadence).
+`vi.result(draws=..., draws_path=...)` writes the native variational center and
+snapshot draws directly into a disk-backed buffer. Its returned fit excludes the
+center row, and drawing does not mutate the training RNG. These synchronous
+iterators are building blocks for live displays, not the existing notebook
+service dashboard. Do not expect callbacks within a native step.

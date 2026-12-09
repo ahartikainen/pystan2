@@ -1,15 +1,17 @@
-"""Explicit NUTS, adaptive warmup and transition-boundary checkpoints."""
+"""Explicit NUTS/static HMC, adaptive warmup and transition-boundary checkpoints."""
 
 import json
 from copy import deepcopy
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
 from . import _build, _checkpoint
 from ._optimizer_state import _check_model, _ExplicitSession
+from ._stream import allocate_draws, complete_draws
 from ._tuning import METRICS, SamplingTuning, metric_array
-from .fit import NUTS_COLUMNS, StanMCMC, _Layout
+from .fit import NUTS_COLUMNS, STATIC_COLUMNS, StanMCMC, _Layout
 from .model import _METRIC_SERVICES, _int, _real
 
 
@@ -27,9 +29,19 @@ def _settings(
     adapt_init_buffer=75,
     adapt_term_buffer=50,
     adapt_window=25,
+    *,
+    algorithm="nuts",
+    int_time=None,
 ):
+    if algorithm not in {"nuts", "hmc", "static"}:
+        raise ValueError("Explicit sampler algorithm must be nuts or static/hmc")
+    static = algorithm != "nuts"
+    if not static and int_time is not None:
+        raise ValueError("int_time is only applicable to static HMC")
+    if static and max_depth != 10:
+        raise ValueError("max_depth is only applicable to NUTS")
     if metric not in METRICS:
-        raise ValueError("Unknown NUTS metric")
+        raise ValueError("Unknown sampler metric")
     jitter = _real(stepsize_jitter, "stepsize_jitter", upper=1)
     if jitter == 1:
         raise ValueError("stepsize_jitter must be less than one")
@@ -37,10 +49,17 @@ def _settings(
     delta = _real(adapt_delta, "adapt_delta", upper=1, strict=True)
     if delta == 1:
         raise ValueError("adapt_delta must be less than one")
+    step = _real(stepsize, "stepsize", upper=1e7 if warmup else float("inf"), strict=True)
+    integration = (
+        _real(1.0 if int_time is None else int_time, "int_time", strict=True) if static else None
+    )
+    if static and integration / step >= 2**31 - 1:
+        raise ValueError("Static HMC integration time / step size exceeds integer range")
     return {
-        "algorithm": 0,
+        "algorithm": 9 if static else 0,
+        **({"int_time": integration} if static else {}),
         "metric": METRICS[metric],
-        "stepsize": _real(stepsize, "stepsize", upper=1e7 if warmup else float("inf"), strict=True),
+        "stepsize": step,
         "jitter": jitter,
         "max_depth": _int(max_depth, "max_depth", 1, 30),
         "chain": _int(chain_id, "chain_id", 1, 2**32 - 1),
@@ -54,6 +73,10 @@ def _settings(
         "term_buffer": _int(adapt_term_buffer, "adapt_term_buffer", 0, 1 << 29),
         "window": _int(adapt_window, "adapt_window", 1, 1 << 29),
     }
+
+
+def _service(settings):
+    return "static_hmc" if settings["algorithm"] == 9 else _METRIC_SERVICES[settings["metric"]]
 
 
 def _metric(settings, value, n):
@@ -75,7 +98,7 @@ def _native_settings(settings):
 
 @dataclass(frozen=True, eq=False)
 class SamplerState:
-    """Detached state at a completed NUTS transition."""
+    """Detached state at a completed NUTS or static HMC transition."""
 
     iteration: int
     lp: float
@@ -87,6 +110,9 @@ class SamplerState:
     step_size: float
     inverse_metric: np.ndarray
     num_warmup: int = 0
+    algorithm: str = "nuts"
+    integration_time: float | None = None
+    leapfrog_steps: int | None = None
 
     @property
     def warmup_completed(self):
@@ -125,19 +151,99 @@ class SamplerState:
                 "warmup_completed": self.warmup_completed,
                 "warmup_remaining": self.warmup_remaining,
                 "sampling_iteration": self.sampling_iteration,
+                **(
+                    {
+                        "integration_time": self.integration_time,
+                        "leapfrog_steps": self.leapfrog_steps,
+                    }
+                    if self.algorithm == "static"
+                    else {}
+                ),
             },
             coords=coords,
             attrs={
                 "chain_id": self.chain_id,
                 "metric": self.metric,
+                "algorithm": self.algorithm,
                 "num_warmup": self.num_warmup,
                 "adapting": int(self.adapting),
             },
         )
 
 
-class SamplerSession(_ExplicitSession):
-    """Own a native NUTS chain with an extensible posterior draw budget.
+class _SamplerBlocks:
+    """Publish bounded blocks at complete transition boundaries."""
+
+    def _block_state(self):
+        state = self.state
+        return state[0] if isinstance(state, tuple) else state
+
+    def iter_draws(self, n, *, block_size=1000, draws_directory=None, coords=None, dims=None):
+        """Yield consecutive posterior blocks; stop consuming to suspend inference.
+
+        Each completed block may use its own new memory-mapped .npy file.
+        The caller can inspect, archive or checkpoint between yields. Do not
+        advance the same session from another consumer during iteration.
+        """
+        n = _int(n, "n", 1)
+        size = _int(block_size, "block_size", 1)
+        directory = Path(draws_directory) if draws_directory is not None else None
+        if directory is not None:
+            directory.mkdir(parents=True, exist_ok=True)
+        while n:
+            rows = min(size, n)
+            start = self._block_state().sampling_iteration
+            path = (
+                None if directory is None else directory / f"posterior-{start}-{start + rows}.npy"
+            )
+            yield self.advance(rows, coords=coords, dims=dims, draws_path=path)
+            n -= rows
+
+    def iter_warmup(self, n=None, *, block_size=100, draws_directory=None, coords=None, dims=None):
+        """Yield bounded warmup-only DataTrees without changing the schedule."""
+        remaining = self._block_state().warmup_remaining
+        n = remaining if n is None else _int(n, "n", 1)
+        if n > remaining:
+            raise ValueError("Warmup block exceeds the configured warmup schedule")
+        size = _int(block_size, "block_size", 1)
+        directory = Path(draws_directory) if draws_directory is not None else None
+        if directory is not None:
+            directory.mkdir(parents=True, exist_ok=True)
+        while n:
+            rows = min(n, size)
+            start = self._block_state().warmup_completed
+            path = None if directory is None else directory / f"warmup-{start}-{start + rows}.npy"
+            yield self.warmup(rows, coords=coords, dims=dims, draws_path=path)
+            n -= rows
+
+
+def _warmup_tree(fit, before, total):
+    import xarray as xr
+
+    n = fit.num_draws_sampling
+    tree = fit.to_datatree(log_likelihood=False)
+    groups = {
+        "warmup_" + name: tree[name].to_dataset().assign_coords(draw=np.arange(before, before + n))
+        for name in ("posterior", "sample_stats")
+        if name in tree.children
+    }
+    return xr.DataTree.from_dict(
+        {
+            "/": xr.Dataset(
+                attrs={
+                    "phase": "warmup",
+                    "num_warmup": total,
+                    "transition_start": before,
+                    "transition_stop": before + n,
+                }
+            ),
+            **groups,
+        }
+    )
+
+
+class SamplerSession(_SamplerBlocks, _ExplicitSession):
+    """Own a native NUTS or static HMC chain with an extensible posterior draw budget.
 
     With num_warmup > 0, warmup(n) advances the original Stan adaptation
     schedule and returns a DataTree containing only warmup groups. The schedule
@@ -170,6 +276,8 @@ class SamplerSession(_ExplicitSession):
         adapt_init_buffer=75,
         adapt_term_buffer=50,
         adapt_window=25,
+        algorithm="nuts",
+        int_time=None,
     ):
         _check_model(model)
         settings = _settings(
@@ -186,9 +294,11 @@ class SamplerSession(_ExplicitSession):
             adapt_init_buffer,
             adapt_term_buffer,
             adapt_window,
+            algorithm=algorithm,
+            int_time=int_time,
         )
         library, bound, encoded, initial, metadata = self._initial_context(
-            "sampler", _METRIC_SERVICES[settings["metric"]], model, data, seed, settings, initial
+            "sampler", _service(settings), model, data, seed, settings, initial
         )
         values = _metric(settings, inverse_metric, bound.num_params)
         settings["inverse_metric"] = None if inverse_metric is None else values.tolist()
@@ -198,6 +308,15 @@ class SamplerSession(_ExplicitSession):
         )
         self._initialize(model, library, metadata, native, bound)
 
+    def _initialize(self, model, library, metadata, native, bound):
+        super()._initialize(model, library, metadata, native, bound)
+        self._failed = False
+
+    def _require_open(self):
+        super()._require_open()
+        if self._failed:
+            raise RuntimeError("Sampler failed during a block; restore a prior checkpoint")
+
     @classmethod
     def restore(cls, model, path):
         return cls._restore(model, *_checkpoint.read_checkpoint(path))
@@ -205,7 +324,7 @@ class SamplerSession(_ExplicitSession):
     @classmethod
     def _restore(cls, model, metadata, state):
         settings = metadata.get("settings") if isinstance(metadata, dict) else None
-        if not isinstance(settings, dict) or set(settings) != {
+        expected = {
             "algorithm",
             "metric",
             "stepsize",
@@ -222,10 +341,13 @@ class SamplerSession(_ExplicitSession):
             "init_buffer",
             "term_buffer",
             "window",
-        }:
+        }
+        if isinstance(settings, dict) and settings.get("algorithm") == 9:
+            expected.add("int_time")
+        if not isinstance(settings, dict) or set(settings) != expected:
             raise ValueError("Invalid sampler checkpoint settings")
         names = {code: name for name, code in METRICS.items()}
-        if settings["algorithm"] != 0 or settings["metric"] not in names:
+        if settings["algorithm"] not in (0, 9) or settings["metric"] not in names:
             raise ValueError("Invalid checkpoint sampler algorithm")
         normalized = _settings(
             names[settings["metric"]],
@@ -241,9 +363,11 @@ class SamplerSession(_ExplicitSession):
             settings["init_buffer"],
             settings["term_buffer"],
             settings["window"],
+            algorithm="static" if settings["algorithm"] == 9 else "nuts",
+            int_time=settings.get("int_time"),
         )
         library, bound, encoded = cls._restore_context(
-            model, metadata, "sampler", _METRIC_SERVICES[settings["metric"]]
+            model, metadata, "sampler", _service(settings)
         )
         values = _metric(normalized, settings["inverse_metric"], bound.num_params)
         normalized["inverse_metric"] = (
@@ -268,12 +392,19 @@ class SamplerSession(_ExplicitSession):
             metric = next(k for k, v in METRICS.items() if v == settings["metric"])
             n = len(self._names)
             shape = (n, n) if metric == "dense_e" else (n,)
-            if details.shape != (2 + int(np.prod(shape)),):
+            static = settings["algorithm"] == 9
+            end = 2 + int(np.prod(shape))
+            if details.shape != (end + int(static),):
                 raise RuntimeError("Wrong native sampler details shape")
             position.setflags(write=False)
             # Native Eigen matrix serialization is column major. Preserve the
             # actual matrix, rather than averaging its two triangles.
-            values = details[2:].reshape(shape, order="F").copy()
+            values = details[2:end].reshape(shape, order="F").copy()
+            steps = None
+            if static:
+                steps = int(details[end])
+                if steps < 1 or steps != details[end]:
+                    raise RuntimeError("Wrong native static HMC leapfrog count")
             values.setflags(write=False)
             return SamplerState(
                 iteration,
@@ -286,9 +417,12 @@ class SamplerSession(_ExplicitSession):
                 float(details[1]),
                 values,
                 settings["warmup"],
+                "static" if static else "nuts",
+                settings.get("int_time"),
+                steps,
             )
 
-    def warmup(self, n=None, *, coords=None, dims=None):
+    def warmup(self, n=None, *, coords=None, dims=None, draws_path=None):
         """Advance up to the fixed warmup boundary, returning labeled warmup.
 
         n=None completes the remaining warmup. A completed schedule cannot
@@ -296,8 +430,6 @@ class SamplerSession(_ExplicitSession):
         Every warmup transition is written, including generated quantities.
         No warmup draw is exposed through a posterior fit.
         """
-        import xarray as xr
-
         with self._lock:
             self._require_open()
             iteration, _, _, _, _, _ = self._native.inspect()
@@ -308,83 +440,93 @@ class SamplerSession(_ExplicitSession):
             n = remaining if n is None else _int(n, "n", 1)
             if n > remaining:
                 raise ValueError("Warmup block exceeds the configured warmup schedule")
-            fit = self._draw_block(n, phase=1, coords=coords, dims=dims)
-            tree = fit.to_datatree(log_likelihood=False)
-            groups = {
-                "warmup_" + name: tree[name]
-                .to_dataset()
-                .assign_coords(draw=np.arange(iteration, iteration + n))
-                for name in ("posterior", "sample_stats")
-                if name in tree.children
-            }
-            return xr.DataTree.from_dict(
-                {
-                    "/": xr.Dataset(
-                        attrs={
-                            "phase": "warmup",
-                            "num_warmup": total,
-                            "transition_start": iteration,
-                            "transition_stop": iteration + n,
-                        }
-                    ),
-                    **groups,
-                }
-            )
+            return self._draw_block(n, phase=1, coords=coords, dims=dims, draws_path=draws_path)
 
-    def advance(self, n=1, *, coords=None, dims=None):
+    def advance(self, n=1, *, coords=None, dims=None, draws_path=None):
         """Return the next n posterior transitions with the existing tuning/RNG."""
         n = _int(n, "n", 1)
         with self._lock:
             self._require_open()
             if self._native.inspect()[0] < self._metadata_value["settings"]["warmup"]:
                 raise ValueError("Complete adaptive warmup before drawing posterior samples")
-            return self._draw_block(n, phase=0, coords=coords, dims=dims)
+            return self._draw_block(n, phase=0, coords=coords, dims=dims, draws_path=draws_path)
 
-    def _draw_block(self, n, *, phase, coords, dims):
-        before, _, _, _, _, _ = self._native.inspect()
+    def _layout(self):
+        columns = (
+            STATIC_COLUMNS if self._metadata_value["settings"]["algorithm"] == 9 else NUTS_COLUMNS
+        )
+        return _Layout.from_metadata(self._bound.metadata, columns)[0]
+
+    def _draw_block(self, n, *, phase, coords, dims, draws_path):
+        before = self._native.inspect()[0]
+        layout = self._layout()
+        raw, marker = allocate_draws((n, 1, len(layout.columns)), draws_path)
+        try:
+            self._native.draw_into(raw, 0, phase)
+            fit = self._make_fit(raw, before, phase, coords, dims, (self.state,))
+            result = (
+                _warmup_tree(fit, before, self._metadata_value["settings"]["warmup"])
+                if phase
+                else fit
+            )
+            complete_draws(raw, marker)
+            return result
+        except BaseException:
+            self._failed = True
+            raise
+
+    def _make_fit(self, raw, before, phase, coords, dims, states):
+        n = raw.shape[0]
         meta = self._metadata_value
         settings = meta["settings"]
         name = next(k for k, v in METRICS.items() if v == settings["metric"])
-        layout, _ = _Layout.from_metadata(self._bound.metadata, NUTS_COLUMNS)
+        static = settings["algorithm"] == 9
+        layout = self._layout()
+        chain_ids = tuple(state.chain_id for state in states)
         parameters, _ = _Layout.from_metadata(self._bound.metadata, (), parameters_only=True)
-        raw = self._native.draw(n, len(layout.columns), phase)
         fit = StanMCMC(
             raw,
             layout,
             seed=meta["seed"],
-            chain_ids=[settings["chain"]],
+            chain_ids=chain_ids,
             data=deepcopy(meta["data"]),
             model_code=self._model.model_code,
             model_name=self._model.model_name,
         )._attach_library(self._library)
         fit._parameter_names = tuple(parameters.variables)
-        state = self.state
         if phase == 0:
             fit._tuning = SamplingTuning(
                 name,
-                state.inverse_metric,
-                state.step_size,
-                (settings["chain"],),
+                np.stack([state.inverse_metric for state in states]),
+                [state.step_size for state in states],
+                chain_ids,
                 self._names,
                 self._model.fingerprint,
                 _build._hash(json.dumps(fit.data, sort_keys=True, allow_nan=False)),
             )
         fit._inference_settings = {
-            "algorithm": "nuts",
+            "algorithm": "static" if static else "nuts",
             "metric": name,
             "adapt": 0,
             "iter_warmup": 0,
             "iter_sampling": n,
             "thin": 1,
             "save_warmup": False,
-            "stepsize": state.step_size,
+            "stepsize": states[0].step_size
+            if len(states) == 1
+            else [state.step_size for state in states],
             "jitter": settings["jitter"],
-            "max_depth": settings["max_depth"],
+            **(
+                {"int_time": settings["int_time"]}
+                if static
+                else {"max_depth": settings["max_depth"]}
+            ),
             "threads_per_chain": 1,
             "save_generated": True,
             "save_transformed": True,
             "stateful": True,
             "stateful_warmup": settings["warmup"],
+            "stateful_phase": "warmup" if phase else "posterior",
             "transition_start": before,
             "transition_stop": before + n,
         }

@@ -6,6 +6,10 @@
 
 namespace ps {
 #ifndef PS_HAVE_STATIC_HMC
+std::unique_ptr<AlgorithmState> make_sampler_static(Model&, const ps_options&,
+    const double*, size_t, const uint8_t*, size_t) {
+  throw std::runtime_error("Explicit static HMC is not compiled into this library");
+}
 int static_hmc(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&) {
   throw std::runtime_error("Static HMC service is not compiled into this library");
 }

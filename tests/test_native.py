@@ -1361,3 +1361,124 @@ with model.load_checkpoint(sys.argv[2]) as session:
             check=True,
         )
         assert read_checkpoint(output)[1] == state
+
+
+@pytest.mark.parametrize("metric", ["diag_e", "unit_e", "dense_e"])
+@pytest.mark.parametrize("warmup", [0, 40])
+def test_native_explicit_static_checkpoint(tmp_path, metric, warmup):
+    """The actual static leapfrog count survives adaptation and restoration."""
+    import xarray as xr
+
+    code = """parameters { vector[2] x; }
+    model { x[1] ~ normal(0, 0.5); x[2] ~ normal(0.7*x[1], 2); }
+    generated quantities { real y = normal_rng(x[1], 1); }"""
+    model = StanModel(model_code=code, build_jobs=2, services="all")
+    options = dict(
+        algorithm="hmc",
+        metric=metric,
+        initial={"x": [0.1, -0.2]},
+        seed=42,
+        chain_id=3,
+        stepsize=0.2,
+        stepsize_jitter=0.1,
+        int_time=0.7,
+        num_warmup=warmup,
+        adapt_init_buffer=5,
+        adapt_term_buffer=5,
+        adapt_window=5,
+    )
+    with model.sampler(**options) as baseline:
+        warm = baseline.warmup() if warmup else None
+        tuning = baseline.state
+        fit = baseline.advance(8)
+        state = baseline._native.checkpoint()
+    splits = {0, warmup, warmup + 3}
+    if warmup:
+        splits.update([1, 9, 10, 34, 35, 39])
+    for split in sorted(splits):
+        with model.sampler(**options) as session:
+            count = min(split, warmup)
+            before = session.warmup(count) if count else None
+            posterior1 = session.advance(split - warmup) if split > warmup else None
+            saved = session._native.checkpoint()
+            path = session.save(tmp_path / f"static-{split}.zip")
+        with model.load_checkpoint(path) as restored:
+            assert restored._native.checkpoint() == saved
+            after = restored.warmup() if split < warmup else None
+            assert restored.state.leapfrog_steps == tuning.leapfrog_steps
+            assert restored.state.step_size == tuning.step_size
+            np.testing.assert_array_equal(restored.state.inverse_metric, tuning.inverse_metric)
+            posterior2 = restored.advance(8 - max(split - warmup, 0))
+            assert restored._native.checkpoint() == state
+            if warmup:
+                for name in warm.children:
+                    pieces = [b[name].to_dataset() for b in (before, after) if b is not None]
+                    xr.testing.assert_identical(
+                        xr.concat(pieces, dim="draw"), warm[name].to_dataset()
+                    )
+            actual = posterior2.draws()
+            if posterior1 is not None:
+                actual = np.concatenate([posterior1.draws(), actual])
+            np.testing.assert_array_equal(actual, fit.draws())
+
+
+@pytest.mark.parametrize("jacobian", [False, True])
+def test_native_explicit_newton_checkpoint(tmp_path, jacobian):
+    code = """parameters { real<lower=0> x; }
+    model { target += -square(x-2) - 0.1*pow(x-2,4); }"""
+    model = StanModel(model_code=code, build_jobs=2, services="all")
+    options = dict(algorithm="Newton", initial={"x": 3.0}, seed=42, jacobian=jacobian)
+    with model.optimizer(**options) as baseline:
+        baseline.advance(10)
+        state = baseline._native.checkpoint()
+        fit = baseline.result()
+        position = baseline.state.position
+        lp, grad = model.bind(seed=42).log_density_gradient(
+            position, jacobian=jacobian, propto=True
+        )
+        np.testing.assert_allclose(baseline.state.lp, lp, rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(baseline.state.gradient, grad, rtol=1e-10, atol=1e-10)
+    for split in (0, 2):
+        with model.optimizer(**options) as session:
+            if split:
+                session.advance(split)
+            path = session.save(tmp_path / f"newton-{split}.zip")
+        with model.load_checkpoint(path) as restored:
+            restored.advance(10 - split)
+            assert restored._native.checkpoint() == state
+            np.testing.assert_array_equal(restored.result()["x"], fit["x"])
+
+
+@pytest.mark.parametrize("algorithm", ["nuts", "hmc"])
+def test_native_explicit_sampler_collection(tmp_path, algorithm):
+    code = """parameters { vector[2] x; }
+    model { x[1] ~ normal(0, 0.5); x[2] ~ normal(0.7*x[1], 2); }
+    generated quantities { real y = normal_rng(x[1], 1); }"""
+    model = StanModel(model_code=code, build_jobs=2, services="all")
+    options = dict(
+        algorithm=algorithm,
+        chain_ids=[3, 5],
+        initials=[{"x": [0.1, -0.2]}, {"x": [0.3, 0.4]}],
+        seed=42,
+        stepsize=[0.1, 0.2],
+        num_warmup=40,
+        adapt_init_buffer=5,
+        adapt_term_buffer=5,
+        adapt_window=5,
+    )
+    with model.samplers(**options, parallel_chains=1) as baseline:
+        baseline.warmup()
+        expected = baseline.advance(8)
+        state = [s._native.checkpoint() for s in baseline._sessions]
+    with model.samplers(**options, parallel_chains=2) as session:
+        session.warmup(9)
+        path = session.save(tmp_path / "chains.zip")
+    with model.load_checkpoint(path) as restored:
+        restored.warmup()
+        first = restored.advance(3, draws_path=tmp_path / "first.npy")
+        second = restored.advance(5, draws_path=tmp_path / "second.npy")
+        np.testing.assert_array_equal(
+            np.concatenate([first.draws(), second.draws()]), expected.draws()
+        )
+        assert [s._native.checkpoint() for s in restored._sessions] == state
+        assert tuple(restored.chain_ids) == (3, 5)

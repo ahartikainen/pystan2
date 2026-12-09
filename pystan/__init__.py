@@ -11,6 +11,7 @@ from ._partial import PartialInference, PartialStream, read_partial
 from ._progress import HistoryBatch
 from ._restarts import InferenceRuns
 from ._result_io import FitArchive, load_fit, open_fit
+from ._sampler_collection import SamplerCollection
 from ._sampler_state import SamplerSession, SamplerState
 from ._session import InferenceSession, SessionStatus
 from ._stream import BatchJournal, open_history, read_batches
@@ -47,6 +48,7 @@ __all__ = [
     "InferenceRuns",
     "InferenceSession",
     "SamplerSession",
+    "SamplerCollection",
     "SamplerState",
     "OptimizerSession",
     "OptimizerState",

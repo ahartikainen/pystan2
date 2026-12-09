@@ -597,6 +597,8 @@ extern "C" void* ps_state_create(void* ptr, const ps_options* o,
     return arena.execute([&]() -> void* {
       stan::math::ChainableStack stack;
       auto& model = *static_cast<State*>(ptr)->model;
+      if (o->algorithm == 9)
+        return ps::make_sampler_static(model, *o, x, n, bytes, length).release();
       if (o->algorithm == 0) {
         if (o->metric == 0) return ps::make_sampler_diag(model, *o, x, n, bytes, length).release();
         if (o->metric == 1) return ps::make_sampler_unit(model, *o, x, n, bytes, length).release();
@@ -669,14 +671,15 @@ extern "C" int ps_state_details(void* ptr, double* out, size_t length, size_t* n
   return -1;
 }
 extern "C" int ps_state_draw(void* ptr, uint32_t seed, double* out, size_t rows, size_t cols,
-    char* err, size_t cap) noexcept {
+    size_t stride, char* err, size_t cap) noexcept {
   try {
-    if (!ptr || !out || !rows || !cols || rows > std::numeric_limits<size_t>::max() / cols)
+    if (!ptr || !out || !rows || !cols || stride < rows ||
+        (cols-1) > ((std::numeric_limits<size_t>::max)()-rows)/stride)
       throw std::invalid_argument("Invalid state draw request");
     tbb::task_arena arena(1);
     arena.execute([&]() {
       stan::math::ChainableStack stack;
-      static_cast<ps::AlgorithmState*>(ptr)->draw(seed, out, rows, cols);
+      static_cast<ps::AlgorithmState*>(ptr)->draw(seed, out, rows, cols, stride);
     });
     return 0;
   } catch (const std::exception& e) { message(err, cap, e.what()); }

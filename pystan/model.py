@@ -1458,7 +1458,7 @@ class StanModel:
         )
 
     def optimizer(self, data=None, **kwargs):
-        """Create an explicit native LBFGS/BFGS session with a growable step budget.
+        """Create an explicit native LBFGS/BFGS/Newton session with a growable step budget.
 
         ``initial`` is an unconstrained vector, a complete constrained mapping,
         or None for zeros. See :class:`pystan.OptimizerSession` for options.
@@ -1475,10 +1475,16 @@ class StanModel:
         return VariationalSession(self, data, **kwargs)
 
     def sampler(self, data=None, **kwargs):
-        """Create an explicit NUTS chain, optionally with checkpointable adaptive warmup."""
+        """Create an explicit NUTS/static HMC chain, optionally with checkpointable adaptive warmup."""
         from ._sampler_state import SamplerSession
 
         return SamplerSession(self, data, **kwargs)
+
+    def samplers(self, data=None, **kwargs):
+        """Create independent explicit chains with synchronized blocks and checkpoints."""
+        from ._sampler_collection import SamplerCollection
+
+        return SamplerCollection(self, data, **kwargs)
 
     def load_checkpoint(self, path):
         """Restore a trusted native checkpoint for this exact compiled model."""

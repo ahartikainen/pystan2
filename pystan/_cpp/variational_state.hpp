@@ -143,7 +143,7 @@ template<class Q> class Variational final : public AlgorithmState {
     ps_state::save_rng(e, rng_);
     return std::move(e.bytes);
   }
-  void draw(uint32_t seed, double* out, size_t rows, size_t cols) override {
+  void draw(uint32_t seed, double* out, size_t rows, size_t cols, size_t stride) override {
     require_valid();
     std::vector<std::string> names;
     model_.constrained_param_names(names, true, true);
@@ -160,8 +160,8 @@ template<class Q> class Variational final : public AlgorithmState {
       model_.write_array(rng, input, ints, values, true, true, nullptr);
       if (row) log_p = model_.template log_prob<false, true>(point, nullptr);
       if (values.size() + 3 != cols) throw std::runtime_error("ADVI output layout changed");
-      out[row] = 0; out[rows+row] = log_p; out[2*rows+row] = log_g;
-      for (size_t col = 0; col < values.size(); ++col) out[(col+3)*rows+row] = values[col];
+      out[row] = 0; out[stride+row] = log_p; out[2*stride+row] = log_g;
+      for (size_t col = 0; col < values.size(); ++col) out[(col+3)*stride+row] = values[col];
     }
   }
 };

@@ -433,20 +433,37 @@ class NativeAlgorithm {
     std::copy(values.begin(), values.end(), out.mutable_data());
     return out;
   }
-  py::array_t<double> draw(size_t rows, size_t cols, uint32_t seed) {
-    if (!rows || !cols || rows > static_cast<size_t>(std::numeric_limits<py::ssize_t>::max()) / sizeof(double) / cols)
-      throw py::value_error("Invalid native draw allocation size");
-    const auto r = static_cast<py::ssize_t>(rows), c = static_cast<py::ssize_t>(cols);
-    py::array_t<double> out({r, py::ssize_t(1), c}, {py::ssize_t(8), r*8, r*8});
-    auto* data = out.mutable_data();
+  // The full Fortran-order output owns every chain's disjoint column slice.
+  // Accept an existing memory map without forcecast or an intermediate array.
+  void draw_into(py::array out, py::ssize_t chain_index, uint32_t seed) {
+    if (out.ndim() != 3 || !out.dtype().is(py::dtype::of<double>()) ||
+        !(out.flags() & py::array::f_style) || !out.writeable() ||
+        out.shape(0) <= 0 || out.shape(2) <= 0 ||
+        chain_index < 0 || chain_index >= out.shape(1))
+      throw py::value_error("Expected a writable Fortran-order float64 (draw, chain, column) array");
+    const auto rows = static_cast<size_t>(out.shape(0));
+    const auto cols = static_cast<size_t>(out.shape(2));
+    const auto chains = static_cast<size_t>(out.shape(1));
+    const auto limit = static_cast<size_t>((std::numeric_limits<py::ssize_t>::max)()) / sizeof(double);
+    if (rows > limit/chains/cols) throw py::value_error("Invalid native draw allocation size");
+    auto* data = static_cast<double*>(out.mutable_data()) + rows*chain_index;
+    if (reinterpret_cast<uintptr_t>(data) % alignof(double))
+      throw py::value_error("Unaligned native draw output");
     std::array<char, 65536> error{};
     int code;
     {
       py::gil_scoped_release release;
       std::lock_guard<std::mutex> lock(mutex_);
-      code = draw_(state_.get(), seed, data, rows, cols, error.data(), error.size());
+      code = draw_(state_.get(), seed, data, rows, cols, rows*chains, error.data(), error.size());
     }
     if (code) throw std::runtime_error(error.data());
+  }
+  py::array_t<double> draw(size_t rows, size_t cols, uint32_t seed) {
+    if (!rows || !cols || rows > static_cast<size_t>((std::numeric_limits<py::ssize_t>::max)()) / sizeof(double) / cols)
+      throw py::value_error("Invalid native draw allocation size");
+    const auto r = static_cast<py::ssize_t>(rows), c = static_cast<py::ssize_t>(cols);
+    py::array_t<double> out({r, py::ssize_t(1), c}, {py::ssize_t(8), r*8, r*8});
+    draw_into(out, 0, seed);
     return out;
   }
   py::bytes checkpoint() {
@@ -559,7 +576,8 @@ class Library {
     std::string metric_json;
     o.seed = seed; o.chain = 1;
     PS_STATE_FIELD(algorithm);
-    if (o.algorithm == 0) {
+    if (o.algorithm == 0 || o.algorithm == 9) {
+      if (o.algorithm == 9) { PS_STATE_FIELD(int_time); }
       PS_STATE_FIELD(metric); PS_STATE_FIELD(chain); PS_STATE_FIELD(stepsize);
       PS_STATE_FIELD(jitter); PS_STATE_FIELD(max_depth);
       PS_STATE_FIELD(warmup); PS_STATE_FIELD(adapt);
@@ -569,7 +587,7 @@ class Library {
         metric_json = settings["inverse_metric_json"].cast<std::string>();
         o.inverse_metric_json = metric_json.c_str();
       }
-    } else if (o.algorithm == 2 || o.algorithm == 3) {
+    } else if (o.algorithm == 2 || o.algorithm == 3 || o.algorithm == 4) {
       PS_STATE_FIELD(jacobian); PS_STATE_FIELD(history_size);
       PS_STATE_FIELD(init_alpha); PS_STATE_FIELD(tol_obj); PS_STATE_FIELD(tol_rel_obj);
       PS_STATE_FIELD(tol_grad); PS_STATE_FIELD(tol_rel_grad); PS_STATE_FIELD(tol_param);
@@ -921,7 +939,8 @@ PYBIND11_MODULE(_native, m) {
   py::class_<NativeAlgorithm>(m, "NativeAlgorithm")
       .def("step", &NativeAlgorithm::step).def("inspect", &NativeAlgorithm::inspect)
       .def("checkpoint", &NativeAlgorithm::checkpoint)
-      .def("details", &NativeAlgorithm::details).def("draw", &NativeAlgorithm::draw);
+      .def("details", &NativeAlgorithm::details).def("draw", &NativeAlgorithm::draw)
+      .def("draw_into", &NativeAlgorithm::draw_into);
   py::class_<Library>(m, "Library")
       .def(py::init<const py::str&>()).def_property_readonly("path", &Library::path)
       .def("optimizer", &Library::algorithm_state, py::keep_alive<0,1>())

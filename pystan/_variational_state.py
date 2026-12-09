@@ -7,6 +7,7 @@ import numpy as np
 
 from . import _checkpoint
 from ._optimizer_state import _check_model, _ExplicitSession
+from ._stream import allocate_draws
 from .fit import VI_COLUMNS, _Layout
 from .model import _int, _real, _seed
 
@@ -206,7 +207,16 @@ class VariationalSession(_ExplicitSession):
             self._native.step(n)
             return self.state
 
-    def result(self, draws=1000, *, seed=None, coords=None, dims=None):
+    def iter_states(self, n, *, block_size=100):
+        """Yield detached stochastic-ascent snapshots at completed block boundaries."""
+        n = _int(n, "n", 1)
+        size = _int(block_size, "block_size", 1)
+        while n:
+            count = min(n, size)
+            yield self.advance(count)
+            n -= count
+
+    def result(self, draws=1000, *, seed=None, coords=None, dims=None, draws_path=None):
         """Draw from the current approximation using a separate output RNG."""
         draws = _int(draws, "draws", 1, 2**31 - 2)
         with self._lock:
@@ -214,7 +224,8 @@ class VariationalSession(_ExplicitSession):
             meta = self._metadata_value
             seed = _seed(seed)
             layout, _ = _Layout.from_metadata(self._bound.metadata, VI_COLUMNS)
-            raw = self._native.draw(draws + 1, len(layout.columns), seed)
+            raw, marker = allocate_draws((draws + 1, 1, len(layout.columns)), draws_path)
+            self._native.draw_into(raw, 0, seed)
             fit = self._model._service_fit(
                 (
                     raw,
@@ -224,7 +235,7 @@ class VariationalSession(_ExplicitSession):
                     seed,
                     "",
                     None,
-                    None,
+                    marker,
                     None,
                     None,
                 ),

@@ -30,10 +30,12 @@ struct AlgorithmState {
   virtual void inspect(ps_state_info&, double*, double*, size_t) const = 0;
   virtual std::vector<uint8_t> checkpoint() const = 0;
   virtual std::vector<double> details() const { return {}; }
-  virtual void draw(uint32_t, double*, size_t, size_t) {
+  virtual void draw(uint32_t, double*, size_t, size_t, size_t) {
     throw std::runtime_error("This algorithm does not provide stateful draws");
   }
 };
+std::unique_ptr<AlgorithmState> make_sampler_static(Model&, const ps_options&,
+    const double*, size_t, const uint8_t*, size_t);
 std::unique_ptr<AlgorithmState> make_sampler_diag(Model&, const ps_options&,
     const double*, size_t, const uint8_t*, size_t);
 std::unique_ptr<AlgorithmState> make_sampler_unit(Model&, const ps_options&,

@@ -116,7 +116,7 @@ is separately checked for native sampling results in the ArviZ 0.x CI job.
 ### Explicit algorithm state (experimental)
 
 `StanModel.optimizer()` and `pystan.load_checkpoint()` extend the modern API.
-L-BFGS and BFGS have owned native minimizers, growable step counts and numerical
+L-BFGS, BFGS and Newton have owned native minimizers, growable step counts and numerical
 state checkpoints at completed iterations. This is not a legacy PyStan 2 or
 PyStan 3 API and not a checkpoint of `model.session()`. Existing inference
 method signatures and result archive schemas are unchanged.
@@ -124,12 +124,17 @@ method signatures and result archive schemas are unchanged.
 `StanModel.variational_session()` extends this lifecycle to meanfield/fullrank
 ADVI after eta adaptation, with caller-controlled stochastic-ascent budgets and
 independent snapshot draws. `StanModel.sampler()` provides single-chain NUTS
-with fixed or adaptive unit, diagonal or dense metrics and transition-boundary checkpoints.
+and static HMC with fixed or adaptive unit, diagonal or dense metrics and
+transition-boundary checkpoints. `StanModel.samplers()` owns synchronized
+collections of independent chains, with atomic checkpoints and serial or parallel
+blocks. `draws_path` and block iterators provide disk-backed explicit draws;
+`iter_states()` exposes completed optimizer/ADVI state snapshots.
 Neither is an exact checkpoint of the ordinary blocking inference service.
 Adaptive warmup is an explicit, fixed-length schedule (`num_warmup`, `warmup(n)`);
 posterior `advance(n)` is unbounded after adaptation. The warmup-only DataTree
 never labels warmup as posterior. Checkpoints retain the dual-averaging and
-metric-estimator state, effective window schedule and RNG. In-flight algorithm
+metric-estimator state, effective window schedule and RNG, plus the actual static
+HMC leapfrog count where applicable. In-flight algorithm
 checkpoints and extension of the warmup schedule are not supported. Actual
 native equality is checked separately in the real-Stan CI tests.
 The explicit APIs produce existing result classes; no new fit archive schema

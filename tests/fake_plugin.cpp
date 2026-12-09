@@ -216,7 +216,10 @@ struct FixtureState {
   // Synthetic adaptation for testing the transport only, not Stan math.
   size_t warmup = 0;
   int metric_kind = 0;
-  double stepsize = 0.1, metric = 1.0;
+  double stepsize = 0.1, metric = 1.0, int_time = 1;
+  int leapfrogs = 10;
+  bool is_sampler() const { return algorithm == 0 || algorithm == 9; }
+  bool is_vi() const { return algorithm == 5 || algorithm == 6; }
   explicit FixtureState(int a) : algorithm(a) {}
   double random() {
     rng = rng * 6364136223846793005ULL + 1;
@@ -227,6 +230,7 @@ struct FixtureState {
     e.u64(42); e.u64(algorithm); e.u64(iteration); e.u64(evaluations);
     e.real(x); e.real(memory); e.u64(rng); e.real(eta); e.real(scale);
     e.u64(warmup); e.u64(metric_kind); e.real(stepsize); e.real(metric);
+    if (algorithm == 9) { e.real(int_time); e.u64(leapfrogs); }
     return std::move(e.bytes);
   }
   void load(const uint8_t* bytes, size_t n) {
@@ -238,20 +242,29 @@ struct FixtureState {
     x = d.real(); memory = d.real(); rng = d.u64(); eta = d.real(); scale = d.real();
     if (d.u64() != warmup || d.u64() != static_cast<uint64_t>(metric_kind))
       throw std::invalid_argument("Fixture adaptation settings mismatch");
-    stepsize = d.real(); metric = d.real(); d.done();
+    stepsize = d.real(); metric = d.real();
+    if (algorithm == 9) {
+      if (d.real() != int_time) throw std::invalid_argument("Fixture integration time mismatch");
+      leapfrogs = static_cast<int>(d.count(2147483647));
+    }
+    d.done();
   }
 };
 }
 extern "C" void* ps_state_create(void*, const ps_options* o, const double* initial,
     size_t n, const uint8_t* bytes, size_t length, char* err, size_t cap) noexcept {
   try {
-    if (n != 1 || (o->algorithm != 0 && o->algorithm != 2 && o->algorithm != 3 && o->algorithm != 5 && o->algorithm != 6))
+    if (n != 1 || (o->algorithm != 0 && o->algorithm != 2 && o->algorithm != 3 && o->algorithm != 4 && o->algorithm != 5 && o->algorithm != 6 && o->algorithm != 9))
       throw std::invalid_argument("Fixture optimizer settings");
     auto state = std::make_unique<FixtureState>(o->algorithm);
-    if (o->algorithm == 0) {
+    if (state->is_sampler()) {
       state->warmup = o->warmup;
       state->metric_kind = o->metric;
       state->stepsize = o->stepsize;
+      if (o->algorithm == 9) {
+        state->int_time = o->int_time;
+        state->leapfrogs = std::max(1, static_cast<int>(o->int_time/o->stepsize));
+      }
       if (o->inverse_metric_json) {
         std::string json(o->inverse_metric_json);
         auto first = json.find_first_of("0123456789-", json.find(':'));
@@ -261,8 +274,8 @@ extern "C" void* ps_state_create(void*, const ps_options* o, const double* initi
     if (bytes) state->load(bytes, length);
     else {
       state->x = initial[0];
-      state->rng = o->seed;
-      if (o->algorithm >= 5) {
+      state->rng = o->seed + (state->is_sampler() ? static_cast<uint64_t>(o->chain-1)*100003 : 0);
+      if (state->is_vi()) {
         state->eta = o->eta;
         state->scale = o->algorithm == 5 ? 0.0 : 1.0;
         state->evaluations = 0;
@@ -278,7 +291,7 @@ extern "C" int ps_state_step(void* p, size_t n, char*, size_t) noexcept {
     ++s.iteration; ++s.evaluations;
     s.memory = 0.25*s.memory + 0.1*s.x;
     s.x -= 0.1*s.x + s.memory;
-    if (s.algorithm >= 5) {
+    if (s.is_vi()) {
       s.x += s.random() * s.eta;
       s.scale += s.random() * 0.01;
     }
@@ -309,11 +322,12 @@ extern "C" int ps_state_export(void* p, uint8_t* out, size_t n, size_t* needed,
 extern "C" int ps_state_details(void* p, double* out, size_t n, size_t* needed,
     char*, size_t) noexcept {
   auto& s = *static_cast<FixtureState*>(p);
-  *needed = s.algorithm >= 5 ? 5 : s.algorithm == 0 ? 3 : 0;
+  *needed = s.is_vi() ? 5 : s.algorithm == 9 ? 4 : s.algorithm == 0 ? 3 : 0;
   if (out) {
     if (n != *needed) return -1;
-    if (s.algorithm == 0) {
+    if (s.is_sampler()) {
       out[0] = 0.9; out[1] = s.stepsize; out[2] = s.metric;
+      if (s.algorithm == 9) out[3] = s.leapfrogs;
     }
     else if (n) {
       out[0] = s.eta; out[1] = s.scale; out[2] = s.x;
@@ -322,24 +336,34 @@ extern "C" int ps_state_details(void* p, double* out, size_t n, size_t* needed,
   }
   return 0;
 }
-extern "C" int ps_state_draw(void* p, uint32_t seed, double* out, size_t rows, size_t cols,
+extern "C" int ps_state_draw(void* p, uint32_t seed, double* out, size_t rows, size_t cols, size_t stride,
     char*, size_t) noexcept {
   auto& session = *static_cast<FixtureState*>(p);
-  if (session.algorithm == 0) {
-    if (cols != 8 || seed > 1 ||
+  if (session.is_sampler()) {
+    if (cols != (session.algorithm == 9 ? 6 : 8) || seed > 1 ||
         (seed == 0 && session.iteration < session.warmup) ||
         (seed == 1 && (session.iteration >= session.warmup || rows > session.warmup-session.iteration))) return -1;
     for (size_t r = 0; r < rows; ++r) {
       ++session.iteration;
-      session.x += session.random()-0.5;
+      session.x += (session.random()-0.5)*(session.algorithm == 9 ? session.leapfrogs : 1);
       out[r] = -session.x*session.x/2;
-      out[rows+r] = 0.9; out[2*rows+r] = session.stepsize;
-      out[3*rows+r] = 2; out[4*rows+r] = 3;
-      out[5*rows+r] = 0; out[6*rows+r] = session.random();
-      out[7*rows+r] = session.x;
+      out[stride+r] = 0.9; out[2*stride+r] = session.stepsize;
+      if (session.algorithm == 9) {
+        out[3*stride+r] = session.int_time; out[4*stride+r] = session.random();
+        out[5*stride+r] = session.x;
+      } else {
+        out[3*stride+r] = 2; out[4*stride+r] = 3;
+        out[5*stride+r] = 0; out[6*stride+r] = session.random();
+        out[7*stride+r] = session.x;
+      }
       if (seed == 1) {
         session.memory = 0.9*session.memory + 0.1*session.x;
         session.stepsize *= 0.99 + 0.02*session.random();
+        if (session.algorithm == 9) {
+          session.leapfrogs = std::max(1, static_cast<int>(session.int_time/session.stepsize));
+          // Simulate Stan finalizing epsilon without updating L.
+          if (session.iteration == session.warmup) session.stepsize *= 1.5;
+        }
         if (session.metric_kind != 1 && session.iteration % 5 == 0)
           session.metric = 1.0 + session.memory*session.memory;
       }
@@ -347,12 +371,12 @@ extern "C" int ps_state_draw(void* p, uint32_t seed, double* out, size_t rows, s
     return 0;
   }
   auto s = session;  // separate snapshot stream
-  if (s.algorithm < 5 || cols != 4 || rows < 2) return -1;
+  if (!s.is_vi() || cols != 4 || rows < 2) return -1;
   s.rng = seed;
   for (size_t r=0; r<rows; ++r) {
     double x = s.x + (r ? s.random() : 0);
-    out[r] = 0; out[rows+r] = r ? -x*x : 0;
-    out[2*rows+r] = r ? -x*x/2 : 0; out[3*rows+r] = x;
+    out[r] = 0; out[stride+r] = r ? -x*x : 0;
+    out[2*stride+r] = r ? -x*x/2 : 0; out[3*stride+r] = x;
   }
   return 0;
 }

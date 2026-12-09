@@ -969,3 +969,39 @@ CMake/Ninja still build the Python extension.
   dynamic extension of the adaptation schedule, static-HMC or Newton
   explicit states, multichain checkpoint containers, or ordinary-service
   checkpointing. No new required dependencies.
+
+## Explicit static HMC, Newton and multichain collections
+
+- Native ABI 21: explicit static HMC uses the upstream sampler with all three
+  metrics and fixed/adaptive tuning. Its checkpoint retains the actual
+  independent leapfrog count, not a reconstruction from nominal epsilon.
+  Explicit Newton invokes Stan's `newton_step` and records its accepted
+  gradient through the existing overlay. Its convergence tolerance is an
+  absolute proportional-objective change; no gradient reevaluation on restore.
+- Compiled the pybind11 bridge using locally available headers (3.0.1) and
+  exercised the synthetic native plugin. Added 25 Python bridge cases for
+  static HMC, Newton, serial/parallel synchronized chains, strided shared
+  memory maps, separate-process checkpoint recovery, block iteration and
+  failed-output protection. The actual static field access and Newton wrapper
+  were also compiled and exercised with small stand-ins under GCC and Clang
+  (two additional cases). These are not real Stan numerical equivalence tests.
+- Reduced non-native regression reported **333 passed, 39 skipped, 129
+  deselected in 31.32 s**. The command wrapper timed out after the pytest
+  summary was written; a clean process exit was not confirmed. Command:
+  `python -m pytest -q -m 'not native' --ignore=tests/test_linux_build.py
+  -k 'not test_single_model_make_graph'`. 121 real-Stan cases and eight slow
+  Make cases were deselected; the Linux build test module was excluded.
+  Ruff 0.17.6 lint/format and Git diff checks passed.
+- Ten new real-Stan test cases cover static HMC fixed/adaptive checkpoint
+  equality for all metrics, Newton with/without Jacobian adjustment, and
+  synchronized NUTS/static-HMC collections with direct disk-backed blocks.
+  Native source compilation and numerical equivalence are pending CI; the
+  pinned Stan/Math source tree was unavailable locally. No new required
+  dependencies; fit archive schema 5 is unchanged.
+- Explicit single-chain and collection blocks can be written to new `.npy`
+  files. Iterators expose completed block/step boundaries, not in-flight
+  service callbacks. ADVI snapshot output is disk-backed; eta adaptation
+  itself is not checkpointable. Explicit Pathfinder, mid-step checkpoints,
+  live explicit-session notebook controls and recovery of valid sub-blocks
+  after a failure remain outside this update. A failed sampler block requires
+  restoring a prior checkpoint.
