@@ -26,6 +26,8 @@ std::unique_ptr<ps::AlgorithmState> ps::make_sampler_unit(Model& model, const ps
   validate_sampler_state(o, n);
   if (o.inverse_metric_json) throw std::invalid_argument("Unit metric cannot be customized");
   Eigen::VectorXd metric = Eigen::VectorXd::Ones(n);
-  return std::make_unique<SamplerState<stan::mcmc::unit_e_nuts<Model, stan::rng_t>, 1>>(
+  if (o.adapt) return std::make_unique<SamplerState<stan::mcmc::adapt_unit_e_nuts<Model, stan::rng_t>, 1, true>>(
+      model, o, std::move(metric), x, n, bytes, length);
+  return std::make_unique<SamplerState<stan::mcmc::unit_e_nuts<Model, stan::rng_t>, 1, false>>(
       model, o, std::move(metric), x, n, bytes, length);
 }

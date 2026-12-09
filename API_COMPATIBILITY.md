@@ -124,8 +124,13 @@ method signatures and result archive schemas are unchanged.
 `StanModel.variational_session()` extends this lifecycle to meanfield/fullrank
 ADVI after eta adaptation, with caller-controlled stochastic-ascent budgets and
 independent snapshot draws. `StanModel.sampler()` provides single-chain NUTS
-with fixed unit, diagonal or dense metrics and transition-boundary checkpoints.
+with fixed or adaptive unit, diagonal or dense metrics and transition-boundary checkpoints.
 Neither is an exact checkpoint of the ordinary blocking inference service.
-Adaptive warmup and in-flight algorithm checkpoints are not yet supported.
+Adaptive warmup is an explicit, fixed-length schedule (`num_warmup`, `warmup(n)`);
+posterior `advance(n)` is unbounded after adaptation. The warmup-only DataTree
+never labels warmup as posterior. Checkpoints retain the dual-averaging and
+metric-estimator state, effective window schedule and RNG. In-flight algorithm
+checkpoints and extension of the warmup schedule are not supported. Actual
+native equality is checked separately in the real-Stan CI tests.
 The explicit APIs produce existing result classes; no new fit archive schema
 or mandatory Python dependency is needed.

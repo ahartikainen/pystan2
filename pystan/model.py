@@ -1475,7 +1475,7 @@ class StanModel:
         return VariationalSession(self, data, **kwargs)
 
     def sampler(self, data=None, **kwargs):
-        """Create a single explicit fixed-tuning NUTS chain; no warmup adaptation."""
+        """Create an explicit NUTS chain, optionally with checkpointable adaptive warmup."""
         from ._sampler_state import SamplerSession
 
         return SamplerSession(self, data, **kwargs)

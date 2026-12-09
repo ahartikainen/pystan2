@@ -29,6 +29,8 @@ std::unique_ptr<ps::AlgorithmState> ps::make_sampler_diag(Model& model, const ps
   Logger logger;
   auto metric = stan::services::util::read_diag_inv_metric(*ctx, n, logger);
   stan::services::util::validate_diag_inv_metric(metric, logger);
-  return std::make_unique<SamplerState<stan::mcmc::diag_e_nuts<Model, stan::rng_t>, 0>>(
+  if (o.adapt) return std::make_unique<SamplerState<stan::mcmc::adapt_diag_e_nuts<Model, stan::rng_t>, 0, true>>(
+      model, o, std::move(metric), x, n, bytes, length);
+  return std::make_unique<SamplerState<stan::mcmc::diag_e_nuts<Model, stan::rng_t>, 0, false>>(
       model, o, std::move(metric), x, n, bytes, length);
 }

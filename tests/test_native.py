@@ -1250,3 +1250,114 @@ def test_native_explicit_sampler_checkpoint(tmp_path, metric, split):
         assert restored._native.checkpoint() == expected
         actual = np.concatenate([first.draws(), second.draws()]) if split else second.draws()
         np.testing.assert_array_equal(actual, fit.draws())
+
+
+@pytest.mark.parametrize("metric", ["diag_e", "unit_e", "dense_e"])
+@pytest.mark.parametrize("warmup", [10, 30, 40, 100])
+def test_native_adaptive_nuts_checkpoint(tmp_path, metric, warmup):
+    """Check every critical window boundary and compare the ordinary service."""
+    import xarray as xr
+
+    code = """parameters { vector[2] x; }
+    model { x[1] ~ normal(0, 0.5); x[2] ~ normal(0.7*x[1], 2); }
+    generated quantities { real y = normal_rng(x[1], 1); }"""
+    model = StanModel(model_code=code, build_jobs=2, services="all")
+    initial = {"x": [0.1, -0.2]}
+    # 10 tests Stan's no-metric-estimation case, 30 the shortened/default
+    # schedule, 40 the window boundaries at 10 and 35, and 100 the final
+    # stretched window with nominal size larger than the total warmup.
+    buffers = (75, 50, 25) if warmup < 40 else (5, 5, 5) if warmup == 40 else (0, 0, 60)
+    opts = dict(
+        initial=initial,
+        seed=42,
+        chain_id=3,
+        metric=metric,
+        stepsize=0.2,
+        stepsize_jitter=0.1,
+        num_warmup=warmup,
+        adapt_init_buffer=buffers[0],
+        adapt_term_buffer=buffers[1],
+        adapt_window=buffers[2],
+    )
+    with model.sampler(**opts) as baseline:
+        warm = baseline.warmup()
+        tuning = baseline.state
+        fit = baseline.advance(8)
+        state = baseline._native.checkpoint()
+    splits = {0, 1, warmup - 1, warmup, warmup + 3}
+    if warmup == 40:
+        splits.update([5, 9, 10, 11, 34, 35, 36])
+    if warmup == 100:
+        splits.update([59, 60, 61])
+    for split in sorted(splits):
+        path = tmp_path / f"state-{split}.zip"
+        with model.sampler(**opts) as partial:
+            count = min(split, warmup)
+            before = partial.warmup(count) if count else None
+            posterior1 = partial.advance(split - warmup) if split > warmup else None
+            saved = partial._native.checkpoint()
+            partial.save(path)
+        with model.load_checkpoint(path) as restored:
+            assert restored._native.checkpoint() == saved
+            after = restored.warmup() if split < warmup else None
+            assert restored.state.step_size == tuning.step_size
+            np.testing.assert_array_equal(restored.state.inverse_metric, tuning.inverse_metric)
+            posterior2 = restored.advance(8 - max(split - warmup, 0))
+            assert restored._native.checkpoint() == state
+            for name in warm.children:
+                pieces = [b[name].to_dataset() for b in (before, after) if b is not None]
+                combined = xr.concat(pieces, dim="draw")
+                xr.testing.assert_identical(combined, warm[name].to_dataset())
+            draws = posterior2.draws()
+            if posterior1 is not None:
+                draws = np.concatenate([posterior1.draws(), draws], axis=0)
+            np.testing.assert_array_equal(draws, fit.draws())
+    # Zero init radius avoids RNG consumption by the ordinary service's
+    # random initialization. Generated quantities are saved in both runs.
+    ordinary = model.sample(
+        chains=1,
+        chain_ids=[3],
+        seed=42,
+        inits=initial,
+        init_radius=0,
+        iter_warmup=warmup,
+        iter_sampling=8,
+        save_warmup=True,
+        metric=metric,
+        step_size=0.2,
+        control={
+            "stepsize_jitter": 0.1,
+            "adapt_init_buffer": buffers[0],
+            "adapt_term_buffer": buffers[1],
+            "adapt_window": buffers[2],
+        },
+    )
+    np.testing.assert_array_equal(ordinary.draws(), fit.draws())
+    ordinary_tree = ordinary.to_datatree(log_likelihood=False)
+    for name in warm.children:
+        for var in warm[name].data_vars:
+            np.testing.assert_array_equal(warm[name][var], ordinary_tree[name][var])
+    np.testing.assert_array_equal(ordinary.step_size, fit.step_size)
+    np.testing.assert_array_equal(ordinary.inverse_metric, fit.inverse_metric)
+    if metric == "diag_e" and warmup == 40:
+        import subprocess
+        import sys
+
+        from pystan._checkpoint import read_checkpoint
+
+        # Reload a real model in a new interpreter, reusing the exact binary.
+        output = tmp_path / "cross-process.zip"
+        script = """
+import sys
+from pystan import StanModel
+model = StanModel(model_code=sys.argv[1], build_jobs=2, services='all')
+with model.load_checkpoint(sys.argv[2]) as session:
+    session.warmup()
+    session.advance(8)
+    session.save(sys.argv[3])
+"""
+        subprocess.run(
+            [sys.executable, "-c", script, code, str(tmp_path / "state-9.zip"), str(output)],
+            check=True,
+        )
+        assert read_checkpoint(output)[1] == state

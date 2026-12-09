@@ -213,6 +213,10 @@ struct FixtureState {
   int algorithm;
   uint64_t rng = 1;
   double eta = 0.1, scale = 0.0;
+  // Synthetic adaptation for testing the transport only, not Stan math.
+  size_t warmup = 0;
+  int metric_kind = 0;
+  double stepsize = 0.1, metric = 1.0;
   explicit FixtureState(int a) : algorithm(a) {}
   double random() {
     rng = rng * 6364136223846793005ULL + 1;
@@ -222,6 +226,7 @@ struct FixtureState {
     ps_state::Encoder e;
     e.u64(42); e.u64(algorithm); e.u64(iteration); e.u64(evaluations);
     e.real(x); e.real(memory); e.u64(rng); e.real(eta); e.real(scale);
+    e.u64(warmup); e.u64(metric_kind); e.real(stepsize); e.real(metric);
     return std::move(e.bytes);
   }
   void load(const uint8_t* bytes, size_t n) {
@@ -230,7 +235,10 @@ struct FixtureState {
       throw std::invalid_argument("Fixture checkpoint schema mismatch");
     iteration = d.count(10000000);
     evaluations = d.count(10000000);
-    x = d.real(); memory = d.real(); rng = d.u64(); eta = d.real(); scale = d.real(); d.done();
+    x = d.real(); memory = d.real(); rng = d.u64(); eta = d.real(); scale = d.real();
+    if (d.u64() != warmup || d.u64() != static_cast<uint64_t>(metric_kind))
+      throw std::invalid_argument("Fixture adaptation settings mismatch");
+    stepsize = d.real(); metric = d.real(); d.done();
   }
 };
 }
@@ -240,6 +248,16 @@ extern "C" void* ps_state_create(void*, const ps_options* o, const double* initi
     if (n != 1 || (o->algorithm != 0 && o->algorithm != 2 && o->algorithm != 3 && o->algorithm != 5 && o->algorithm != 6))
       throw std::invalid_argument("Fixture optimizer settings");
     auto state = std::make_unique<FixtureState>(o->algorithm);
+    if (o->algorithm == 0) {
+      state->warmup = o->warmup;
+      state->metric_kind = o->metric;
+      state->stepsize = o->stepsize;
+      if (o->inverse_metric_json) {
+        std::string json(o->inverse_metric_json);
+        auto first = json.find_first_of("0123456789-", json.find(':'));
+        if (first != std::string::npos) state->metric = std::stod(json.substr(first));
+      }
+    }
     if (bytes) state->load(bytes, length);
     else {
       state->x = initial[0];
@@ -291,10 +309,12 @@ extern "C" int ps_state_export(void* p, uint8_t* out, size_t n, size_t* needed,
 extern "C" int ps_state_details(void* p, double* out, size_t n, size_t* needed,
     char*, size_t) noexcept {
   auto& s = *static_cast<FixtureState*>(p);
-  *needed = s.algorithm >= 5 ? 5 : s.algorithm == 0 ? 1 : 0;
+  *needed = s.algorithm >= 5 ? 5 : s.algorithm == 0 ? 3 : 0;
   if (out) {
     if (n != *needed) return -1;
-    if (s.algorithm == 0) out[0] = 0.9;
+    if (s.algorithm == 0) {
+      out[0] = 0.9; out[1] = s.stepsize; out[2] = s.metric;
+    }
     else if (n) {
       out[0] = s.eta; out[1] = s.scale; out[2] = s.x;
       out[3] = std::abs(s.memory); out[4] = s.scale*s.scale;
@@ -306,15 +326,23 @@ extern "C" int ps_state_draw(void* p, uint32_t seed, double* out, size_t rows, s
     char*, size_t) noexcept {
   auto& session = *static_cast<FixtureState*>(p);
   if (session.algorithm == 0) {
-    if (cols != 8) return -1;
+    if (cols != 8 || seed > 1 ||
+        (seed == 0 && session.iteration < session.warmup) ||
+        (seed == 1 && (session.iteration >= session.warmup || rows > session.warmup-session.iteration))) return -1;
     for (size_t r = 0; r < rows; ++r) {
       ++session.iteration;
       session.x += session.random()-0.5;
       out[r] = -session.x*session.x/2;
-      out[rows+r] = 0.9; out[2*rows+r] = 0.1;
+      out[rows+r] = 0.9; out[2*rows+r] = session.stepsize;
       out[3*rows+r] = 2; out[4*rows+r] = 3;
       out[5*rows+r] = 0; out[6*rows+r] = session.random();
       out[7*rows+r] = session.x;
+      if (seed == 1) {
+        session.memory = 0.9*session.memory + 0.1*session.x;
+        session.stepsize *= 0.99 + 0.02*session.random();
+        if (session.metric_kind != 1 && session.iteration % 5 == 0)
+          session.metric = 1.0 + session.memory*session.memory;
+      }
     }
     return 0;
   }

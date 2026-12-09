@@ -453,7 +453,7 @@ and ordinary streamed histories. The new explicit optimizer is independent of
 that API and currently does not stream internal histories or allow restoring
 inside a line search.
 
-## Explicit variational state and fixed-tuning NUTS
+## Explicit variational state and NUTS
 
 `variational_session()` owns Stan's variational family, gradient and squared
 gradient accumulator, current eta, iteration count and the entire training RNG.
@@ -478,9 +478,9 @@ is supported after eta adaptation, not partway through it. The meanfield scale
 is log standard deviation; fullrank scale is the lower covariance factor.
 `state.covariance()` constructs the covariance on demand.
 
-`sampler()` owns a single NUTS chain with fixed tuning. To obtain useful tuning,
-first run ordinary adapted sampling. Then start a new chain with that tuning
-and a suitable starting position:
+`sampler()` owns a single explicit NUTS chain. With `num_warmup=0` (the
+backward-compatible default), it uses fixed tuning. You may first obtain
+suitable tuning from ordinary adapted sampling, then start a new chain:
 
 ```python
 tuned = model.sample(data, chains=1, iter_warmup=1000, iter_sampling=100)
@@ -508,12 +508,61 @@ statistics. Save the blocks separately. They are **not independent chains**;
 concatenate compatible blocks along draw with consecutive coordinates, not
 along chain. The checkpoint does not contain previous output blocks.
 
+### Checkpoint during adaptive warmup
+
+With `num_warmup > 0`, the explicit session uses the corresponding upstream
+adaptive unit, diagonal or dense NUTS sampler. It performs native step-size
+initialization once at creation. `warmup(n)` writes a block of adaptive
+transitions; `warmup()` finishes the remaining schedule. After the final
+warmup transition the native adapter finalizes the step size and disengages.
+`advance(n)` then returns posterior draws. Neither call crosses the phase
+boundary, and an invalid phase/budget request does not advance the RNG.
+
+```python
+with model.sampler(data, num_warmup=1000, metric="dense_e", seed=42) as sampler:
+    first = sampler.warmup(300)
+    print(sampler.state.warmup_remaining)
+    sampler.save("warmup-state.zip")
+
+with model.load_checkpoint("warmup-state.zip") as sampler:
+    second = sampler.warmup()
+    fit = sampler.advance(2000)
+    sampler.save("sampling-state.zip")
+```
+
+The native codec retains dual-averaging's counter, moving averages and mu,
+the effective Stan adaptation schedule and current window, plus the Welford
+count, mean and second-moment vector/matrix. The original hyperparameters,
+initial inverse metric and total warmup length are checked against the
+checkpoint. The current inverse metric and unjittered step size are retained
+at full native precision. The numerical runtime must remain compatible.
+
+The warmup schedule is fixed when the session is created; extending it would
+change the adaptation windows. Posterior draws have an extensible budget.
+Warmup always writes transformed parameters and generated quantities, and
+therefore consumes RNG for generated quantities at each saved transition.
+An uninterrupted explicit session is the reference for checkpoint equality;
+an ordinary service with different initialization or `save_warmup=False`
+can follow a different RNG trajectory.
+
+Warmup returns a DataTree containing `warmup_posterior` and
+`warmup_sample_stats`, not a posterior fit. Draw coordinates are absolute
+zero-based warmup transition indices, so concatenate compatible blocks along
+`draw`. Save warmup blocks separately, for example with `first.to_netcdf()`
+or `first.to_zarr()`; they are xarray trees, not versioned PyStan fit archives.
+`sampler.state` reports `num_warmup`, `warmup_completed`, `warmup_remaining`,
+`adapting` and `sampling_iteration`, and exposes the current native inverse
+metric and nominal step size. Posterior blocks carry the final tuning.
+
 These APIs are experimental. Checkpoints require the exact compiled model
 binary, compatible runtime, original settings and trusted input, as described
 above. Cross-process continuation has been tested with a synthetic native
 plugin; real Stan numerical equivalence is a separate CI requirement. Current
 explicit state is single-threaded, and does not provide in-flight cancellation,
-ordinary service history callbacks, adaptive warmup, Newton state, or
+ordinary service history callbacks, Newton state, or
 checkpoints inside a line search, eta adaptation or a NUTS transition. Use
 ordinary inference services for those existing features that do not require
-explicit checkpoints.
+explicit checkpoints. The adaptive warmup implementation changes the private
+sampler state payload to version 2 and native ABI to 20. Earlier checkpoints
+remain usable only with their exact older compiled model and compatible
+PyStan extension; do not expect to restore them after a rebuild.

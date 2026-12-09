@@ -12,7 +12,7 @@
 #endif
 
 // No C++ ownership, STL objects, exceptions, or Python objects cross this ABI.
-#define PS_ABI_VERSION 19
+#define PS_ABI_VERSION 20
 // Optional per-chain profiling; owned by the caller for the duration of ps_run.
 struct ps_profile {
   double construction_seconds, service_seconds, initialization_seconds, warmup_seconds,
@@ -108,6 +108,8 @@ PS_EXPORT int ps_state_inspect(void*, ps_state_info*, double*, double*, size_t,
                                char*, size_t) noexcept;
 PS_EXPORT int ps_state_export(void*, uint8_t*, size_t, size_t*, char*, size_t) noexcept;
 PS_EXPORT int ps_state_details(void*, double*, size_t, size_t*, char*, size_t) noexcept;
+// ADVI uses the second argument as snapshot seed; NUTS uses phase 0 (posterior)
+// or 1 (warmup). The phase is checked before any transition is executed.
 PS_EXPORT int ps_state_draw(void*, uint32_t, double*, size_t, size_t, char*, size_t) noexcept;
 PS_EXPORT int ps_run(void*, const char*, const ps_options*, double*, size_t,
                      size_t, size_t, const size_t*, ps_cancel_fn, void*, ps_progress_fn, void*, char*, size_t) noexcept;

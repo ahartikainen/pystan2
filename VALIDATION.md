@@ -926,3 +926,46 @@ CMake/Ninja still build the Python extension.
   promised. Newton, adaptive warmup, in-flight line search/eta adaptation/NUTS
   transitions and automatic history retention are not supported by this
   explicit-state API. Failed or nonfinite states cannot be checkpointed.
+
+## Adaptive NUTS warmup checkpoints (2026-12-09)
+
+- Private native ABI **20**, fit archive schema **5**, checkpoint envelope
+  schema **1**, native sampler payload version **2**. All compiled libraries
+  must be rebuilt. Older checkpoints require the exact older binary and
+  extension; checkpoint compatibility across a rebuild is not promised.
+- The explicit sampler can own Stan's adaptive unit, diagonal or dense
+  NUTS object and its actual adaptation machinery. The warmup schedule is
+  fixed at creation; posterior budgets remain extendable. All transitions
+  emit transformed parameters and generated quantities, including warmup.
+  Warmup blocks are separate DataTrees, never ordinary posterior fits.
+- Checkpoints retain the current nominal step size, inverse metric, dual
+  averaging, effective adaptation windows and Welford accumulator state.
+  The codec uses standard C++ pointers to protected members formed inside
+  derived-class contexts; no raw C++ object serialization, unsafe cast,
+  or alterations to adaptation equations. Fixed-tuning samplers do not
+  instantiate unused covariance estimators. Nonfinite states fail closed.
+- The local bridge compiled with GCC and available pybind11 **3.0.1**,
+  rather than pinned 3.1.0. Final focused checkpoint/codec suite:
+  **53 passed**. Synthetic native plugin tests verify all metric layouts,
+  split/restore continuity, warmup boundaries, evolving tuning, changed
+  schedule rejection, separate-process restoration and output separation.
+  The actual adaptation codec compiled under GCC and Clang against
+  synthetic protected-state fixtures, with 82 boundary cases per compiler
+  (41 each for vector and matrix accumulators) and corrupt payload checks.
+  These fixtures are not real Stan adaptation algorithms.
+- Final reduced non-native regression: **306 passed, 39 skipped, 119
+  deselected** (26.68 s). Ran with `-m 'not native' --ignore=tests/test_linux_build.py
+  -k 'not test_single_model_make_graph'`. The deselected count comprises 111
+  real-Stan cases and eight slow Make cases; ignored Linux-build tests are
+  not in this count. Ruff 0.17.6 lint and formatting passed.
+- Added twelve real-Stan CI parametrizations (three metrics and four
+  warmup schedules), comparing split/restore at initial, window,
+  warmup-end and posterior boundaries, generated quantities, ordinary
+  service equivalence with zero initialization radius, and one fresh
+  interpreter restore. The pinned Stan/Math tree could not be downloaded
+  locally (DNS unavailable); actual native compilation, numerical
+  equivalence, Windows and storage validation remain pending.
+- Explicit single-chain state only. No mid-transition checkpoints,
+  dynamic extension of the adaptation schedule, static-HMC or Newton
+  explicit states, multichain checkpoint containers, or ordinary-service
+  checkpointing. No new required dependencies.

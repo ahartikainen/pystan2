@@ -562,6 +562,9 @@ class Library {
     if (o.algorithm == 0) {
       PS_STATE_FIELD(metric); PS_STATE_FIELD(chain); PS_STATE_FIELD(stepsize);
       PS_STATE_FIELD(jitter); PS_STATE_FIELD(max_depth);
+      PS_STATE_FIELD(warmup); PS_STATE_FIELD(adapt);
+      PS_STATE_FIELD(delta); PS_STATE_FIELD(gamma); PS_STATE_FIELD(kappa); PS_STATE_FIELD(t0);
+      PS_STATE_FIELD(init_buffer); PS_STATE_FIELD(term_buffer); PS_STATE_FIELD(window);
       if (!settings["inverse_metric_json"].is_none()) {
         metric_json = settings["inverse_metric_json"].cast<std::string>();
         o.inverse_metric_json = metric_json.c_str();

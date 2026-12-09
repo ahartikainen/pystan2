@@ -1,10 +1,12 @@
-// GPL-3.0-only. Explicit fixed-tuning NUTS at complete transition boundaries.
+// GPL-3.0-only. Explicit NUTS with fixed or adaptive tuning at complete transition boundaries.
 #pragma once
 #include "service_common.hpp"
 #include "state_codec.hpp"
+#include "adaptation_state.hpp"
 #include "rng_state.hpp"
 #include <stan/services/util/create_rng.hpp>
 #include <stan/services/util/mcmc_writer.hpp>
+#include <stan/services/util/inv_metric.hpp>
 #include <stan/model/gradient.hpp>
 #include <stan/mcmc/sample.hpp>
 #include <algorithm>
@@ -15,7 +17,13 @@ inline void validate_sampler_state(const ps_options& o, size_t n) {
   if (!n || n > ps_state::max_bytes / 64 || o.chain == 0 || o.algorithm != 0 ||
       o.metric < 0 || o.metric > 2 || !std::isfinite(o.stepsize) || o.stepsize <= 0 ||
       !std::isfinite(o.jitter) || o.jitter < 0 || o.jitter >= 1 ||
-      o.max_depth < 1 || o.max_depth > 30 ||
+      o.max_depth < 1 || o.max_depth > 30 || o.warmup < 0 || o.warmup > (1 << 29) ||
+      o.adapt != (o.warmup > 0) ||
+      (o.adapt && (o.stepsize > 1e7 || !std::isfinite(o.delta) || o.delta <= 0 || o.delta >= 1 ||
+        !std::isfinite(o.gamma) || o.gamma <= 0 || !std::isfinite(o.kappa) ||
+        o.kappa <= 0 || o.kappa > 1 || !std::isfinite(o.t0) || o.t0 <= 0 ||
+        o.init_buffer > (1u << 29) || o.term_buffer > (1u << 29) ||
+        o.window == 0 || o.window > (1u << 29))) ||
       (o.metric == 2 && n > ps_state::max_bytes / 32 / n))
     throw std::invalid_argument("Invalid explicit NUTS settings or dimension");
 }
@@ -38,16 +46,19 @@ class StateDrawWriter final : public Writer {
     if (index_ != rows_) throw std::runtime_error("Incomplete NUTS draw block");
   }
 };
-template<class Sampler, int MetricKind> class SamplerState final : public AlgorithmState {
+template<class Sampler, int MetricKind, bool Adaptive> class SamplerState final : public AlgorithmState {
   using Metric = std::conditional_t<MetricKind == 2, Eigen::MatrixXd, Eigen::VectorXd>;
   Model& model_;
   size_t n_;
   uint32_t seed_, chain_;
   double stepsize_, jitter_;
   int depth_;
-  Metric metric_;
+  size_t warmup_;
+  double delta_, gamma_, kappa_, t0_;
+  uint32_t init_buffer_, term_buffer_, window_;
+  Metric initial_metric_;
   stan::rng_t rng_;
-  Sampler sampler_;
+  mutable Sampler sampler_;
   stan::mcmc::sample current_;
   Logger logger_;
   size_t iteration_ = 0;
@@ -56,9 +67,56 @@ template<class Sampler, int MetricKind> class SamplerState final : public Algori
     if (poisoned_) throw std::runtime_error("NUTS state failed during a transition");
   }
   void settings(ps_state::Encoder& e) const {
-    e.u64(0x50595354414e4d43ULL); e.u64(1); e.u64(n_); e.u64(MetricKind);
+    e.u64(0x50595354414e4d43ULL); e.u64(2); e.u64(n_); e.u64(MetricKind);
     e.u64(seed_); e.u64(chain_); e.real(stepsize_); e.real(jitter_); e.u64(depth_);
-    e.vector(metric_);
+    e.vector(initial_metric_);
+    e.u64(warmup_); e.real(delta_); e.real(gamma_); e.real(kappa_); e.real(t0_);
+    e.u64(init_buffer_); e.u64(term_buffer_); e.u64(window_);
+  }
+  void save_adaptation(ps_state::Encoder& e) const {
+    const double epsilon = sampler_.get_nominal_stepsize();
+    if (!(epsilon > 0) || !std::isfinite(epsilon)) throw std::runtime_error("Nonfinite or nonpositive step size");
+    e.real(epsilon);
+    e.vector(sampler_.z().inv_e_metric_);
+    if constexpr (Adaptive) {
+      ps_state::DualAveragingAccess::save(e, sampler_.get_stepsize_adaptation());
+      if constexpr (MetricKind == 0) {
+        ps_state::MetricAdaptationAccess<stan::mcmc::var_adaptation>::save(e, sampler_.get_var_adaptation());
+      } else if constexpr (MetricKind == 2) {
+        ps_state::MetricAdaptationAccess<stan::mcmc::covar_adaptation>::save(e, sampler_.get_covar_adaptation());
+      }
+    }
+  }
+  void restore_adaptation(ps_state::Decoder& d) {
+    const double epsilon = d.real();
+    if (epsilon <= 0) throw std::invalid_argument("Invalid checkpoint nominal step size");
+    auto& metric = sampler_.z().inv_e_metric_;
+    const size_t count = static_cast<size_t>(metric.size());
+    if (d.count(count) != count || count > d.remaining / 8)
+      throw std::invalid_argument("Wrong checkpoint inverse metric shape");
+    for (size_t i = 0; i < count; ++i) metric.data()[i] = d.real();
+    if constexpr (MetricKind == 0) {
+      stan::services::util::validate_diag_inv_metric(metric, logger_);
+    } else if constexpr (MetricKind == 2) {
+      stan::services::util::validate_dense_inv_metric(metric, logger_);
+    } else if (!(metric.array() == 1).all()) {
+      throw std::invalid_argument("Invalid unit metric in checkpoint");
+    }
+    if (!warmup_ && (epsilon != stepsize_ || !(metric.array() == initial_metric_.array()).all()))
+      throw std::invalid_argument("Fixed sampler tuning differs from settings");
+    sampler_.set_nominal_stepsize(epsilon);
+    if constexpr (Adaptive) {
+      const size_t completed = (std::min)(iteration_, warmup_);
+      ps_state::DualAveragingAccess::restore(d, sampler_.get_stepsize_adaptation(), completed);
+      if constexpr (MetricKind == 0) {
+        ps_state::MetricAdaptationAccess<stan::mcmc::var_adaptation>::restore(d, sampler_.get_var_adaptation(), completed);
+      } else if constexpr (MetricKind == 2) {
+        ps_state::MetricAdaptationAccess<stan::mcmc::covar_adaptation>::restore(d, sampler_.get_covar_adaptation(), completed);
+      }
+      // Do not call disengage_adaptation on restore: that would recompute the
+      // nominal epsilon from x_bar. The new sampler is disengaged by default.
+      if (iteration_ < warmup_) sampler_.engage_adaptation();
+    }
   }
   void restore(const uint8_t* bytes, size_t length) {
     ps_state::Encoder expected;
@@ -73,6 +131,7 @@ template<class Sampler, int MetricKind> class SamplerState final : public Algori
     d.vector(point, n_);
     if (accept < 0 || accept > 1) throw std::invalid_argument("Invalid NUTS acceptance statistic");
     current_ = stan::mcmc::sample(point, lp, accept);
+    restore_adaptation(d);
     ps_state::restore_rng(d, rng_);
     d.done();
   }
@@ -80,13 +139,26 @@ template<class Sampler, int MetricKind> class SamplerState final : public Algori
   SamplerState(Model& model, const ps_options& o, Metric metric, const double* initial,
                size_t n, const uint8_t* bytes, size_t length)
       : model_(model), n_(n), seed_(o.seed), chain_(o.chain), stepsize_(o.stepsize),
-        jitter_(o.jitter), depth_(o.max_depth), metric_(std::move(metric)),
+        jitter_(o.jitter), depth_(o.max_depth), warmup_(o.warmup),
+        delta_(o.delta), gamma_(o.gamma), kappa_(o.kappa), t0_(o.t0),
+        init_buffer_(o.init_buffer), term_buffer_(o.term_buffer), window_(o.window),
+        initial_metric_(std::move(metric)),
         rng_(stan::services::util::create_rng(seed_, chain_)), sampler_(model_, rng_),
         current_(Eigen::VectorXd(Eigen::VectorXd::Zero(n)), 0, 0) {
-    if constexpr (MetricKind != 1) sampler_.set_metric(metric_);
+    if constexpr (MetricKind != 1) sampler_.set_metric(initial_metric_);
     sampler_.set_nominal_stepsize(stepsize_);
     sampler_.set_stepsize_jitter(jitter_);
     sampler_.set_max_depth(depth_);
+    if constexpr (Adaptive) {
+      auto& adaptation = sampler_.get_stepsize_adaptation();
+      adaptation.set_mu(std::log(10 * stepsize_));
+      adaptation.set_delta(delta_);
+      adaptation.set_gamma(gamma_);
+      adaptation.set_kappa(kappa_);
+      adaptation.set_t0(t0_);
+      if constexpr (MetricKind != 1)
+        sampler_.set_window_params(static_cast<unsigned int>(warmup_), init_buffer_, term_buffer_, window_, logger_);
+    }
     if (bytes) restore(bytes, length);
     else {
       if (!initial || length) throw std::invalid_argument("Missing initial NUTS position");
@@ -96,6 +168,13 @@ template<class Sampler, int MetricKind> class SamplerState final : public Algori
       stan::model::gradient(model_, point, lp, gradient, logger_);
       if (!std::isfinite(lp) || !gradient.allFinite()) throw std::invalid_argument("Invalid initial NUTS density");
       current_ = stan::mcmc::sample(point, lp, 0);
+      if constexpr (Adaptive) {
+        sampler_.engage_adaptation();
+        sampler_.seed(point);
+        sampler_.init_stepsize(logger_);
+        if (!(sampler_.get_nominal_stepsize() > 0) || !std::isfinite(sampler_.get_nominal_stepsize()))
+          throw std::runtime_error("Invalid initialized step size");
+      }
     }
   }
   void step(size_t) override { throw std::runtime_error("NUTS advance returns a draw block"); }
@@ -106,19 +185,30 @@ template<class Sampler, int MetricKind> class SamplerState final : public Algori
     std::copy_n(current_.cont_params().data(), n_, x);
     std::fill_n(g, n_, std::numeric_limits<double>::quiet_NaN());
   }
-  std::vector<double> details() const override { require_valid(); return {current_.accept_stat()}; }
+  std::vector<double> details() const override {
+    require_valid();
+    std::vector<double> values{current_.accept_stat(), sampler_.get_nominal_stepsize()};
+    const auto& metric = sampler_.z().inv_e_metric_;
+    values.insert(values.end(), metric.data(), metric.data()+metric.size());
+    return values;
+  }
   std::vector<uint8_t> checkpoint() const override {
     require_valid();
+    if (!(current_.accept_stat() >= 0 && current_.accept_stat() <= 1))
+      throw std::runtime_error("Invalid NUTS acceptance statistic");
     ps_state::Encoder e;
     settings(e);
     e.u64(iteration_); e.real(current_.log_prob()); e.real(current_.accept_stat());
-    e.vector(current_.cont_params()); ps_state::save_rng(e, rng_);
+    e.vector(current_.cont_params()); save_adaptation(e); ps_state::save_rng(e, rng_);
     return std::move(e.bytes);
   }
-  void draw(uint32_t, double* out, size_t rows, size_t cols) override {
+  void draw(uint32_t phase, double* out, size_t rows, size_t cols) override {
     require_valid();
     if (rows > (std::numeric_limits<size_t>::max)()-iteration_ || !out || !rows)
       throw std::invalid_argument("Invalid NUTS draw count");
+    if (phase > 1 || (phase == 1 && (iteration_ >= warmup_ || rows > warmup_-iteration_)) ||
+        (phase == 0 && iteration_ < warmup_))
+      throw std::invalid_argument("Explicit NUTS draw block crosses the warmup boundary");
     StateDrawWriter writer(out, rows, cols);
     Writer diagnostics;
     stan::services::util::mcmc_writer mcmc(writer, diagnostics, logger_);
@@ -129,6 +219,9 @@ template<class Sampler, int MetricKind> class SamplerState final : public Algori
         // Include generated quantities in the same RNG stream as Stan's service.
         mcmc.write_sample_params(rng_, current_, sampler_, model_);
         ++iteration_;
+        if constexpr (Adaptive) {
+          if (phase == 1 && iteration_ == warmup_) sampler_.disengage_adaptation();
+        }
       }
       writer.done();
     } catch (...) { poisoned_ = true; throw; }
