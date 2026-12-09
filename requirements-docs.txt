@@ -1,2 +1,3 @@
 # Static site build only; no native extension or inference dependencies.
 mkdocs==1.6.1
+mkdocs-material==9.8.2

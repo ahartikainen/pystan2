@@ -1,6 +1,6 @@
 # PyStan user guide
 
-[Repository home](../README.md) · [Compatibility contract](../API_COMPATIBILITY.md) · [Validation record](../VALIDATION.md)
+[Home](../README.md) · [Compatibility contract](../API_COMPATIBILITY.md) · [Validation record](../VALIDATION.md)
 
 PyStan is a local native interface to Stan. A compiled `StanModel` is reusable
 across datasets and inference methods. Nothing in the normal inference path

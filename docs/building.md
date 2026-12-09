@@ -1,7 +1,7 @@
 # Build and publish the documentation
 
 The documentation is built separately from native Stan tests. MkDocs converts
-Markdown to a searchable static HTML website; this does not execute inference,
+Markdown to a searchable static HTML website using Material for MkDocs; this does not execute inference,
 install PyStan or require a C++ compiler. The native CI workflow separately runs
 real inference tutorials and uploads their generated plots and tables.
 
@@ -58,5 +58,21 @@ python -m mkdocs serve
 Open `http://127.0.0.1:8000/`. After modifying the original Markdown or linked
 scripts, rerun the staging command; MkDocs watches the staged directory. The
 build stages only the public guide, compatibility/validation records, example
-sources and benchmark report, preserving repository-relative links and leaving
-the original files untouched. Do not edit files under `build/docs-source/`.
+sources, benchmark report and explicitly selected static theme assets.
+`docs-home.md` supplies the website homepage; the GitHub `README.md` stays
+separate. Do not edit files under `build/docs-source/`.
+
+## Customize the appearance
+
+- Edit `docs-home.md` for the landing page and tutorial cards.
+- Edit `docs/assets/stylesheets/pystan.css` for the responsive layout and light/dark colors.
+- Edit `docs/assets/brand/pystan-mark.svg` for the site mark and favicon.
+- Edit `mkdocs.yml` for navigation, search and theme settings.
+
+The theme uses system fonts, local assets, and the browser's light/dark preference
+by default. No external font or script service is required. The Pages workflow
+and `DOCS_BRANCH` publishing selection are unchanged.
+
+Material for MkDocs is pinned as a documentation-only dependency. Its upstream
+maintenance is scheduled to end in May 2027; evaluate its successor separately
+when planning future documentation upgrades.

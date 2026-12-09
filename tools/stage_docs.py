@@ -1,7 +1,7 @@
 """Stage public documentation and its linked source files for MkDocs.
 
-Preserve repository-relative paths so the same Markdown works on GitHub and
-in the generated site. Never copy native libraries, data, caches or .git.
+Preserve repository-relative links and use a dedicated website homepage.
+Only explicitly selected public content and static assets are staged.
 """
 
 import shutil
@@ -14,9 +14,15 @@ DESTINATION = ROOT / "build" / "docs-source"
 def stage_docs():
     """Recreate the dedicated documentation staging directory."""
     sources = [
-        ROOT / name for name in ("README.md", "API_COMPATIBILITY.md", "VALIDATION.md", "LICENSE")
+        ROOT / name for name in ("docs-home.md", "API_COMPATIBILITY.md", "VALIDATION.md", "LICENSE")
     ]
     sources.extend(sorted((ROOT / "docs").glob("*.md")))
+    sources.extend(
+        [
+            ROOT / "docs/assets/brand/pystan-mark.svg",
+            ROOT / "docs/assets/stylesheets/pystan.css",
+        ]
+    )
     sources.extend(sorted((ROOT / "examples").glob("*.py")))
     sources.extend(sorted((ROOT / "examples" / "models").glob("*.stan")))
     sources.append(ROOT / "benchmarks" / "paired-windows-2026-12-08.md")
@@ -27,7 +33,12 @@ def stage_docs():
     if DESTINATION.exists():
         shutil.rmtree(DESTINATION)
     for source in sources:
-        target = DESTINATION / source.relative_to(ROOT)
+        relative = source.relative_to(ROOT)
+        if relative == Path("docs-home.md"):
+            relative = Path("README.md")  # Keep existing links to the site root.
+        elif relative.parts[:2] == ("docs", "assets"):
+            relative = Path(*relative.parts[1:])
+        target = DESTINATION / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
     print(f"Staged {len(sources)} public files in {DESTINATION}")

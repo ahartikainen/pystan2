@@ -1,5 +1,7 @@
 # PyStan 2 — experimental modernization
 
+**[Read the documentation →](https://ahartikainen.github.io/pystan2/)** · [Quick start](docs/index.md) · [Runnable tutorials](docs/index.md#learn-by-example)
+
 **Version 2.2026.12.5 · Unofficial, experimental · Not an official PyStan release.**
 
 Modern Stan 2.40.0 / Stan Math 5.4.0 inference in a local Python process, with

@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_documentation_links_and_python_syntax():
-    docs = [ROOT / "README.md", *(ROOT / "docs").glob("*.md")]
+    docs = [ROOT / "README.md", ROOT / "docs-home.md", *(ROOT / "docs").glob("*.md")]
     for path in docs:
         text = path.read_text(encoding="utf-8")
         for link in re.findall(r"\]\(([^)]+)\)", text):
@@ -29,6 +29,32 @@ def test_documentation_links_and_python_syntax():
                 assert (path.parent / target).exists(), (path, target)
         for snippet in re.findall(r"^```python\n(.*?)^```", text, flags=re.M | re.S):
             compile(snippet, str(path), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+
+
+def test_site_staging_and_homepage(monkeypatch, tmp_path):
+    from tools import stage_docs
+
+    destination = tmp_path / "site-source"
+    monkeypatch.setattr(stage_docs, "DESTINATION", destination)
+    stage_docs.stage_docs()
+    assert (destination / "README.md").read_bytes() == (ROOT / "docs-home.md").read_bytes()
+    assert not (destination / "docs-home.md").exists()
+    for asset in ("brand/pystan-mark.svg", "stylesheets/pystan.css"):
+        assert (destination / "assets" / asset).read_bytes() == (
+            ROOT / "docs" / "assets" / asset
+        ).read_bytes()
+    assert (destination / "examples" / "models" / "normal.stan").is_file()
+    assert (destination / "docs" / "index.md").is_file()
+    assert (destination / "LICENSE").is_file()
+    assert not (destination / "pystan").exists()
+    assert (
+        "https://ahartikainen.github.io/pystan2/"
+        in (ROOT / "README.md").read_text(encoding="utf-8").splitlines()[2]
+    )
+    stale = destination / "stale.txt"
+    stale.write_text("old build", encoding="utf-8")
+    stage_docs.stage_docs()
+    assert not stale.exists()
 
 
 def _mcmc(variables, data):
