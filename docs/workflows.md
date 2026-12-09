@@ -94,8 +94,9 @@ with model.session(
 
 The native algorithm and RNG stay alive within the current process. The
 session pauses at iteration boundaries for sampling/optimization and ELBO
-boundaries for ADVI. It is currently single-chain with a fixed maximum
-budget. The session is not a cross-process checkpoint. Finish or close it;
+boundaries for ADVI. Multiple sampling chains have separate pause gates: each `advance` permits
+the same number of transitions per active chain. All chains must run
+concurrently. The maximum budget is fixed at creation. The session is not a cross-process checkpoint. Finish or close it;
 do not leave the native worker suspended indefinitely.
 
 For large MCMC output, use `draws_path` with a fresh `.npy` destination. For
@@ -161,3 +162,22 @@ print(fit3.to_arviz())
 These are compatibility adapters, not full emulations of historical binaries
 or httpstan's HTTP service. Use the modern native result objects for
 method-specific approximate inference, histories and portable persistence.
+
+
+### Large approximation output and optimizer history analysis
+
+```python
+vi = model.vi(data, draws=10000, draws_path="vi.npy")
+pf = model.pathfinder(data, num_paths=4, num_draws=500, draws_path="pathfinder.npy")
+opt = model.optimize(data, save_history=True)
+trace = opt.evaluate_history_gradients(model)
+trace.gradient_norm.plot()
+```
+
+VI, Laplace and Pathfinder accept a fresh `.npy` draw allocation, like MCMC.
+ADVI's raw file includes the center row before the approximate draws; the
+result excludes that row without copying the draw matrix. These files are raw
+numerical buffers, not portable fit archives. Labels, transformations and
+analysis may allocate additional arrays. Optimizer gradient evaluation repeats
+log-density calculations at accepted history points, not rejected line-search
+points. Native histories and intermediate Pathfinder proposals remain in memory.

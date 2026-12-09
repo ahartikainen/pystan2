@@ -1,0 +1,85 @@
+"""Generate the Python API index from ASTs without importing the native extension."""
+
+import ast
+
+MODULES = {
+    "pystan.model": ("StanModel", "stan"),
+    "pystan.fit": (
+        "StanFit",
+        "StanMCMC",
+        "StanFixedParam",
+        "StanOptimization",
+        "StanVariational",
+        "StanPathfinder",
+        "StanLaplace",
+        "StanGeneratedQuantities",
+    ),
+    "pystan._result": ("Result",),
+    "pystan._density": ("BoundModel",),
+    "pystan._session": ("InferenceSession", "SessionStatus"),
+    "pystan._stream": ("BatchJournal", "read_batches"),
+    "pystan._restarts": ("InferenceRuns",),
+    "pystan._tuning": ("SamplingTuning",),
+    "pystan._cancel": ("CancellationToken",),
+    "pystan._result_io": ("load_fit",),
+    "pystan._csv": ("load_csv",),
+    "pystan._arviz": ("inference_tree", "to_arviz"),
+    "pystan._build": ("install_stan", "prepare_stan", "stanc"),
+    "pystan.misc": ("stan_rdump", "read_rdump", "stansummary"),
+    "pystan.diagnostics": ("check_hmc_diagnostics",),
+    "pystan.pystan3api": ("build", "build_async", "Model", "Fit"),
+}
+
+
+def describe(node):
+    doc = ast.get_docstring(node)
+    if not doc:
+        return []
+    return [doc.split("\n\n", 1)[0].replace("\n", " "), ""]
+
+
+def function(node, *, heading):
+    prefix = "async " if isinstance(node, ast.AsyncFunctionDef) else ""
+    suffix = " -> " + ast.unparse(node.returns) if node.returns else ""
+    property_ = any(
+        isinstance(d, ast.Name) and d.id in {"property", "cached_property"}
+        for d in node.decorator_list
+    )
+    signature = node.name if property_ else f"{prefix}{node.name}({ast.unparse(node.args)}){suffix}"
+    return [f"{heading} `{node.name}`", "", "```text", signature, "```", "", *describe(node)]
+
+
+def generate(root):
+    lines = [
+        "# Python API index",
+        "",
+        "Generated directly from the selected public implementation. Signatures are not imported from the compiled extension. For behavior and examples, use the technical reference; inherited result methods are indexed under `Result` and `StanFit`.",
+        "",
+        "The private module names below identify implementations; import public objects from `pystan` or the explicit compatibility namespace.",
+        "",
+    ]
+    for module, names in MODULES.items():
+        path = root.joinpath(*module.split(".")).with_suffix(".py")
+        if not path.is_file():
+            path = root.joinpath(*module.split("."), "__init__.py")
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        nodes = {
+            n.name: n
+            for n in tree.body
+            if isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        lines.extend([f"## `{module}`", ""])
+        for name in names:
+            if name not in nodes:
+                raise ValueError(f"API index target not defined: {module}.{name}")
+            node = nodes[name]
+            if isinstance(node, ast.ClassDef):
+                lines.extend([f"### `{name}`", "", *describe(node)])
+                for method in node.body:
+                    if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+                        not method.name.startswith("_") or method.name == "__init__"
+                    ):
+                        lines.extend(function(method, heading="####"))
+            else:
+                lines.extend(function(node, heading="###"))
+    return "\n".join(lines) + "\n"

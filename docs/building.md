@@ -27,6 +27,7 @@ works even without it.
 | --- | --- | --- |
 | Push to selected branch | Yes | Yes |
 | Push to another branch | No | No |
+| Release tag `v2.*` | Yes (version-specific artifact) | No |
 | Pull request | Yes | No |
 | Manual run from selected branch | Yes | Yes |
 | Manual run from another branch | Yes | No |
@@ -76,3 +77,15 @@ and `DOCS_BRANCH` publishing selection are unchanged.
 Material for MkDocs is pinned as a documentation-only dependency. Its upstream
 maintenance is scheduled to end in May 2027; evaluate its successor separately
 when planning future documentation upgrades.
+
+
+The build generates a Python signature index from the source AST and stages
+output-free downloadable notebooks. It still requires no native extension by
+default. On manual dispatch, select `include_example_outputs` to run actual
+Stan tutorials before generating the HTML. The results page embeds their
+plots and links the numerical tables. This is intentionally opt-in because
+native compilation is much slower than building HTML.
+
+Release tags generate HTML artifacts for the exact tagged commit, without
+publishing over the selected branch. A hosted version-switcher is not yet
+configured.

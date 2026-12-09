@@ -648,3 +648,36 @@ Base: recovered `pystan2-2.2026.12.5-ipywidgets-dashboard.zip` (archive commit
   Current CI results, ArviZ 0.x/1.3.x, native execution of the example Stan source,
   clean wheel installations and CmdStanPy interoperability remain validation
   items. No inference implementation or private native ABI change (ABI 14).
+
+## Release-completion increment (2026-12-09)
+
+- Private native ABI 15: static HMC (unit, diagonal and dense metrics) and
+  multipath Pathfinder with Stan PSIS, plus corresponding result layouts.
+  The bridge compiled locally with GCC and pybind11 3.0.1 (rather than the
+  pinned 3.1.0); new native service signatures were checked against Stan 2.40.0.
+  The actual Stan/Math build tree is unavailable, so real service compilation
+  and numerical inference tests remain CI requirements.
+- Full non-native regression after the inference and release-check changes:
+  **192 passed, 36 skipped, 71 deselected** (78.37 s). After the documentation
+  additions, the focused documentation suite had **8 passed, 1 skipped**
+  (including three new tests). Ruff 0.17.6 lint and formatting passed.
+- Fixture tests cover static HMC diagnostics and tuning, multi-path output,
+  CSV exchange, multi-chain session gating/cancellation and disk-backed
+  approximation output. Exact-reference SBC and deliberately biased draws
+  exercise the calibration report; these do not validate native MCMC.
+- Locally installed ArviZ 1.1.0 / xarray 2026.4.0 were used for applicable
+  analysis tests. CmdStanPy, optional disk storage, MkDocs and the actual
+  wheel build tools were unavailable; the corresponding release CI checks
+  and native comparison benchmark have not been executed here. No new
+  claims of native speed, memory reduction or statistical equivalence are
+  based on fixture results.
+- Generated documentation signatures and notebook source were checked
+  without executing the notebooks' native inference cells. Published output
+  figures require a successful real native example run.
+- Exact cross-process checkpointing, dynamically extensible native budgets,
+  rejected line-search steps, ADVI distribution-state trajectories and
+  complete per-path Pathfinder internals remain unimplemented. Approximation
+  draw memmaps do not make all native intermediates or histories out-of-core.
+  Canceled runs retain published batches, not always a complete structured
+  partial fit. Independent CSV tests cover adapted NUTS; wider external
+  compatibility and a hosted documentation version switcher remain open.

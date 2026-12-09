@@ -72,13 +72,17 @@ nav:
       - Normal mean: docs/normal.md
       - Eight Schools: docs/eight-schools.md
       - Linear regression: docs/regression.md
+      - Jupyter notebooks: docs/notebooks.md
+      - Executed tutorial results: docs/example-results.md
   - Workflows:
       - Working with results: docs/results.md
       - Interactive inference: docs/workflows.md
   - Reference:
       - Technical reference: docs/reference.md
+      - Generated Python API: docs/api-index.md
       - Compatibility: API_COMPATIBILITY.md
   - Development:
       - Validation: VALIDATION.md
       - Performance benchmarks: benchmarks/paired-windows-2026-12-08.md
       - Building documentation: docs/building.md
+      - Release and migration: docs/releasing.md

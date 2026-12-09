@@ -61,6 +61,8 @@ print(az.summary(fit.to_arviz()))
 - [Detailed technical reference: build, derivatives, performance and advanced APIs](docs/reference.md)
 - [Compatibility contract](API_COMPATIBILITY.md) and [validation record](VALIDATION.md)
 - [Build and publish the documentation from a branch](docs/building.md)
+- [Runnable Jupyter notebooks](docs/notebooks.md)
+- [Release validation and migration](docs/releasing.md)
 
 Runnable examples (from the checkout root; compile the models locally):
 

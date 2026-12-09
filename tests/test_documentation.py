@@ -186,3 +186,61 @@ def test_example_storage_roundtrip(tmp_path):
     pytest.importorskip("xarray")
     fit = _mcmc({"mu": np.random.default_rng(42).normal(size=(30, 2))}, normal.DATA)
     save_roundtrip(fit, tmp_path)
+
+
+def test_generated_public_reference():
+    from tools.generate_reference import generate
+
+    text = generate(ROOT)
+    for name in (
+        "StanModel",
+        "StanMCMC",
+        "StanOptimization",
+        "InferenceSession",
+        "sample",
+        "pathfinder",
+        "to_datatree",
+        "load_fit",
+    ):
+        assert f"`{name}`" in text
+    assert "num_paths" in text
+
+
+def test_runnable_notebook_sources():
+    import json
+
+    for name in ("normal", "eight_schools", "regression"):
+        path = ROOT / "examples" / "notebooks" / f"{name}.ipynb"
+        notebook = json.loads(path.read_text(encoding="utf-8"))
+        assert notebook["nbformat"] == 4
+        model = None
+        for cell in notebook["cells"]:
+            if cell["cell_type"] != "code":
+                continue
+            assert cell["execution_count"] is None and not cell["outputs"]
+            tree = ast.parse("".join(cell["source"]))
+            for node in tree.body:
+                if isinstance(node, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "model_code" for t in node.targets
+                ):
+                    model = ast.literal_eval(node.value)
+        assert model == (ROOT / "examples" / "models" / f"{name}.stan").read_text(encoding="utf-8")
+
+
+def test_stage_actual_example_outputs(monkeypatch, tmp_path):
+    from tools import stage_docs
+
+    destination = tmp_path / "site"
+    monkeypatch.setattr(stage_docs, "DESTINATION", destination)
+    results = tmp_path / "results"
+    for name in ("normal", "eight-schools", "regression"):
+        folder = results / name
+        folder.mkdir(parents=True)
+        (folder / "summary.csv").write_text("mean,sd\n0.75,0.5\n", encoding="utf-8")
+        (folder / "private.nc").write_bytes(b"not for website")
+    stage_docs.stage_docs(results)
+    page = (destination / "docs" / "example-results.md").read_text(encoding="utf-8")
+    for name in ("normal", "eight-schools", "regression"):
+        assert f"../example-output/{name}/summary.csv" in page
+        assert (destination / "example-output" / name / "summary.csv").is_file()
+    assert not list(destination.rglob("*.nc"))

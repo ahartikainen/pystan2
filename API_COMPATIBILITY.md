@@ -55,12 +55,12 @@ compile, infer, extract or save results.
   or divergence flags. Legacy `check_hmc_diagnostics` and `verbose` are functional;
   logging is not an exact reproduction of the historical console output.
 - CSV supports the documented numerical column schemas and own exporter;
-  actual CmdStanPy interoperability needs independent tests. Unknown optimizer
+  actual CmdStanPy NUTS interoperability has independent opt-in tests; results are pending. Unknown optimizer
   convergence is represented by `None`; missing metadata is not fabricated.
 - Native histories and tuning are more detailed than CSV. Use fit archives for
   full preservation. New optional archive fields are additive in schema 3;
   older readers may reject these fields, whereas this reader handles old files.
-- Sessions suspend a running service; dynamically extended budgets, exact
+- Sessions suspend running services, including independently gated sampling chains; dynamically extended budgets, exact
   cross-process algorithm checkpoints, and all optimizer/VI/Pathfinder internal
   histories remain separate work. There is no WASM backend in this release.
 - Real pinned Stan/Math builds and optional storage/plotting packages need CI

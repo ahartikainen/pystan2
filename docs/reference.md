@@ -1402,10 +1402,10 @@ Pathfinder and generated quantities. An optimizer CSV with no termination
 code has `converged is None`. Independent approximation runs are imported
 separately, not combined as MCMC chains. Legacy `sample_file` writes after
 inference, with `_CHAIN_ID` inserted before the extension for multiple chains;
-existing files are never overwritten. Raw diagnostic files, appending, multipath
-PSIS output and arbitrary CmdStan CSV variants are not supported. CSV is not
+existing files are never overwritten. Raw diagnostic files, appending, unresampled multipath
+output and arbitrary CmdStan CSV variants are not supported. CSV is not
 a lossless fit archive: use NetCDF/Zarr for full histories, labels, tuning and
-provenance. Actual CmdStanPy readers/writers still need interoperability tests.
+provenance. Actual CmdStanPy NUTS interchange is covered by the opt-in independent CI tests; other method-specific interchange remains unverified.
 
 ### Selected PyStan 3-style interface
 
@@ -1463,7 +1463,7 @@ numerical equivalence of different compiler builds.
 limits.
 
 Remaining work includes complete optimizer gradient/line-search histories,
-ADVI variational states, Pathfinder ELBO/internal matrices and multipath PSIS,
+ADVI variational states, Pathfinder ELBO/internal matrices and per-path histories,
 serializable checkpoints and extensible native budgets, disk-backed native
 history storage, complete CSV/API compatibility, and cross-platform numerical
 and performance validation.
