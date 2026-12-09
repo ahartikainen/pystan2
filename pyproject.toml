@@ -26,11 +26,12 @@ progress = ["tqdm>=4.66"]
 rich = ["rich>=14"]
 notebook = ["tqdm>=4.66", "rich>=14", "ipython>=8", "ipywidgets>=8"]
 legacy-analysis = ["arviz>=0.22,<1", "pandas>=2.2"]
+docs = ["xarray>=2025.6", "pandas>=2.2", "h5netcdf[h5py]>=1.8", "zarr>=3.0", "arviz[h5netcdf]>=1.3", "arviz-base>=1.3.1", "matplotlib>=3.9"]
 
 [tool.scikit-build]
 cmake.version = ">=3.24"
 wheel.packages = ["pystan"]
-sdist.include = ["cpp/**", "pystan/**", "tests/**", "benchmarks/**", "CMakeLists.txt", "README.md", "API_COMPATIBILITY.md", "VALIDATION.md", "LICENSE"]
+sdist.include = ["cpp/**", "pystan/**", "tests/**", "benchmarks/**", "docs/**", "examples/**", "CMakeLists.txt", "README.md", "API_COMPATIBILITY.md", "VALIDATION.md", "LICENSE"]
 build-dir = "build/{wheel_tag}"
 
 [tool.pytest.ini_options]

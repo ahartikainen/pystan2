@@ -24,7 +24,7 @@ jobs:
       - run: python -m pip install -e ".[test,legacy-analysis]"
       - run: |
           python -c "import arviz; print(arviz.__version__); assert arviz.__version__.startswith('0.')"
-          python -m pytest -q tests/test_arviz_interop.py tests/test_fit.py tests/test_public_interface.py
+          python -m pytest -q tests/test_arviz_interop.py tests/test_fit.py tests/test_public_interface.py tests/test_documentation.py
 
   unix:
     strategy:
@@ -41,7 +41,7 @@ jobs:
             cold: false
           # macOS temporarily disabled until its native build failures are resolved.
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       PYSTAN_CXX: ${{ matrix.compiler }}
       PYSTAN_OPT_LEVEL: '2'
@@ -65,7 +65,7 @@ jobs:
           "$linker" --version
       - shell: bash
         run: echo "PYSTAN_STAN_HOME=$RUNNER_TEMP/cmdstan-2.40.0" >> "$GITHUB_ENV"
-      - run: python -m pip install -e ".[test,analysis,interop]"
+      - run: python -m pip install -e "${{ matrix.cold && '.[test,docs]' || '.[test,analysis,interop]' }}"
       - run: |
           python -m ruff format --check .
           python -m ruff check .
@@ -78,6 +78,25 @@ jobs:
       - env:
           PYSTAN_RUN_NATIVE: '1'
         run: python -m pytest -v -m native
+      # Run the documentation examples once, on Linux/GCC. Other jobs still
+      # execute the native and optional-dependency test suites above.
+      - name: Run documentation examples
+        if: matrix.cold
+        timeout-minutes: 30
+        run: |
+          python -m examples.normal --quick --output-dir example-output/normal
+          python -m examples.eight_schools --quick --output-dir example-output/eight-schools
+          python -m examples.regression --quick --output-dir example-output/regression
+      - name: Upload documentation example outputs
+        if: ${{ matrix.cold && !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: documentation-example-outputs
+          path: |
+            example-output/**/*.png
+            example-output/**/*.csv
+            example-output/**/*.txt
+          if-no-files-found: warn
       - run: python -m pip wheel --no-deps . -w dist
       - uses: actions/upload-artifact@v4
         with:

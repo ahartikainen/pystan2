@@ -1,0 +1,163 @@
+# Interactive and repeatable inference workflows
+
+[User guide](index.md) · [Result formats](results.md) · [Technical reference](reference.md)
+
+The snippets below start with `model` and `data` from the [Normal tutorial](normal.md).
+All inference occurs on the local machine. Install `.[notebook]` for interactive
+notebooks, or `.[progress]`/`.[rich]` for terminal displays.
+
+## Progress and history callbacks
+
+```python
+fit = model.sample(
+    data, chains=4, iter_warmup=500, iter_sampling=1000, parallel_chains=2, seed=42, progress="rich"
+)
+
+
+def history_received(batch):
+    print(batch.method, batch.start, batch.stop, batch.values.shape)
+
+
+vi = model.vi(data, eval_elbo=10, draws=1000, seed=43, on_history=history_received)
+print(vi.history)
+```
+
+`on_history` is supported for optimization, ADVI and Pathfinder. It receives
+copied immutable numerical batches on the calling thread, including the final
+batch. `start` and `stop` are row offsets, not necessarily native iteration
+numbers. Retained history is already stored on the finished result, so avoid
+keeping duplicate copies of all batches. ADVI emits only the evaluated ELBOs.
+MCMC has its own `on_draws` callback. Progress and histories may not update at
+identical boundaries.
+
+## JupyterLab dashboard
+
+```python
+dashboard = model.notebook(
+    data, method="mcmc", chains=4, warmup=500, draws=1000, trace="mu", parallel_chains=2
+)
+```
+
+Click **Start new run** in the widget, inspect per-chain progress and a bounded
+trace, and retrieve `dashboard.result` once finished. In a notebook you can
+also await the active run with `fit = await dashboard.wait()`. Leave the event
+loop free for widget messages. Use `dashboard.close()` when done.
+
+```python
+# Separate dashboard for a variational run.
+vi_dashboard = model.notebook(
+    data, method="vi", algorithm="fullrank", trace="elbo", eval_elbo=10, draws=1000
+)
+```
+
+For optimization choose `method="optimize", trace="lp__"`; for Pathfinder
+choose a supported numerical history column, e.g. `trace="center.1"`. The
+widget retains only the recent scalar trace, but the result retains the
+captured history. Stop requests are cooperative. Long native operations can
+finish before observing cancellation. **More draws (restart)** uses saved
+MCMC tuning and last positions, a new seed and no additional adaptation. It
+produces a separate fit; it does not append draws or restore the same RNG.
+
+## Independent optimization/VI restarts
+
+```python
+runs = model.optimize_restarts(data, runs=4, parallel_runs=2, threads=1, seed=42, save_history=True)
+print(runs.seeds, runs.scores)
+print(runs[1].history)  # run IDs are one-based
+best = runs.best  # converged, finite objective only
+
+vi_runs = model.vi_restarts(
+    data, runs=4, parallel_runs=2, seed=43, algorithm="fullrank", draws=1000
+)
+print(vi_runs.scores)
+print(vi_runs.to_datatree())
+vi_runs.save("vi-restarts.zarr")
+```
+
+Compare objectives only under an identical target and Jacobian setting. VI
+scores are noisy final ELBO estimates; automatic `best` is intentionally
+unavailable for VI. Restart collections are not pooled posterior draws.
+Control the total CPU budget through the number of parallel runs/chains and
+the native threads per run; avoid oversubscription. Seeds are assigned before
+scheduling, but numerical equality across different machines is not promised.
+
+## Suspended native sessions and partial results
+
+```python
+with model.session(
+    data, method="sample", chains=1, iter_warmup=200, iter_sampling=500, save_warmup=True, seed=42
+) as session:
+    print(session.advance(100))
+    print(session.status)
+    fit = session.finish()
+```
+
+The native algorithm and RNG stay alive within the current process. The
+session pauses at iteration boundaries for sampling/optimization and ELBO
+boundaries for ADVI. It is currently single-chain with a fixed maximum
+budget. The session is not a cross-process checkpoint. Finish or close it;
+do not leave the native worker suspended indefinitely.
+
+For large MCMC output, use `draws_path` with a fresh `.npy` destination. For
+recoverable published batches, use a fresh `batch_directory` in a session:
+
+```python
+with model.session(
+    data,
+    chains=1,
+    iter_warmup=100,
+    iter_sampling=1000,
+    seed=42,
+    save_warmup=True,
+    draws_path="draws.npy",
+    batch_directory="batches",
+) as session:
+    session.advance(200)
+    session.cancel()
+
+for batch in pystan.read_batches("batches"):
+    print(batch.start, batch.stop, batch.values.shape)
+```
+
+After cancellation, the raw allocation can contain incomplete rows; consume
+only the published batches. The batch journal is recoverable numerical output,
+not a full fit or sufficient data for exact restart. Native histories are
+still held in memory.
+
+## Historical API adapters
+
+For historical PyStan 2 conventions (including permuted extraction by default):
+
+```python
+from pystan import pystan2api as legacy
+
+legacy_model = legacy.StanModel(file="examples/models/normal.stan")
+legacy_fit = legacy_model.sampling(data=data, chains=4, iter=2000, warmup=1000, seed=42)
+print(legacy_fit.extract()["mu"].shape)  # (4000,)
+legacy.check_hmc_diagnostics(legacy_fit)
+```
+
+For a PyStan 3-style data-bound interface, including local async execution:
+
+```python
+from pystan import pystan3api as stan
+from pathlib import Path
+
+code = Path("examples/models/normal.stan").read_text(encoding="utf-8")
+posterior = stan.build(code, data=data, random_seed=42)
+fit3 = posterior.sample(num_chains=4, num_warmup=1000, num_samples=1000)
+print(fit3["mu"].shape)  # (1, 4000) for scalar mu when warmup isn't saved
+print(fit3.native_fit.to_xarray())
+```
+
+In an async context, such as a notebook, use:
+
+```python
+posterior = await stan.build_async(code, data=data, random_seed=42)
+fit3 = await posterior.sample_async(num_chains=4, num_samples=1000)
+print(fit3.to_arviz())
+```
+
+These are compatibility adapters, not full emulations of historical binaries
+or httpstan's HTTP service. Use the modern native result objects for
+method-specific approximate inference, histories and portable persistence.

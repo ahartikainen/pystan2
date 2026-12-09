@@ -621,3 +621,30 @@ Base: recovered `pystan2-2.2026.12.5-ipywidgets-dashboard.zip` (archive commit
   and CmdStanPy were unavailable. Real pinned Stan/Math inference and actual
   CmdStanPy exchange still require separate validation. The synthetic fixtures
   do not establish numerical correctness of native Stan algorithms.
+
+## Documentation examples and macOS CI pause (2026-12-09)
+
+- Removed macOS from the active build/test matrix and hosted benchmark dispatch.
+  The macOS implementation is retained. The user reported native macOS failures;
+  their detailed CI logs were not supplied for this change.
+- Reorganized the README into a user guide and technical reference, with runnable
+  Normal mean, Eight Schools and regression examples. The Normal example includes
+  an independent analytic reference, approximate inference histories, prior
+  simulation, standalone generated quantities and native fit archive round trips.
+- The Linux/GCC CI job now executes the three examples with short budgets using
+  actual Stan, optional storage libraries and current ArviZ. It uploads numerical
+  tables and figures. The Unix job timeout was extended from 90 to 120 minutes to
+  accommodate up to 30 additional minutes for the examples. The legacy ArviZ job
+  also checks documentation example analysis with synthetic results.
+- Local Ruff 0.17.6 formatting (including Markdown snippets) and lint checks
+  passed. The full non-native suite completed with **176 passed, 36 skipped,
+  60 native deselected in 76.13 s**. Focused documentation and ArviZ tests:
+  **10 passed, 1 skipped**. Documentation links and Python snippets were checked;
+  Eight Schools and regression example plots/tables were generated in tests with
+  real result objects built from synthetic draws, using ArviZ 1.1.0 and xarray
+  2026.4.0. No synthetic results are published as actual Stan example output.
+- Native Stan/Math source and h5netcdf/Zarr remain unavailable in this session,
+  so the complete native examples and storage round trips have not run locally.
+  Current CI results, ArviZ 0.x/1.3.x, native execution of the example Stan source,
+  clean wheel installations and CmdStanPy interoperability remain validation
+  items. No inference implementation or private native ABI change (ABI 14).

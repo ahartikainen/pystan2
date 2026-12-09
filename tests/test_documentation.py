@@ -1,0 +1,162 @@
+"""Check documentation and exercise example analysis with synthetic results.
+
+These tests do NOT validate real Stan inference. The Linux native CI example
+step compiles and runs the actual example models using short inference budgets.
+"""
+
+import ast
+import re
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from examples import eight_schools, normal, regression
+from examples._common import save_roundtrip, summary
+from pystan import SamplingTuning, StanMCMC, StanVariational
+from pystan.fit import NUTS_COLUMNS, VI_COLUMNS, _Layout
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_documentation_links_and_python_syntax():
+    docs = [ROOT / "README.md", *(ROOT / "docs").glob("*.md")]
+    for path in docs:
+        text = path.read_text(encoding="utf-8")
+        for link in re.findall(r"\]\(([^)]+)\)", text):
+            target = link.split("#", 1)[0]
+            if target and "://" not in target:
+                assert (path.parent / target).exists(), (path, target)
+        for snippet in re.findall(r"^```python\n(.*?)^```", text, flags=re.M | re.S):
+            compile(snippet, str(path), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+
+
+def _mcmc(variables, data):
+    """Construct an actual result class without any compiled model."""
+    dims = [v.shape[2:] for v in variables.values()]
+    flat = [
+        name + "".join(f".{i + 1}" for i in index)
+        for name, shape in zip(variables, dims, strict=True)
+        for index in np.ndindex(shape)
+    ]
+    layout = _Layout(list(variables), dims, flat, NUTS_COLUMNS)
+    rows, chains = next(iter(variables.values())).shape[:2]
+    raw = np.zeros((rows, chains, len(layout.columns)), order="F")
+    for name, values in variables.items():
+        for index in np.ndindex(values.shape[2:]):
+            column = name + "".join(f".{i + 1}" for i in index)
+            raw[:, :, layout.lookup[column]] = values[(slice(None), slice(None), *index)]
+    rng = np.random.default_rng(42)
+    for name, value in {
+        "lp__": -rng.exponential(size=(rows, chains)),
+        "energy__": rng.exponential(size=(rows, chains)),
+        "accept_stat__": 0.9,
+        "stepsize__": 0.2,
+        "treedepth__": 3,
+        "n_leapfrog__": 7,
+    }.items():
+        raw[:, :, layout.lookup[name]] = value
+    fit = StanMCMC(raw, layout, warmup=20, chain_ids=[1, 2], data=data, seed=42)
+    fit._inference_settings = {"thin": 1, "max_depth": 10}
+    fit._tuning = SamplingTuning("diag_e", [[1.0], [1.0]], [0.2, 0.2], (1, 2), ("mu",), "m", "d")
+    return fit
+
+
+class _SampleOnly:
+    def __init__(self, fit):
+        self.fit = fit
+
+    def sample(self, data, *, coords, dims, **kwargs):
+        assert data == self.fit.data
+        return self.fit.set_labels(coords=coords, dims=dims)
+
+
+@pytest.fixture
+def analysis_packages():
+    pytest.importorskip("arviz")
+    pytest.importorskip("xarray")
+    pytest.importorskip("pandas")
+    mpl = pytest.importorskip("matplotlib")
+    mpl.use("Agg")
+
+
+def test_regression_example_analysis(analysis_packages, monkeypatch, tmp_path):
+    data = regression.make_data()
+    rng = np.random.default_rng(42)
+    alpha = rng.normal(0.5, 0.1, size=(240, 2))
+    beta = rng.normal(1.2, 0.1, size=alpha.shape)
+    sigma = np.exp(rng.normal(np.log(0.5), 0.1, size=alpha.shape))
+    mean = alpha[..., None] + beta[..., None] * np.asarray(data["x"])
+    mean_pred = alpha[..., None] + beta[..., None] * np.asarray(data["x_new"])
+    log_lik = (
+        -0.5 * ((np.asarray(data["y"]) - mean) / sigma[..., None]) ** 2
+        - np.log(sigma[..., None])
+        - 0.5 * np.log(2 * np.pi)
+    )
+    fit = _mcmc(
+        dict(
+            alpha=alpha,
+            beta=beta,
+            sigma=sigma,
+            log_lik=log_lik,
+            y_rep=rng.normal(mean, sigma[..., None]),
+            mean_pred=mean_pred,
+            y_pred=rng.normal(mean_pred, sigma[..., None]),
+        ),
+        data,
+    )
+    monkeypatch.setattr(regression, "compile_model", lambda name: _SampleOnly(fit))
+    assert regression.run(tmp_path, quick=True, storage=False) is fit
+    for name in [
+        "summary.csv",
+        "loo.txt",
+        "pareto-k.csv",
+        "predictions.png",
+        "predictive-check.png",
+    ]:
+        assert (tmp_path / name).stat().st_size > 0
+
+
+def test_eight_schools_example_analysis(analysis_packages, monkeypatch, tmp_path):
+    data = eight_schools.DATA
+    rng = np.random.default_rng(42)
+    mu = rng.normal(8, 3, size=(240, 2))
+    tau = rng.exponential(3, size=mu.shape)
+    eta = rng.normal(size=(*mu.shape, 8))
+    theta = mu[..., None] + tau[..., None] * eta
+    sigma = np.asarray(data["sigma"])
+    log_lik = (
+        -0.5 * ((np.asarray(data["y"]) - theta) / sigma) ** 2
+        - np.log(sigma)
+        - 0.5 * np.log(2 * np.pi)
+    )
+    fit = _mcmc(
+        dict(mu=mu, tau=tau, eta=eta, theta=theta, log_lik=log_lik, y_rep=rng.normal(theta, sigma)),
+        data,
+    )
+    monkeypatch.setattr(eight_schools, "compile_model", lambda name: _SampleOnly(fit))
+    assert eight_schools.run(tmp_path, quick=True, storage=False) is fit
+    for name in ["summary.csv", "partial-pooling.png"]:
+        assert (tmp_path / name).stat().st_size > 0
+
+
+def test_normal_approximation_summary(analysis_packages):
+    assert normal.EXACT_MEAN == 0.75
+    assert normal.EXACT_SD == 0.5
+    layout = _Layout(["mu"], [()], ["mu"], VI_COLUMNS)
+    raw = np.zeros((400, 1, len(layout.columns)), order="F")
+    raw[:, 0, layout.lookup["mu"]] = np.random.default_rng(42).normal(
+        normal.EXACT_MEAN, normal.EXACT_SD, 400
+    )
+    fit = StanVariational(raw, layout, method="advi_meanfield")
+    table = summary(fit, ["mu"], independent=True)
+    assert abs(float(table.loc["mu", "mean"]) - fit.variable("mu").mean()) < 0.02
+    assert not {"r_hat", "ess_bulk", "ess_tail"} & set(table.columns)
+
+
+def test_example_storage_roundtrip(tmp_path):
+    pytest.importorskip("h5netcdf")
+    pytest.importorskip("zarr", minversion="3.0")
+    pytest.importorskip("xarray")
+    fit = _mcmc({"mu": np.random.default_rng(42).normal(size=(30, 2))}, normal.DATA)
+    save_roundtrip(fit, tmp_path)

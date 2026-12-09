@@ -4,6 +4,9 @@ This experimental release has one native compiler/runtime and three Python
 surfaces. Prefer the modern top-level `pystan` API for new code; use the two
 adapters only when their specific conventions are desirable. Neither adapter
 pretends to be a complete drop-in replacement for a historical binary package.
+See the [user guide](docs/index.md) and [result format guide](docs/results.md)
+for runnable examples, axes and persistence. Linux and Windows CI are active;
+macOS build and benchmark jobs are temporarily disabled.
 
 | Capability | Modern `pystan` | `pystan.pystan2api` | `pystan.pystan3api` |
 | --- | --- | --- | --- |
