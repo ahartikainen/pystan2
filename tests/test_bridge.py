@@ -1160,3 +1160,196 @@ def test_recomputed_optimizer_history_gradient(fake_model):
     lp, gradient = fit.bound_model.log_density_gradient_batch(theta, jacobian=fit.jacobian)
     np.testing.assert_array_equal(ds["gradient"].values, gradient)
     np.testing.assert_array_equal(ds["evaluated_lp"].values, lp)
+
+
+@pytest.mark.bridge
+@pytest.mark.parametrize(
+    "method,kwargs",
+    [
+        ("optimize", {"iter": 5}),
+        ("vi", {"draws": 5, "iter": 20, "eval_elbo": 10}),
+        ("vi", {"draws": 5, "iter": 9, "eval_elbo": 10}),
+        ("vi", {"draws": 5, "iter": 20, "eval_elbo": 10, "algorithm": "fullrank"}),
+        ("pathfinder", {"num_draws": 8, "num_elbo_draws": 4, "max_lbfgs_iters": 10}),
+        ("laplace_sample", {"draws": 5, "mode": {"x": 1.0}}),
+    ],
+)
+def test_disk_history(fake_model, tmp_path, method, kwargs):
+    from pystan import open_history
+
+    path = tmp_path / "history.npy"
+    batches = []
+    run = getattr(fake_model, method)
+    expected = run(seed=123, save_history=True, **kwargs)
+    actual = run(seed=123, history_path=path, on_history=batches.append, **kwargs)
+    np.testing.assert_array_equal(actual.history_array, expected.history_array)
+    reopened = open_history(path)
+    assert reopened.columns == actual.history_columns
+    np.testing.assert_array_equal(reopened.values, actual.history_array)
+    assert not reopened.values.flags.writeable
+    assert not actual.history_array.flags.writeable
+    # NumPy's empty slices need not retain a memory-mapped base (no bytes).
+    if len(reopened.values):
+        assert isinstance(reopened.values, np.memmap)
+        owner = actual.history_array
+        while getattr(owner, "base", None) is not None and not isinstance(owner, np.memmap):
+            owner = owner.base
+        assert isinstance(owner, np.memmap)
+    assert not path.with_name(path.name + ".incomplete").exists()
+    if len(reopened.values):
+        np.testing.assert_array_equal(np.concatenate([b.values for b in batches]), reopened.values)
+    else:
+        assert not batches
+    with pytest.raises(FileExistsError):
+        run(seed=123, history_path=path, **kwargs)
+
+
+@pytest.mark.bridge
+@pytest.mark.parametrize("method", ["optimize", "vi"])
+def test_cancel_collect_disk_history(fake_model, tmp_path, method):
+    from pystan import open_history, read_partial
+
+    path = tmp_path / "history.npy"
+    journal = tmp_path / "journal"
+    options = dict(iter=20, eval_elbo=10, draws=2) if method == "vi" else dict(iter=10)
+    with fake_model.session(
+        method=method, seed=42, history_path=path, batch_directory=journal, **options
+    ) as session:
+        session.advance(1)
+        partial = session.cancel_and_collect()
+    assert partial.state == "cancelled"
+    assert len(partial.histories) == 1
+    saved = next(iter(partial.histories.values()))
+    assert saved.num_rows > 0
+    assert not saved.values.flags.writeable
+    np.testing.assert_array_equal(
+        next(iter(read_partial(journal).histories.values())).values, saved.values
+    )
+    assert path.with_name(path.name + ".incomplete").exists()
+    with pytest.raises(ValueError, match="incomplete"):
+        open_history(path)
+
+
+@pytest.mark.bridge
+@pytest.mark.parametrize(
+    "method,kwargs",
+    [
+        ("vi", {"draws": 5, "iter": 20, "eval_elbo": 10}),
+        ("pathfinder", {"num_draws": 8, "num_elbo_draws": 4, "num_paths": 2}),
+        ("laplace_sample", {"draws": 5, "mode": {"x": 1.0}}),
+    ],
+)
+def test_approximation_draw_publication(fake_model, method, kwargs):
+    from pystan import PartialInference
+
+    batches = []
+    fit = getattr(fake_model, method)(seed=123, on_draws=batches.append, **kwargs)
+    partial = PartialInference(batches)
+    assert not partial.chains
+    assert partial.approximations[1].method == fit.method
+    np.testing.assert_array_equal(partial.approximations[1].values, fit.draws()[:, 0])
+    assert (
+        partial.approximations[1].to_xarray().phase.values.tolist()
+        == ["approximation"] * fit.draws().shape[0]
+    )
+
+
+@pytest.mark.bridge
+def test_approximation_cancel_publication(fake_model, tmp_path):
+    from pystan import BatchJournal, CancellationToken, InferenceCancelled, read_partial
+
+    token = CancellationToken()
+    journal = BatchJournal(tmp_path / "journal")
+
+    def consume(batch):
+        journal(batch)
+        token.request()
+
+    with pytest.raises(InferenceCancelled):
+        fake_model.vi(
+            seed=991, iter=20, eval_elbo=10, draws=100, on_draws=consume, cancel_token=token
+        )
+    partial = read_partial(journal.path)
+    assert 0 < partial.approximations[1].num_rows < 100
+    # Fixture writes the center at native row 0. Published rows begin at 1.
+    assert partial.approximations[1].values[0, 0] == 10001
+
+
+@pytest.mark.bridge
+def test_partial_multichain_cancel_collect(fake_model, tmp_path):
+    from pystan import read_partial
+
+    with fake_model.session(
+        chains=2,
+        chain_ids=[3, 5],
+        parallel_chains=2,
+        iter_warmup=2,
+        iter_sampling=10,
+        save_warmup=True,
+        seed=42,
+        batch_directory=tmp_path / "journal",
+    ) as session:
+        session.advance(4)
+        partial = session.cancel_and_collect()
+    assert partial.state == "cancelled"
+    assert set(partial.chains) == {3, 5}
+    for stream in partial.chains.values():
+        assert stream.num_rows == 4
+        assert stream.num_warmup == 2
+        assert stream.to_xarray().phase.values.tolist() == [
+            "warmup",
+            "warmup",
+            "sampling",
+            "sampling",
+        ]
+    restored = read_partial(tmp_path / "journal")
+    assert restored.state == "unknown"
+    assert set(restored.chains) == {3, 5}
+
+
+@pytest.mark.bridge
+def test_restart_disk_history_and_draw_directories(fake_model, tmp_path):
+    import threading
+
+    from pystan import FitArchive, PartialInference, open_history
+    from pystan._result_io import archive_tree
+
+    caller = threading.get_ident()
+    batches = []
+
+    def collect(batch):
+        assert threading.get_ident() == caller
+        batches.append(batch)
+
+    history_dir, draws_dir = tmp_path / "history", tmp_path / "draws"
+    runs = fake_model.vi_restarts(
+        runs=2,
+        parallel_runs=2,
+        seed=13,
+        iter=21,
+        eval_elbo=10,
+        draws=4,
+        history_directory=history_dir,
+        draws_directory=draws_dir,
+        on_draws=collect,
+        on_history=collect,
+    )
+    partial = PartialInference(batches)
+    assert set(partial.approximations) == {1, 2}
+    for i, fit in runs.items():
+        path = f"run_{i:04d}.npy"
+        np.testing.assert_array_equal(open_history(history_dir / path).values, fit.history_array)
+        np.testing.assert_array_equal(np.load(draws_dir / path, mmap_mode="r")[1:], fit.draws())
+        np.testing.assert_array_equal(partial.approximations[i].values, fit.draws()[:, 0])
+        np.testing.assert_array_equal(partial.histories["variational", i].values, fit.history_array)
+    with FitArchive(archive_tree(runs)) as archive:
+        assert archive.run_count == 2
+        with pytest.raises(ValueError, match="one-based"):
+            archive.native_values()
+        np.testing.assert_array_equal(archive.native_values(run=2).values, runs[2].draws())
+        np.testing.assert_array_equal(archive.load(run=2).draws(), runs[2].draws())
+        assert archive.load().seeds == runs.seeds
+    with pytest.raises(ValueError, match="history_directory"):
+        fake_model.vi_restarts(runs=2, history_path=tmp_path / "shared.npy")
+    with pytest.raises(ValueError, match="only available"):
+        fake_model.optimize_restarts(draws_directory=tmp_path / "not-created")

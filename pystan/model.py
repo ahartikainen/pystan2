@@ -680,7 +680,7 @@ class StanModel:
         draws, draws_marker = allocate_draws(
             (saved_warmup + saved_samples, chains, len(layout.columns)), draws_path
         )
-        from ._progress import DrawBatch, ProgressEvent, ProgressReporter
+        from ._progress import DrawBatch, ProgressEvent, ProgressReporter, batch_rows
 
         refresh = _int(refresh, "refresh")
         if refresh == 0:
@@ -815,12 +815,30 @@ class StanModel:
                 ):
                     reporter.update(event)
                     last[c] = event
-                if on_draws is not None and saved > emitted[c]:
-                    start = emitted[c]
-                    values = draws[start:saved, c, :].copy()
-                    values.setflags(write=False)
-                    on_draws(DrawBatch(ids[c], start, saved, saved_warmup, layout.columns, values))
-                    emitted[c] = saved
+                publish_draws(c, saved)
+
+        def publish_draws(c, saved):
+            if on_draws is None:
+                return
+            if not emitted[c] <= saved <= draws.shape[0]:
+                raise RuntimeError("Invalid native published draw count")
+            while saved > emitted[c]:
+                start = emitted[c]
+                stop = min(saved, start + batch_rows(len(layout.columns)))
+                values = draws[start:stop, c, :].copy()
+                values.setflags(write=False)
+                on_draws(
+                    DrawBatch(
+                        ids[c],
+                        start,
+                        stop,
+                        saved_warmup,
+                        layout.columns,
+                        values,
+                        method="fixed_param" if fixed_param else "sample",
+                    )
+                )
+                emitted[c] = stop
 
         try:
             with bind_cancel(cancel_token, cancel), ThreadPoolExecutor(max_workers=workers) as pool:
@@ -864,10 +882,20 @@ class StanModel:
                                 adapted_steps[c] = tuned["stepsize"]
                             finished.add(c)
                         poll()
-                except BaseException:
+                except BaseException as exc:
                     cancel.request()
                     for future in futures:
                         future.cancel()
+                    # A different chain can have committed rows after the last poll.
+                    # Drain only on a native failure, never retry a failed user callback.
+                    native_failed = any(
+                        f.done() and not f.cancelled() and f.exception() is exc for f in futures
+                    )
+                    if native_failed and on_draws is not None:
+                        wait(futures)
+                        for c, counter in enumerate(counters):
+                            _, saved = counter.snapshot()
+                            publish_draws(c, saved)
                     raise
         finally:
             reporter.close()
@@ -1155,10 +1183,14 @@ class StanModel:
         save_history=False,
         on_history=None,
         draws_path=None,
+        history_path=None,
+        on_draws=None,
     ):
+        if on_draws is not None and (not callable(on_draws) or algorithm <= 4):
+            raise TypeError("on_draws requires a callable and an approximation service")
         if on_history is not None and not callable(on_history):
             raise TypeError("on_history must be callable")
-        save_history = bool(save_history or on_history is not None)
+        save_history = bool(save_history or on_history is not None or history_path is not None)
         check_cancel(cancel_token)
         seed = _seed(seed)
         input_data = _json_mapping(data)
@@ -1181,7 +1213,7 @@ class StanModel:
         layout, nparams = _Layout.from_metadata(metadata, diagnostics)
         if not nparams:
             raise ValueError("Inference requires at least one unconstrained parameter")
-        from ._stream import allocate_draws
+        from ._stream import allocate_draws, allocate_history, complete_history
 
         output, marker = allocate_draws((rows, 1, len(layout.columns)), draws_path)
         settings = {
@@ -1197,43 +1229,97 @@ class StanModel:
             **options,
             "save_history": bool(save_history),
         }
-        from ._progress import HistoryBatch, ProgressEvent, ProgressReporter
+        from ._progress import DrawBatch, HistoryBatch, ProgressEvent, ProgressReporter, batch_rows
 
         check_cancel(cancel_token)
         native = _native_module()
         cancel = native.Cancel()
         settings["threads_per_chain"] = _int(threads, "threads", 1)
-        reporter = ProgressReporter(progress, [1], None, method=service)
-        counter = native.Progress() if reporter.enabled or on_history is not None else None
-        offset = 0
-        last_metrics = {}
-        if algorithm == 8 and save_history:
-            from ._history import pathfinder_columns
+        from ._history import laplace_columns, pathfinder_columns
 
-            history_columns = pathfinder_columns(nparams)
-        else:
-            history_columns = (
-                layout.columns if algorithm <= 4 else ("iteration", "elapsed_seconds", "elbo")
+        history_columns = (
+            layout.columns
+            if algorithm <= 4
+            else pathfinder_columns(nparams)
+            if algorithm == 8
+            else laplace_columns(nparams)
+            if algorithm == 7
+            else ("iteration", "elapsed_seconds", "elbo")
+        )
+        history_buffer = history_marker = None
+        if history_path is not None:
+            if algorithm == 10:
+                raise NotImplementedError("Multipath Pathfinder history is not yet exposed")
+            capacity = (
+                settings["samples"] + 1
+                if algorithm <= 4
+                else settings["iterations"] // settings["eval_elbo"]
+                if algorithm in {5, 6}
+                else settings["iterations"] + 2
+                if algorithm == 8
+                else 1
             )
+            history_buffer, history_marker = allocate_history(
+                (capacity, len(history_columns)), history_path
+            )
+            settings["history_buffer"] = history_buffer
+        reporter = ProgressReporter(progress, [1], None, method=service)
+        counter = (
+            native.Progress()
+            if reporter.enabled or on_history is not None or on_draws is not None
+            else None
+        )
+        offset = 0
+        emitted_draws = 0
+        draw_method = {
+            5: "advi_meanfield",
+            6: "advi_fullrank",
+            7: "laplace",
+            8: "pathfinder",
+            10: "pathfinder",
+        }.get(algorithm)
+        center_rows = int(algorithm in {5, 6})
+        last_metrics = {}
 
         def publish_history():
             nonlocal offset, last_metrics
-            if not save_history or counter is None or algorithm == 7:
+            if not save_history or counter is None:
                 return
-            batch = counter.history_since(offset)
-            if not len(batch):
+            limit = batch_rows(len(history_columns))
+            while True:
+                batch = counter.history_since(offset, limit)
+                if not len(batch):
+                    return
+                stop = offset + len(batch)
+                if algorithm <= 4:
+                    last_metrics = {"history_rows": stop, "lp": float(batch[-1, 0])}
+                elif algorithm in {5, 6}:
+                    last_metrics = {"iteration": int(batch[-1, 0]), "elbo": float(batch[-1, 2])}
+                elif algorithm == 8:
+                    last_metrics = {"iteration": int(batch[-1, 0]), "history_rows": stop}
+                if on_history is not None:
+                    batch.setflags(write=False)
+                    on_history(HistoryBatch(1, service, offset, stop, history_columns, batch))
+                offset = stop
+                if len(batch) < limit:
+                    return
+
+        def publish_draws():
+            nonlocal emitted_draws
+            if on_draws is None:
                 return
-            stop = offset + len(batch)
-            if algorithm <= 4:
-                last_metrics = {"history_rows": stop, "lp": float(batch[-1, 0])}
-            elif algorithm in {5, 6}:
-                last_metrics = {"iteration": int(batch[-1, 0]), "elbo": float(batch[-1, 2])}
-            elif algorithm == 8:
-                last_metrics = {"iteration": int(batch[-1, 0]), "history_rows": stop}
-            if on_history is not None:
-                batch.setflags(write=False)
-                on_history(HistoryBatch(1, service, offset, stop, history_columns, batch))
-            offset = stop
+            _, saved = counter.snapshot()
+            if not 0 <= saved <= rows:
+                raise RuntimeError("Invalid native published draw count")
+            saved = max(0, saved - center_rows)
+            while emitted_draws < saved:
+                stop = min(saved, emitted_draws + batch_rows(len(layout.columns)))
+                values = output[emitted_draws + center_rows : stop + center_rows, 0, :].copy()
+                values.setflags(write=False)
+                on_draws(
+                    DrawBatch(1, emitted_draws, stop, 0, layout.columns, values, method=draw_method)
+                )
+                emitted_draws = stop
 
         try:
             with bind_cancel(cancel_token, cancel), ThreadPoolExecutor(max_workers=1) as pool:
@@ -1247,6 +1333,7 @@ class StanModel:
                         previous = None
                         while not wait([future], timeout=0.1).done:
                             publish_history()
+                            publish_draws()
                             if reporter.enabled:
                                 started, saved = counter.snapshot()
                                 event = ProgressEvent(
@@ -1267,9 +1354,18 @@ class StanModel:
                                     previous = event
                         # Drain the final published rows even for very short runs.
                         publish_history()
+                        publish_draws()
                     native_result = future.result()
                     messages = native_result[0]
                     history = native_result[2]["history"] if save_history else None
+                    if history_buffer is not None:
+                        if not np.shares_memory(history, history_buffer) and len(history):
+                            raise RuntimeError(
+                                "Native bridge does not support disk-backed history; rebuild the extension"
+                            )
+                        complete_history(
+                            history_buffer, history_marker, len(history), history_columns, service
+                        )
                     if reporter.enabled:
                         reporter.update(
                             ProgressEvent(
@@ -1307,6 +1403,7 @@ class StanModel:
         cancel_token=None,
         save_history=False,
         on_history=None,
+        history_path=None,
     ):
         """CmdStanPy-style point optimization with LBFGS, BFGS or Newton."""
         algorithms = {"LBFGS": 2, "BFGS": 3, "NEWTON": 4}
@@ -1330,6 +1427,7 @@ class StanModel:
             cancel_token=cancel_token,
             save_history=save_history,
             on_history=on_history,
+            history_path=history_path,
         )
         params, _ = _Layout.from_metadata(meta, (), parameters_only=True)
         fit = StanOptimization(
@@ -1359,6 +1457,7 @@ class StanModel:
         """Run independent optimizers; return an ordered InferenceRuns collection.
 
         ``runs``, ``parallel_runs``, ``seed`` and ``inits`` govern restarts;
+        ``history_directory`` creates a new memory-mapped history per run;
         remaining options are passed to :meth:`optimize` for each run.
         """
         from ._restarts import run_restarts
@@ -1458,6 +1557,8 @@ class StanModel:
         progress=False,
         cancel_token=None,
         draws_path=None,
+        history_path=None,
+        on_draws=None,
         save_history=True,
         on_history=None,
     ):
@@ -1489,6 +1590,8 @@ class StanModel:
             progress=progress,
             cancel_token=cancel_token,
             save_history=save_history,
+            history_path=history_path,
+            on_draws=on_draws,
             draws_path=draws_path,
             on_history=on_history,
         )
@@ -1518,7 +1621,11 @@ class StanModel:
         return self.variational(data, **kwargs)
 
     def vi_restarts(self, data=None, **kwargs):
-        """Run independent ADVI fits without pooling approximate draws."""
+        """Run independent ADVI fits without pooling approximate draws.
+
+        Use fresh ``history_directory`` and/or ``draws_directory`` paths for
+        per-run memory mappings. Callbacks carry the corresponding run IDs.
+        """
         from ._restarts import run_restarts
 
         return run_restarts(self, "vi", data, **kwargs)
@@ -1578,7 +1685,10 @@ class StanModel:
         progress=False,
         cancel_token=None,
         draws_path=None,
+        history_path=None,
+        on_draws=None,
         save_history=False,
+        on_history=None,
     ):
         """Native Gaussian Laplace approximation around a compatible mode."""
         check_cancel(cancel_token)
@@ -1614,6 +1724,9 @@ class StanModel:
             progress=progress,
             cancel_token=cancel_token,
             save_history=save_history,
+            on_history=on_history,
+            history_path=history_path,
+            on_draws=on_draws,
             draws_path=draws_path,
         )
         fit = self._service_fit(result, "laplace")
@@ -1653,6 +1766,8 @@ class StanModel:
         progress=False,
         cancel_token=None,
         draws_path=None,
+        history_path=None,
+        on_draws=None,
         save_history=False,
         on_history=None,
     ):
@@ -1670,7 +1785,7 @@ class StanModel:
             raise NotImplementedError(
                 "Multi-path currently requires calculate_lp and PSIS resampling"
             )
-        if multi and (save_history or on_history is not None):
+        if multi and (save_history or on_history is not None or history_path is not None):
             raise NotImplementedError(
                 "Per-path histories are not yet exposed for multi-path Pathfinder"
             )
@@ -1704,6 +1819,8 @@ class StanModel:
             progress=progress,
             cancel_token=cancel_token,
             save_history=save_history,
+            history_path=history_path,
+            on_draws=on_draws,
             draws_path=draws_path,
             on_history=on_history,
         )

@@ -1219,8 +1219,9 @@ LBFGS, BFGS and Newton use Stan's `save_iterations` service option when
 emitted optimizer state, the objective (`lp__`), the raw termination code
 (`converged__`), and the native constrained parameters, transformed parameters
 and generated quantities. The final row is the returned optimum, not an extra
-posterior draw. The history is allocated as rows arrive rather than as an array
-sized by the maximum iteration count. Capture is opt-in: evaluating transformed
+posterior draw. By default the in-memory history grows as rows arrive;
+`history_path` instead reserves a memory-mapped array for the maximum
+iteration count. Capture is opt-in: evaluating transformed
 parameters and generated quantities on intermediate states costs time and memory,
 may fail for some models, and consumes the output RNG. In particular stochastic
 generated quantities at the final point can differ from a final-only run even
@@ -1254,8 +1255,8 @@ in this numerical history. Laplace stores the already computed unconstrained mod
 log density, gradient and dense Hessian without recomputing derivatives; capture
 is opt-in and costs O(d^2) additional storage. Neither history is a checkpoint.
 
-Pass `on_history=callback` to optimize, vi or pathfinder to receive complete,
-immutable numerical batches on the calling thread. This automatically enables
+Pass `on_history=callback` to optimize, vi, single-path pathfinder or laplace_sample
+to receive complete, immutable numerical batches on the calling thread. This automatically enables
 capture; `start` and `stop` are row offsets, not iteration numbers. The final
 batch is delivered before returning the fit. Do not retain every copied batch
 unless needed, since the complete history is already stored in the result.
@@ -1431,11 +1432,12 @@ completion and flush. Never interpret a marked buffer as a complete fit.
 Paths and journal directories must be new; nothing is overwritten. Journal
 files contain completed published batches, and are committed by rename. This
 is not an fsync-based durable transaction log. Journals can be read after a
-cancelled run but cannot resume a native algorithm. The native history buffer
-is still in memory; journaling does not bound its size. Memory-mapped pages,
-metadata, analysis operations and batch copies can still consume RAM.
-`BatchJournal` can also be used as an ordinary `on_draws` or `on_history`
-callback outside a session.
+cancelled run but cannot resume a native algorithm. Native histories default
+to memory; `history_path` uses a separate float64 `.npy` memory map and
+valid-row sidecar. Memory-mapped pages, metadata, analysis operations and
+batch copies can still consume RAM. `BatchJournal` can also be used as an
+ordinary `on_draws` or `on_history` callback outside a session. The structured
+partial reader and lazy fit archive reader are described in [Workflows](workflows.md).
 
 ### Sampling CSV interchange
 
@@ -1522,9 +1524,9 @@ limits.
 
 Remaining work includes complete optimizer gradient/line-search histories,
 ADVI variational states, Pathfinder ELBO/internal matrices and per-path histories,
-serializable checkpoints and extensible native budgets, disk-backed native
-history storage, complete CSV/API compatibility, and cross-platform numerical
-and performance validation.
+serializable checkpoints and extensible native budgets, complete out-of-core
+intermediate storage, complete CSV/API compatibility, and cross-platform
+numerical and performance validation.
 
 
 ### Interactive ipywidgets dashboard

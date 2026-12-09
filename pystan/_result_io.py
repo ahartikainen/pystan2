@@ -337,3 +337,115 @@ def load_fit(path, *, format=None, engine="h5netcdf"):
     options = {"engine": "zarr", "consolidated": False} if format == "zarr" else {"engine": engine}
     with xr.open_datatree(path, **options, mask_and_scale=False) as tree:
         return from_archive_tree(tree)
+
+
+class FitArchive:
+    """Context-managed access to labeled and raw archive arrays without loading a fit.
+
+    A DataTree contains lazily indexed backend arrays (or Dask arrays when
+    chunks is supplied). Index before calling .load() or .values. No native
+    model is needed. Use inside a with-block, and load retained selections
+    before closing. Full reconstruction via load() remains eager.
+    """
+
+    def __init__(self, tree):
+        self._tree = tree
+        self._closed = False
+        self._validate(tree)
+
+    @staticmethod
+    def _validate(tree):
+        if "pystan_runs_schema" in tree.attrs:
+            count = len(tree.children)
+            if (
+                tree.attrs["pystan_runs_schema"] != 1
+                or not count
+                or set(tree.children) != {f"run_{i}" for i in range(1, count + 1)}
+            ):
+                raise ValueError("Invalid PyStan run collection archive")
+            for child in tree.children.values():
+                FitArchive._validate(child)
+        else:
+            schema = tree.attrs.get("pystan_result_schema")
+            if schema not in _READABLE_SCHEMAS or _ARCHIVE not in tree.children:
+                raise ValueError("Not a supported PyStan result archive")
+            ds = tree[_ARCHIVE].to_dataset()
+            if (
+                ds.attrs.get("pystan_schema_version") != schema
+                or "manifest" not in ds
+                or "native_values" not in ds
+                or ds.native_values.dims != ("native_row", "native_chain", "native_column")
+                or ds.native_values.dtype.kind != "f"
+                or ds.native_values.dtype.itemsize != 8
+            ):
+                raise ValueError("Invalid PyStan archive metadata")
+
+    @property
+    def tree(self):
+        """Lazy DataTree, including the private lossless storage group."""
+        if self._closed:
+            raise RuntimeError("Fit archive is closed")
+        return self._tree
+
+    @property
+    def run_count(self):
+        return len(self.tree.children) if "pystan_runs_schema" in self.tree.attrs else None
+
+    def _root(self, run):
+        tree = self.tree
+        if self.run_count is None:
+            if run is not None:
+                raise ValueError("This archive contains a single fit, not a run collection")
+            return tree
+        if type(run) is not int or not 1 <= run <= self.run_count:
+            raise ValueError("Specify a one-based run ID for a run collection")
+        return tree[f"run_{run}"]
+
+    def group(self, name, *, run=None):
+        """Read an analysis group as a lazily indexed xarray Dataset."""
+        return self._root(run)[name].to_dataset()
+
+    def native_values(self, *, run=None):
+        """Lossless native float64 (row, chain, scalar column) DataArray."""
+        return self.group(_ARCHIVE, run=run).native_values
+
+    def history_values(self, *, run=None):
+        """Lossless native history DataArray, or None when not captured."""
+        return self.group(_ARCHIVE, run=run).get("history_values")
+
+    def load(self, *, run=None):
+        """Materialize the full detached result, or just a selected restart."""
+        root = self.tree if run is None else self._root(run)
+        return from_archive_tree(root)
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            self._tree.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def open_fit(path, *, format=None, engine="h5netcdf", chunks=None):
+    """Open a local PyStan NetCDF/Zarr archive for lazy, selective inspection.
+
+    By default xarray's backend indexing is used (no Dask dependency). Pass
+    chunks='auto' or a dimension mapping to opt in to Dask. Coordinate/index
+    metadata may be read at opening; large numerical data stay on disk until
+    selected. The returned FitArchive must be closed.
+    """
+    import xarray as xr
+
+    path = Path(path).expanduser()
+    format = _format(path, format)
+    options = {"engine": "zarr", "consolidated": False} if format == "zarr" else {"engine": engine}
+    tree = xr.open_datatree(path, **options, chunks=chunks, cache=False, mask_and_scale=False)
+    try:
+        return FitArchive(tree)
+    except BaseException:
+        tree.close()
+        raise

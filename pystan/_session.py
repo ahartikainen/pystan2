@@ -112,6 +112,8 @@ class InferenceSession:
         else:
             kwargs["save_history"] = True
             kwargs["on_history"] = self._record
+            if method in {"vi", "variational"}:
+                kwargs["on_draws"] = self._record
         self._run = getattr(model, method)
         self._data = data
         self._kwargs = kwargs
@@ -149,6 +151,26 @@ class InferenceSession:
             with self._lock:
                 snapshot = tuple(self._batches)
             yield from snapshot
+
+    def partial_result(self):
+        """Return a labeled snapshot of published batches, possibly lagging a live pause.
+
+        Use cancel_and_collect for a stopped snapshot after all callbacks finish.
+        This is not a completed fit or a serializable native checkpoint.
+        """
+        from ._partial import PartialInference
+
+        return PartialInference(self.iter_batches(), state=self.status.state)
+
+    def cancel_and_collect(self):
+        """Cancel, join the service worker and return its published partial result."""
+        if self._thread is None:
+            raise RuntimeError("Enter the session first")
+        self.close()
+        exc = self._future.exception()
+        if exc is not None and not isinstance(exc, InferenceCancelled):
+            self._future.result()
+        return self.partial_result()
 
     def _worker(self):
         try:

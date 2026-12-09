@@ -739,3 +739,43 @@ Real upstream TBB/SUNDIALS, Stan compilation and actual Windows runtime
 execution remain unverified locally. The fixture tests are not proof of a
 successful full upstream build. Full CMake migration is intentionally deferred;
 CMake/Ninja still build the Python extension.
+
+## Advanced output storage and partial recovery (2026-12-09)
+
+- Private Stan model-library ABI remains 15; the pybind11 extension must be
+  rebuilt because its private history buffer and polling interfaces changed.
+  Existing compatible compiled model libraries need not be rebuilt. No new
+  mandatory dependencies and no change to archive schema 3.
+- Compiled the actual bridge on Linux with GCC and locally available pybind11
+  3.0.1 headers (rather than the pinned 3.1.0). Compiled synthetic native
+  fixture tests verify direct memory-mapped optimizer, ADVI, single-path
+  Pathfinder and Laplace history output, bounded publication copies, empty
+  ADVI histories, independent restart paths, cancellation, and approximation
+  draw publication without the ADVI center row.
+- Structured partial snapshots preserve actual row counts, chain/run IDs,
+  native scalar columns and warmup boundaries; older journal files still
+  load. They do not reconstruct a complete fit, original RNG or adaptation
+  state. The snapshot materializes published batches; read_batches is the
+  streaming reader. A history file left incomplete requires a journal for
+  safe recovery of the published prefix.
+- A counting xarray backend verifies selective lazy indexing, no raw draw
+  reads at construction, eager reconstruction on demand, and close behavior.
+  NetCDF/Zarr v2/v3 backend tests are included, but skipped locally because
+  the optional h5netcdf and Zarr packages are unavailable. Dask is optional
+  and was not tested locally. Restart collection selective access was tested
+  using an in-memory archive tree.
+- Final non-native regression: **232 passed, 39 skipped, 73 deselected**
+  (59.39 s); final focused storage/session/restart tests: 31 passed, 7 skipped.
+  Documentation and provenance tests: 10 passed, 1 skipped. Ruff 0.17.6
+  formatting and lint checks passed.
+- Native Stan/Math build tree unavailable locally; two new real-Stan tests
+  verify numerical history equivalence, publication and multichain recovery
+  in CI. Actual Windows native compilation and NetCDF/Zarr round trips are
+  still CI requirements. No claims of native speed or fixed peak RAM: memory
+  mapping moves numerical storage out of the C++ history vector, but OS page
+  caching, intermediate native states, copying, analysis and restart callback
+  queues still consume memory. The journal is not an fsync transaction log.
+- Exact serializable checkpoints, explicit mutable native algorithm objects,
+  dynamically extensible iteration budgets, rejected optimizer line searches,
+  ADVI distribution state trajectories, unresampled multipath proposals and
+  multipath per-path histories remain separate native development work.

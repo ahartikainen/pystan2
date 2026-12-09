@@ -81,8 +81,16 @@ struct History {
   std::mutex mutex;
   size_t width = 0, max_rows = 0, count = 0;
   std::vector<double> values;
+  // Optional caller-owned, writable C-contiguous float64 array. Library::run
+  // keeps the Python owner alive until all native callbacks have returned.
+  double* mapped = nullptr;
+  size_t mapped_rows = 0, mapped_width = 0;
+  bool disk_backed = false;
+  py::object mapped_owner; // assigned and destroyed with the GIL held
   void configure(size_t w, size_t limit) {
     std::lock_guard<std::mutex> lock(mutex);
+    if (disk_backed && (mapped_width != w || mapped_rows != limit))
+      throw std::invalid_argument("History buffer shape does not match native service");
     width = w;
     max_rows = limit;
     count = 0;
@@ -93,17 +101,22 @@ struct History {
     try {
       std::lock_guard<std::mutex> lock(h.mutex);
       if (!row || n != h.width || h.count >= h.max_rows) return 1;
-      h.values.insert(h.values.end(), row, row+n);
+      if (h.disk_backed) std::copy(row, row+n, h.mapped+h.count*h.width);
+      else h.values.insert(h.values.end(), row, row+n);
       ++h.count;
       return 0;
     } catch (...) { return 1; }
   }
-  py::array_t<double> since(size_t start) {
+  py::array_t<double> since(size_t start, size_t limit = std::numeric_limits<size_t>::max()) {
     std::lock_guard<std::mutex> lock(mutex);
     if (start > count) throw py::value_error("History offset exceeds published rows");
+    const size_t stop = start + std::min(count-start, limit);
     py::array_t<double> out(py::array::ShapeContainer{
-        static_cast<py::ssize_t>(count-start), static_cast<py::ssize_t>(width)});
-    if (start != count) std::copy(values.begin()+start*width, values.end(), out.mutable_data());
+        static_cast<py::ssize_t>(stop-start), static_cast<py::ssize_t>(width)});
+    if (start != stop) {
+      if (disk_backed) std::copy(mapped+start*width, mapped+stop*width, out.mutable_data());
+      else std::copy(values.begin()+start*width, values.begin()+stop*width, out.mutable_data());
+    }
     return out;
   }
 };
@@ -121,7 +134,7 @@ struct Progress {
     return py::make_tuple(started.load(std::memory_order_acquire),
                           saved.load(std::memory_order_acquire));
   }
-  py::array_t<double> history_since(size_t start) { return history.since(start); }
+  py::array_t<double> history_since(size_t start, size_t limit) { return history.since(start, limit); }
 };
 
 using Model = std::unique_ptr<void, decltype(&ps_destroy)>;
@@ -493,6 +506,33 @@ class Library {
     History local_history;
     auto& history = progress ? progress->history : local_history;
     const bool save_history = settings.contains("save_history") && settings["save_history"].cast<bool>();
+    py::array history_buffer;
+    {
+      std::lock_guard<std::mutex> lock(history.mutex);
+      history.disk_backed = false;
+      history.mapped = nullptr;
+      history.mapped_owner = py::none();
+      history.count = 0;
+      history.width = 0;
+      history.max_rows = 0;
+      history.values.clear();
+    }
+    if (settings.contains("history_buffer")) {
+      if (!save_history || !py::isinstance<py::array>(settings["history_buffer"]))
+        throw py::value_error("History buffer requires save_history and a NumPy array");
+      history_buffer = settings["history_buffer"].cast<py::array>();
+      if (history_buffer.ndim() != 2 || !history_buffer.dtype().is(py::dtype::of<double>()) ||
+          !(history_buffer.flags() & py::array::c_style) || !history_buffer.writeable() ||
+          history_buffer.shape(1) <= 0)
+        throw py::value_error("Expected a writable C-order float64 history array");
+      // Set before entering the plugin; history polling may run concurrently.
+      std::lock_guard<std::mutex> lock(history.mutex);
+      history.mapped_owner = history_buffer;
+      history.disk_backed = true;
+      history.mapped = static_cast<double*>(history_buffer.mutable_data());
+      history.mapped_rows = static_cast<size_t>(history_buffer.shape(0));
+      history.mapped_width = static_cast<size_t>(history_buffer.shape(1));
+    }
     if (save_history) {
       if (o.algorithm >= 2 && o.algorithm <= 4) {
         if (rows != 1 || !selected.empty() || o.samples < 1)
@@ -572,7 +612,13 @@ class Library {
     if (code != 0) throw std::runtime_error("Stan service failed (" + std::to_string(code) + "): " + error.data());
     if (profile || return_tuning || save_history || return_initial) {
       py::dict result;
-      if (save_history) result["history"] = history.since(0);
+      if (save_history) {
+        if (history.disk_backed) {
+          // Return only committed rows as a view of the original mapping.
+          result["history"] = history_buffer.attr("__getitem__")(
+              py::slice(0, static_cast<py::ssize_t>(history.count), 1));
+        } else result["history"] = history.since(0);
+      }
       if (return_initial && initial.seen) {
         py::array_t<double> unconstrained(initial_u.size()), constrained(initial_c.size());
         std::copy(initial_u.begin(), initial_u.end(), unconstrained.mutable_data());
@@ -610,7 +656,8 @@ PYBIND11_MODULE(_native, m) {
       .def("grant", &Cancel::grant).def("release_all", &Cancel::release_all)
       .def_property_readonly("interrupted", [](const Cancel& c){ return c.observed.load(); });
   py::class_<Progress>(m, "Progress").def(py::init<>()).def("snapshot", &Progress::snapshot)
-      .def("history_since", &Progress::history_since);
+      .def("history_since", &Progress::history_since, py::arg("start"),
+           py::arg("limit") = std::numeric_limits<size_t>::max());
   py::class_<BoundModel>(m, "BoundModel")
       .def_readonly("metadata", &BoundModel::metadata)
       .def_readonly("num_params", &BoundModel::num_params)

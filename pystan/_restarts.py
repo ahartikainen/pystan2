@@ -3,12 +3,13 @@
 from collections.abc import Mapping
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import replace
+from pathlib import Path
 from queue import Empty, SimpleQueue
 
 import numpy as np
 
 from ._cancel import CancellationToken, bind_cancel, check_cancel
-from ._progress import HistoryBatch, ProgressReporter
+from ._progress import DrawBatch, HistoryBatch, ProgressReporter
 from .fit import StanOptimization, StanVariational
 
 
@@ -141,6 +142,9 @@ def run_restarts(
     threads=1,
     progress=False,
     on_history=None,
+    on_draws=None,
+    history_directory=None,
+    draws_directory=None,
     cancel_token=None,
     **kwargs,
 ):
@@ -158,6 +162,20 @@ def run_restarts(
     workers = _workers(parallel_runs, count, threads)
     if on_history is not None and not callable(on_history):
         raise TypeError("on_history must be callable")
+    if on_draws is not None and (method != "vi" or not callable(on_draws)):
+        raise TypeError("on_draws requires a callable and VI restarts")
+    if draws_directory is not None and method != "vi":
+        raise ValueError("draws_directory is only available for VI restarts")
+    directories = {}
+    for key, directory in (("history_path", history_directory), ("draws_path", draws_directory)):
+        if count > 1 and kwargs.get(key) is not None:
+            raise ValueError(f"Use {key.removesuffix('_path')}_directory for multiple restarts")
+        if directory is not None:
+            if kwargs.get(key) is not None:
+                raise ValueError(f"Specify either {key} or its directory")
+            directories[key] = Path(directory).expanduser().resolve()
+    if len(set(directories.values())) != len(directories):
+        raise ValueError("History and draw directories must be distinct")
     check_cancel(cancel_token)
     base_seed = _seed(seed)
     seeds = _restart_seeds(base_seed, count)
@@ -168,6 +186,8 @@ def run_restarts(
         for encoded, radius in _inits(inits, ids, 2.0)
     ]
     data = _json_mapping(data)
+    for path in directories.values():
+        path.mkdir(parents=True, exist_ok=False)
     tokens = [CancellationToken() for _ in ids]
     group = _CancelGroup(tokens)
     reporter = ProgressReporter(progress, ids, None, method=method)
@@ -184,9 +204,18 @@ def run_restarts(
         def publish_history(batch):
             mailbox.put(replace(batch, run_id=run_id))
 
+        options = dict(kwargs)
+        for key, path in directories.items():
+            options[key] = path / f"run_{run_id:04d}.npy"
+        if on_draws is not None:
+
+            def publish_draws(batch):
+                mailbox.put(replace(batch, chain_id=run_id))
+
+            options["on_draws"] = publish_draws
         return getattr(model, method)(
             data,
-            **kwargs,
+            **options,
             inits=initial[index],
             seed=seeds[index],
             threads=threads,
@@ -203,6 +232,8 @@ def run_restarts(
                 return
             if isinstance(item, HistoryBatch):
                 on_history(item)
+            elif isinstance(item, DrawBatch):
+                on_draws(item)
             else:
                 reporter.update(item)
 
@@ -217,10 +248,13 @@ def run_restarts(
                     for future in done:
                         results[futures[future]] = future.result()
                 drain()
-            except BaseException:
+            except BaseException as exc:
                 group.request()
                 for future in futures:
                     future.cancel()
+                if any(f.done() and not f.cancelled() and f.exception() is exc for f in futures):
+                    wait(futures)
+                    drain()
                 raise
     finally:
         reporter.close()

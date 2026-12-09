@@ -62,7 +62,11 @@ compile, infer, extract or save results.
   older readers may reject these fields, whereas this reader handles old files.
 - Sessions suspend running services, including independently gated sampling chains; dynamically extended budgets, exact
   cross-process algorithm checkpoints, and all optimizer/VI/Pathfinder internal
-  histories remain separate work. There is no WASM backend in this release.
+  histories remain separate work. `history_path` stores existing numerical
+  history schemas directly in a memory map. `read_partial()` and
+  `session.cancel_and_collect()` preserve only published rows, with separate
+  chain/run lengths; `open_fit()` reads saved arrays lazily without changing
+  the eager `load_fit()` contract. There is no WASM backend in this release.
 - Real pinned Stan/Math builds and optional storage/plotting packages need CI
   validation. See `VALIDATION.md` for exact local test scope.
 

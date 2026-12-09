@@ -70,15 +70,15 @@ def read_batches(path):
             yield cls(**fields, values=values)
 
 
-def allocate_draws(shape, path=None):
+def _allocate(shape, path, *, fortran_order, kind):
     if path is None:
-        return np.empty(shape, dtype=np.float64, order="F"), None
+        return np.empty(shape, dtype=np.float64, order="F" if fortran_order else "C"), None
     path = Path(path).absolute()
     marker = path.with_name(path.name + ".incomplete")
     # Never overwrite output from another invocation. A cancelled/failed run
     # retains the marker; its raw allocation is NOT a valid complete result.
     with marker.open("x", encoding="utf-8") as stream:
-        stream.write("Raw draw allocation is incomplete. Do not use as a complete fit.\n")
+        stream.write(f"Raw {kind} allocation is incomplete. Do not use as a complete result.\n")
     try:
         with path.open("xb"):
             pass
@@ -87,13 +87,74 @@ def allocate_draws(shape, path=None):
         raise
     try:
         array = np.lib.format.open_memmap(
-            path, mode="w+", dtype=np.float64, shape=shape, fortran_order=True
+            path, mode="w+", dtype=np.float64, shape=shape, fortran_order=fortran_order
         )
     except BaseException:
         path.unlink(missing_ok=True)
         marker.unlink(missing_ok=True)
         raise
     return array, marker
+
+
+def allocate_draws(shape, path=None):
+    return _allocate(shape, path, fortran_order=True, kind="draw")
+
+
+def allocate_history(shape, path):
+    path = Path(path).absolute()
+    if path.with_name(path.name + ".json").exists():
+        raise FileExistsError(path.with_name(path.name + ".json"))
+    return _allocate(shape, path, fortran_order=False, kind="history")
+
+
+def complete_history(array, marker, rows, columns, method):
+    """Publish the valid row count only after the native service has returned."""
+    array.flush()
+    path = Path(array.filename)
+    record = {
+        "schema": 1,
+        "method": method,
+        "columns": list(columns),
+        "capacity": array.shape[0],
+        "valid_rows": rows,
+    }
+    # The incomplete marker remains until both data and metadata are available.
+    sidecar = path.with_name(path.name + ".json")
+    with sidecar.open("x", encoding="utf-8") as stream:
+        json.dump(record, stream, allow_nan=False)
+    marker.unlink()
+
+
+def open_history(path):
+    """Open completed native history as a read-only labeled memory mapping.
+
+    Returns a HistoryBatch. Unused preallocated rows are never exposed. A
+    cancelled history allocation is deliberately not readable here; recover
+    published rows through a BatchJournal instead.
+    """
+    path = Path(path).expanduser().absolute()
+    if path.with_name(path.name + ".incomplete").exists():
+        raise ValueError("History allocation is incomplete; read the batch journal instead")
+    record = json.loads(path.with_name(path.name + ".json").read_text(encoding="utf-8"))
+    columns = tuple(record["columns"])
+    raw = np.load(path, mmap_mode="r", allow_pickle=False)
+    rows = record["valid_rows"]
+    if (
+        record["schema"] != 1
+        or not isinstance(record["method"], str)
+        or not all(isinstance(c, str) and c for c in columns)
+        or not columns
+        or len(set(columns)) != len(columns)
+        or type(rows) is not int
+        or raw.dtype != np.float64
+        or raw.ndim != 2
+        or raw.shape != (record["capacity"], len(columns))
+        or not 0 <= rows <= raw.shape[0]
+    ):
+        raise ValueError("Invalid native history allocation metadata")
+    values = raw if rows == raw.shape[0] else raw[:rows]
+    values.setflags(write=False)
+    return HistoryBatch(1, record["method"], 0, rows, columns, values)
 
 
 def complete_draws(array, marker):

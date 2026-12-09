@@ -42,6 +42,7 @@ class DrawBatch:
     warmup_rows: int
     columns: tuple[str, ...]
     values: np.ndarray
+    method: str | None = None  # old journals did not record the method
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,11 @@ class HistoryBatch:
     stop: int
     columns: tuple[str, ...]
     values: np.ndarray
+
+
+def batch_rows(width):
+    """Keep publication copies near 8 MiB (one indivisible row may exceed it)."""
+    return max(1, (8 * 1024**2) // max(1, width * 8))
 
 
 def _metrics_text(metrics):

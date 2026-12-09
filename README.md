@@ -93,6 +93,9 @@ The examples do not download data or require a hosted inference service.
   artificial draws, and approximations use `sample` rather than MCMC chains.
 - Native fit archives preserve numerical output, labels, diagnostics and
   histories. CSV is a numerical exchange format, not a native checkpoint.
+- Optional disk-backed draws and histories, structured partial-run recovery,
+  and lazy NetCDF/Zarr archive inspection are documented in the
+  [workflows guide](docs/workflows.md).
 
 See the [remaining work and release checks](docs/index.md#release-checklist)
 before treating this development branch as a stable release.

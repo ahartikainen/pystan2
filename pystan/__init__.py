@@ -6,11 +6,12 @@ from ._cancel import CancellationToken, InferenceCancelled
 from ._csv import load_csv
 from ._external import ExternalFunction
 from ._notebook import NotebookInference
+from ._partial import PartialInference, PartialStream, read_partial
 from ._progress import HistoryBatch
 from ._restarts import InferenceRuns
-from ._result_io import load_fit
+from ._result_io import FitArchive, load_fit, open_fit
 from ._session import InferenceSession, SessionStatus
-from ._stream import BatchJournal, read_batches
+from ._stream import BatchJournal, open_history, read_batches
 from ._tuning import SamplingTuning
 from .diagnostics import check_hmc_diagnostics
 from .fit import (
@@ -45,6 +46,12 @@ __all__ = [
     "SessionStatus",
     "BatchJournal",
     "read_batches",
+    "PartialInference",
+    "PartialStream",
+    "read_partial",
+    "open_history",
+    "FitArchive",
+    "open_fit",
     "StanFit",
     "StanMCMC",
     "StanFixedParam",

@@ -122,8 +122,27 @@ for batch in pystan.read_batches("batches"):
 
 After cancellation, the raw allocation can contain incomplete rows; consume
 only the published batches. The batch journal is recoverable numerical output,
-not a full fit or sufficient data for exact restart. Native histories are
-still held in memory.
+not a full fit or sufficient data for exact restart. Use `read_partial()` to
+reconstruct independent, labeled streams without padding shorter chains.
+
+```python
+partial = pystan.read_partial("batches")
+for chain_id, chain in partial.chains.items():
+    print(chain_id, chain.num_rows, chain.num_warmup)
+    print(chain.variable("mu"))
+print(partial.to_datatree())
+```
+
+A live session also provides `partial_result()` (a snapshot of rows published
+so far, which can lag a pause) and `cancel_and_collect()` (request cancellation,
+join the worker, then assemble the snapshot). Histories use their own run
+IDs; approximate draws are under `partial.approximations`, not MCMC chains.
+The partial DataTree has no posterior group and should not be used for
+convergence diagnostics. A bare journal has no recorded terminal state, so
+`read_partial()` reports `state="unknown"`. Chains without published rows are
+absent; neither original model/data provenance nor a resumable state can be
+recovered from the journal alone. The structured reader materializes all
+published rows; iterate `read_batches()` for bounded-memory access.
 
 ## Historical API adapters
 
@@ -180,4 +199,77 @@ result excludes that row without copying the draw matrix. These files are raw
 numerical buffers, not portable fit archives. Labels, transformations and
 analysis may allocate additional arrays. Optimizer gradient evaluation repeats
 log-density calculations at accepted history points, not rejected line-search
-points. Native histories and intermediate Pathfinder proposals remain in memory.
+points. Native intermediate Pathfinder proposals remain in memory.
+
+### Disk-backed histories and approximation journals
+
+```python
+opt = model.optimize(data, history_path="optimizer-history.npy")
+vi = model.vi(data, draws=10000, draws_path="vi-draws.npy", history_path="vi-history.npy")
+trace = pystan.open_history("vi-history.npy")
+print(trace.columns, trace.values.shape)
+```
+
+`history_path` enables capture even if `save_history=False`. It works with
+LBFGS, BFGS, Newton, meanfield/fullrank ADVI, single-path Pathfinder and
+Laplace. Native callbacks write directly to a C-contiguous float64 memory map;
+`fit.history_array` is a read-only view over the committed prefix. A history
+allocation reserves the maximum number of rows for the configured iteration
+budget. The adjacent `.json` file records the valid row count and scalar
+column names. Keep both files together. Never read a raw allocation with an
+`.incomplete` marker as a completed result. `open_history()` refuses those
+files; use an independent journal to recover their published prefix.
+
+```python
+journal = pystan.BatchJournal("vi-batches")
+vi = model.vi(data, on_draws=journal, on_history=journal, history_path="vi-trace.npy")
+partial = pystan.read_partial("vi-batches")
+print(partial.approximations[1].variable("mu"))
+```
+
+VI, single- and multi-path Pathfinder and Laplace now accept `on_draws`.
+ADVI center rows are not published as approximate draws. Laplace also accepts
+`on_history`, although its single diagnostic record is emitted only after
+successful service completion. All numerical batch callbacks run on the
+calling Python thread. Publication uses copies of committed rows, split into
+batches of approximately 8 MiB or less (an indivisible wider row is the
+exception). Python analysis and serialization may still allocate memory;
+this feature moves native history storage, not every intermediate, to disk.
+Multipath per-path histories and unresampled proposals are not exposed yet.
+
+For independent restarts, use fresh directories, rather than a shared file:
+
+```python
+runs = model.vi_restarts(
+    data,
+    runs=4,
+    parallel_runs=2,
+    seed=42,
+    history_directory="restart-histories",
+    draws_directory="restart-draws",
+)
+```
+
+Each run owns `run_0001.npy`, `run_0002.npy`, etc. in its respective
+folder. Optimizer restarts accept `history_directory` as well. VI restart
+callbacks preserve run identity and are dispatched on the calling thread.
+
+### Selective access to a saved fit
+
+```python
+with pystan.open_fit("posterior.zarr") as archive:
+    mu = archive.group("posterior").mu.isel(draw=slice(0, 100)).load()
+    raw = archive.native_values().isel(native_row=slice(0, 100)).load()
+    history = archive.history_values()  # None if not captured
+    # archive.load() would reconstruct the complete fit in memory.
+```
+
+`open_fit()` reads NetCDF/Zarr archive metadata and provides lazy xarray
+backend access without reconstructing the complete fit or requiring Dask.
+Apply `.isel()` or `.sel()` before loading values. Pass `chunks="auto"` or
+an appropriate dimension mapping if you have Dask and want chunked arrays.
+Use `run=1` (one-based) for a restart collection. `archive.load(run=1)` loads
+only that result; `archive.load()` loads the complete collection. Load any
+selections you need before leaving the context manager. `load_fit()` retains
+its existing eager behavior. This is a storage reader, not a lazy native
+`StanFit` or a live inference checkpoint.

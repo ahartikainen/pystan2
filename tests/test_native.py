@@ -904,3 +904,67 @@ def test_multichain_session_equivalence(models):
     np.testing.assert_array_equal(actual.draws(inc_warmup=True), expected.draws(inc_warmup=True))
     np.testing.assert_array_equal(actual.inverse_metric, expected.inverse_metric)
     np.testing.assert_array_equal(actual.step_size, expected.step_size)
+
+
+def test_native_disk_histories_and_approximation_batches(models, tmp_path):
+    from pystan import PartialInference, open_history
+
+    model, _ = models
+    data = {"N": 3, "y": [1.0, 1.0, 1.0]}
+    options = (
+        ("optimize", {"iter": 30, "jacobian": True}),
+        ("vi", {"iter": 60, "eval_elbo": 10, "adapt_engaged": False, "draws": 15}),
+        ("pathfinder", {"num_draws": 60, "num_elbo_draws": 10, "inits": {"mu": -1.5}}),
+        ("laplace_sample", {"draws": 20, "mode": {"mu": 0.75}}),
+    )
+    for method, kwargs in options:
+        run = getattr(model, method)
+        expected = run(data, seed=31, save_history=True, **kwargs)
+        batches = []
+        path = tmp_path / f"{method}.npy"
+        callback = {} if method == "optimize" else {"on_draws": batches.append}
+        actual = run(
+            data, seed=31, history_path=path, on_history=batches.append, **kwargs, **callback
+        )
+        history = open_history(path)
+        np.testing.assert_array_equal(history.values, actual.history_array)
+        # ADVI elapsed wall time is not deterministic across runs.
+        cols = [0, 2] if method == "vi" else slice(None)
+        np.testing.assert_array_equal(
+            actual.history_array[:, cols], expected.history_array[:, cols]
+        )
+        partial = PartialInference(batches)
+        np.testing.assert_array_equal(
+            next(iter(partial.histories.values())).values, actual.history_array
+        )
+        if method != "optimize":
+            np.testing.assert_array_equal(partial.approximations[1].values, actual.draws()[:, 0])
+            np.testing.assert_array_equal(actual.draws(), expected.draws())
+        else:
+            np.testing.assert_array_equal(actual.to_numpy(), expected.to_numpy())
+
+
+def test_native_partial_session_cancel(models, tmp_path):
+    from pystan import read_partial
+
+    model, _ = models
+    data = {"N": 3, "y": [1.0, 1.0, 1.0]}
+    journal = tmp_path / "journal"
+    with model.session(
+        data,
+        chains=2,
+        parallel_chains=2,
+        iter_warmup=40,
+        iter_sampling=20,
+        save_warmup=True,
+        seed=42,
+        batch_directory=journal,
+    ) as session:
+        session.advance(45)
+        partial = session.cancel_and_collect()
+    assert partial.state == "cancelled"
+    recovered = read_partial(journal)
+    assert set(recovered.chains) == {1, 2}
+    for stream in recovered.chains.values():
+        assert stream.num_warmup == 40
+        assert stream.num_rows == 45

@@ -14,6 +14,9 @@ import numpy as np
 from ._arviz import inference_tree as inference_tree
 from ._arviz import to_arviz as to_arviz
 from ._cancel import CancellationToken
+from ._partial import read_partial as read_partial
+from ._result_io import open_fit as open_fit
+from ._stream import open_history as open_history
 from .model import StanModel, _json_mapping, _seed
 
 
