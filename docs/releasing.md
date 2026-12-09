@@ -20,8 +20,8 @@ Before tagging a release:
    install the built wheel in a new venv outside the checkout; test that ArviZ
    is not installed and that native inference works on Linux.
 5. Confirm the documentation site and download the notebooks. Tag the exact
-   commit with `v` followed by the package version. Tag builds create versioned
-   HTML artifacts without replacing the selected branch's live Pages site.
+   commit with `v` followed by the package version. Manually dispatch the Documentation workflow on the tag to create a
+   version-specific HTML artifact without replacing the live Pages site.
 6. Publish only validated artifacts through an explicitly chosen distribution
    channel. No workflow automatically uploads to PyPI or impersonates the
    official package. Preserve the commit, toolchain and validation reports.

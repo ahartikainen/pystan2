@@ -44,8 +44,10 @@ def stage_docs(example_output=None):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
     if __package__:
+        from .docs_provenance import write_provenance
         from .generate_reference import generate
     else:
+        from docs_provenance import write_provenance
         from generate_reference import generate
 
     (DESTINATION / "docs" / "api-index.md").write_text(generate(ROOT), encoding="utf-8")
@@ -87,6 +89,7 @@ def stage_docs(example_output=None):
     (DESTINATION / "docs" / "example-results.md").write_text(
         "\n".join(lines) + "\n", encoding="utf-8"
     )
+    write_provenance(ROOT, DESTINATION)
     print(f"Staged {len(sources)} public files in {DESTINATION}")
 
 

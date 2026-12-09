@@ -1,9 +1,5 @@
 name: Documentation
 on:
-  push:
-    branches: ['**']
-    tags: ['v2.*']
-  pull_request:
   workflow_dispatch:
     inputs:
       include_example_outputs:
@@ -45,8 +41,7 @@ jobs:
           if-no-files-found: error
   build:
     needs: examples
-    # DOCS_BRANCH is a repository Actions variable, not a workflow input.
-    if: ${{ always() && (needs.examples.result == 'success' || needs.examples.result == 'skipped') && (github.event_name != 'push' || github.ref_type == 'tag' || github.ref_name == (vars.DOCS_BRANCH || 'restructure')) }}
+    if: ${{ always() && (needs.examples.result == 'success' || needs.examples.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -65,7 +60,7 @@ jobs:
       - run: python tools/stage_docs.py ${{ needs.examples.result == 'success' && '--example-output example-output' || '' }}
       - name: Build and validate links
         env:
-          DOCS_SITE_URL: ${{ vars.DOCS_SITE_URL }}
+          DOCS_SITE_URL: https://ahartikainen.github.io/pystan2/
         run: python -m mkdocs build --strict
       - name: Upload HTML for inspection
         uses: actions/upload-artifact@v4
@@ -74,13 +69,13 @@ jobs:
           path: build/docs-site/
           if-no-files-found: error
       - name: Prepare Pages deployment
-        if: github.event_name != 'pull_request' && github.ref_type == 'branch' && github.ref_name == (vars.DOCS_BRANCH || 'restructure')
+        if: github.event_name == 'workflow_dispatch' && github.ref_type == 'branch'
         uses: actions/upload-pages-artifact@v4
         with:
           path: build/docs-site/
 
   deploy:
-    if: github.event_name != 'pull_request' && github.ref_type == 'branch' && github.ref_name == (vars.DOCS_BRANCH || 'restructure')
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'branch'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10

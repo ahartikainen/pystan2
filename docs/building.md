@@ -5,40 +5,45 @@ Markdown to a searchable static HTML website using Material for MkDocs; this doe
 install PyStan or require a C++ compiler. The native CI workflow separately runs
 real inference tutorials and uploads their generated plots and tables.
 
-## Choose the publishing branch
-
-In the GitHub repository, open **Settings → Secrets and variables → Actions →
-Variables**. Create a repository variable `DOCS_BRANCH` with the source branch
-name, for example `restructure`. If the variable is absent, `restructure` is
-used. The chosen branch must contain the documentation workflow and files.
+## Publish manually from any branch
 
 In **Settings → Pages**, select **GitHub Actions** as the publishing source.
-If the `github-pages` deployment environment restricts deployment branches,
-allow the chosen branch in **Settings → Environments → github-pages**. For
-safety, keep the deployment restriction aligned with `DOCS_BRANCH`. GitHub Pages
-may expose the documentation publicly; review what is published first.
+No custom secrets or repository variables are needed. GitHub provides the
+workflow's temporary token automatically. If the `github-pages` deployment
+environment restricts branches, allow the branches you intend to publish from.
+Only publish documentation you intend to make accessible through Pages.
 
-An optional repository variable `DOCS_SITE_URL` can contain the final canonical
-site URL, for example `https://ahartikainen.github.io/pystan2/`. Set it to the
-actual Pages URL if you want canonical URLs and a sitemap. Relative navigation
-works even without it.
+Open **Actions → Documentation → Run workflow**, select the source branch
+(for example `update/restucture2`), and optionally enable the executed tutorial
+outputs. The selected commit is checked out for both the examples and HTML
+build. A successful deployment replaces the currently published site.
+Ordinary pushes, pull requests and tags do not trigger this workflow.
+A manual run on a tag builds an artifact but does not deploy Pages.
 
-| Event | Build HTML | Publish Pages |
-| --- | --- | --- |
-| Push to selected branch | Yes | Yes |
-| Push to another branch | No | No |
-| Release tag `v2.*` | Yes (version-specific artifact) | No |
-| Pull request | Yes | No |
-| Manual run from selected branch | Yes | Yes |
-| Manual run from another branch | Yes | No |
+GitHub requires the workflow file to exist on the default branch (`develop`)
+before exposing manual dispatch. Copy just `.github/workflows/docs.yml` to
+that branch once if the button is missing; the other documentation and source
+files only need to exist on the selected build branch. You need not change
+the default branch or merge the modernization into it.
 
-Use **Actions → Documentation → Run workflow** and the branch selector for
-manual builds. GitHub only exposes manual dispatch if the workflow also exists
-on the repository's default branch. Each built site is uploaded as a
-`documentation-site` artifact, including preview builds. Publishing uses a
-separate job with Pages-specific permissions and does not commit generated
-files to the source branch or require a `gh-pages` branch. Changing the variable
-alone does not initiate a build; push or manually run the chosen branch.
+The equivalent command, after manual dispatch is enabled, is:
+
+```sh
+gh workflow run docs.yml --repo ahartikainen/pystan2 --ref update/restucture2
+```
+
+Each build uploads a `documentation-site` HTML artifact. Re-running an older
+run uses its original commit, not the current branch tip; dispatch a new run
+for the latest revision. No `gh-pages` branch is required.
+
+## Identify the documentation revision
+
+Every built page has a source-revision footer. The [build information](build-info.md)
+page records the full checked-out Git commit, source ref, UTC staging time,
+working-tree status, and (in Actions) a link to the exact workflow run. A
+machine-readable `build-info.json` is included at the site root. CI refuses mismatched checkout and event SHAs. Local dirty trees are marked, and source archives
+without Git metadata explicitly report an unknown revision. This describes the
+documentation source, not a claim that every example or native test ran.
 
 ## Build locally
 
@@ -71,8 +76,7 @@ separate. Do not edit files under `build/docs-source/`.
 - Edit `mkdocs.yml` for navigation, search and theme settings.
 
 The theme uses system fonts, local assets, and the browser's light/dark preference
-by default. No external font or script service is required. The Pages workflow
-and `DOCS_BRANCH` publishing selection are unchanged.
+by default. No external font or script service is required. Publishing is manual, using the Actions branch selector.
 
 Material for MkDocs is pinned as a documentation-only dependency. Its upstream
 maintenance is scheduled to end in May 2027; evaluate its successor separately
@@ -86,6 +90,6 @@ Stan tutorials before generating the HTML. The results page embeds their
 plots and links the numerical tables. This is intentionally opt-in because
 native compilation is much slower than building HTML.
 
-Release tags generate HTML artifacts for the exact tagged commit, without
+Manual tag builds generate HTML artifacts for the exact tagged commit, without
 publishing over the selected branch. A hosted version-switcher is not yet
 configured.

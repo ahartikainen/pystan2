@@ -24,6 +24,7 @@ xarray and optional ArviZ. No HTTP inference server is required.
 </div>
 
 PyStan 2.2026.12.5 · Stan 2.40.0 · Stan Math 5.4.0 · Python 3.12+
+· [Build information](docs/build-info.md)
 {: .ps-meta }
 
 </div>

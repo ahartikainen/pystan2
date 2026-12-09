@@ -46,6 +46,8 @@ theme:
     - content.tabs.link
 extra_css:
   - assets/stylesheets/pystan.css
+hooks:
+  - tools/docs_provenance_hook.py
 plugins:
   - search
 markdown_extensions:
@@ -85,4 +87,5 @@ nav:
       - Validation: VALIDATION.md
       - Performance benchmarks: benchmarks/paired-windows-2026-12-08.md
       - Building documentation: docs/building.md
+      - Build information: docs/build-info.md
       - Release and migration: docs/releasing.md
