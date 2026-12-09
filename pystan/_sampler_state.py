@@ -430,6 +430,10 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
         Every warmup transition is written, including generated quantities.
         No warmup draw is exposed through a posterior fit.
         """
+        return self._warmup(n, coords=coords, dims=dims, draws_path=draws_path)
+
+    def _warmup(self, n, *, coords=None, dims=None, draws_path=None, raw_fit=False):
+        """Internal journal access to all scalar warmup columns."""
         with self._lock:
             self._require_open()
             iteration, _, _, _, _, _ = self._native.inspect()
@@ -440,7 +444,9 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
             n = remaining if n is None else _int(n, "n", 1)
             if n > remaining:
                 raise ValueError("Warmup block exceeds the configured warmup schedule")
-            return self._draw_block(n, phase=1, coords=coords, dims=dims, draws_path=draws_path)
+            return self._draw_block(
+                n, phase=1, coords=coords, dims=dims, draws_path=draws_path, raw_warmup=raw_fit
+            )
 
     def advance(self, n=1, *, coords=None, dims=None, draws_path=None):
         """Return the next n posterior transitions with the existing tuning/RNG."""
@@ -457,7 +463,7 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
         )
         return _Layout.from_metadata(self._bound.metadata, columns)[0]
 
-    def _draw_block(self, n, *, phase, coords, dims, draws_path):
+    def _draw_block(self, n, *, phase, coords, dims, draws_path, raw_warmup=False):
         before = self._native.inspect()[0]
         layout = self._layout()
         raw, marker = allocate_draws((n, 1, len(layout.columns)), draws_path)
@@ -466,7 +472,7 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
             fit = self._make_fit(raw, before, phase, coords, dims, (self.state,))
             result = (
                 _warmup_tree(fit, before, self._metadata_value["settings"]["warmup"])
-                if phase
+                if phase and not raw_warmup
                 else fit
             )
             complete_draws(raw, marker)

@@ -1410,6 +1410,19 @@ A session does not provide a serializable RNG/adaptation checkpoint, a new
 iteration budget, or continuation after the worker exits. Partial output can
 lag behind the suspension counter until the polling loop publishes it.
 
+### Transactional explicit inference runs
+
+`model.checkpoint_run(directory, data, method="sample", **options)` creates a
+`pystan.CheckpointRun`; `model.resume_run(directory)` restores the latest
+committed generation. Unlike `session()`, it owns the explicit native algorithm
+and can be reopened after process exit. Its `advance`, `warmup`, and `adapt`
+methods checkpoint each complete block; `submit` provides asynchronous access,
+`pause` stops between commits, and `recover` rolls back a failed block. All
+committed sampling output can be retrieved as a single `StanMCMC` using `fit()`.
+No native ABI or standalone checkpoint format changes are needed. See
+[Persistent explicit inference runs](workflows.md#persistent-explicit-inference-runs)
+for the full lifecycle, persistence contract, and limitations.
+
 ### Disk-backed draw buffers and partial output
 
 ```python
@@ -1641,8 +1654,9 @@ requests are checked at ELBO evaluations and center/draw output boundaries,
 including when history is disabled, not at every stochastic gradient step.
 Warm restarts remain an MCMC feature. Parallel MCMC chains use the existing
 `parallel_chains` setting. Independent optimizer/VI restarts are available
-through the separate API below; true native continuation and disk checkpoints
-remain separate work.
+through the separate explicit APIs; the transactional `checkpoint_run()` API
+supports native continuation and disk checkpoints but does not yet have a
+live widget interface.
 The dashboard permits only one active run at a time; don't mutate its data,
 model state or external functions during inference, or assume concurrently
 running dashboards with stateful external functions are safe. User-supplied

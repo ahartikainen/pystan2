@@ -250,6 +250,10 @@ class SamplerCollection(_SamplerBlocks):
 
     def warmup(self, n=None, *, coords=None, dims=None, draws_path=None):
         """Advance each chain by n warmup transitions (or all remaining)."""
+        return self._warmup(n, coords=coords, dims=dims, draws_path=draws_path)
+
+    def _warmup(self, n, *, coords=None, dims=None, draws_path=None, raw_fit=False):
+        """Internal journal access to all scalar warmup columns."""
         with self._lock:
             self._require_open()
             remaining = self.state[0].warmup_remaining
@@ -258,7 +262,7 @@ class SamplerCollection(_SamplerBlocks):
             n = remaining if n is None else _int(n, "n", 1)
             if n > remaining:
                 raise ValueError("Warmup block exceeds the configured warmup schedule")
-            return self._block(n, 1, coords, dims, draws_path)
+            return self._block(n, 1, coords, dims, draws_path, raw_warmup=raw_fit)
 
     def advance(self, n=1, *, coords=None, dims=None, draws_path=None):
         """Return n more posterior draws per chain, in the original order."""
@@ -272,7 +276,7 @@ class SamplerCollection(_SamplerBlocks):
     def step(self):
         return self.advance(1)
 
-    def _block(self, n, phase, coords, dims, draws_path):
+    def _block(self, n, phase, coords, dims, draws_path, *, raw_warmup=False):
         first = self._sessions[0]
         before = self.state[0].iteration
         layout = first._layout()
@@ -295,7 +299,11 @@ class SamplerCollection(_SamplerBlocks):
                 raise RuntimeError("Incomplete sampler collection block")
             fit = first._make_fit(raw, before, phase, coords, dims, states)
             fit._inference_settings["parallel_chains"] = self.parallel_chains
-            result = _warmup_tree(fit, before, states[0].num_warmup) if phase else fit
+            result = (
+                _warmup_tree(fit, before, states[0].num_warmup)
+                if phase and not raw_warmup
+                else fit
+            )
             complete_draws(raw, marker)
             return result
         except BaseException:

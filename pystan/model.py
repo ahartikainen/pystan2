@@ -1504,6 +1504,18 @@ class StanModel:
 
         return load_checkpoint(path, model=self)
 
+    def checkpoint_run(self, directory, data=None, *, method="sample", **kwargs):
+        """Start an explicit inference run with automatic blockwise checkpoints."""
+        from ._checkpoint_run import CheckpointRun
+
+        return CheckpointRun(self, directory, data, method=method, **kwargs)
+
+    def resume_run(self, directory):
+        """Resume a trusted checkpoint run from its latest committed generation."""
+        from ._checkpoint_run import CheckpointRun
+
+        return CheckpointRun.restore(self, directory)
+
     def optimize(
         self,
         data=None,

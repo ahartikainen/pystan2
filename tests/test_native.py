@@ -1584,3 +1584,93 @@ def test_native_explicit_pathfinder_collection(models, tmp_path):
             proposal_path=tmp_path / "proposals.npy",
         )
         np.testing.assert_array_equal(actual.draws(), fit.draws())
+
+
+@pytest.mark.parametrize("algorithm", ["nuts", "hmc"])
+def test_native_checkpoint_run_sampling(models, tmp_path, algorithm):
+    """The transaction layer must not alter real Stan transitions or output."""
+    from pystan._checkpoint import read_checkpoint
+
+    model = models[0]
+    data = {"N": 3, "y": [0.2, 0.4, -0.3]}
+    options = dict(
+        chain_ids=[3, 5],
+        initials=[[0.2], [-0.3]],
+        seed=42,
+        algorithm=algorithm,
+        num_warmup=40,
+        stepsize=0.1,
+        adapt_init_buffer=5,
+        adapt_term_buffer=5,
+        adapt_window=5,
+    )
+    with model.samplers(data, parallel_chains=1, **options) as baseline:
+        warmup = baseline._warmup(40, raw_fit=True).draws()
+        posterior = baseline.advance(8).draws()
+        expected = read_checkpoint(baseline.save(tmp_path / "baseline.zip"))[1]
+    directory = tmp_path / "run"
+    with model.checkpoint_run(directory, data, parallel_chains=2, **options) as run:
+        run.warmup(9, block_size=4)
+    with model.resume_run(directory) as run:
+        run.warmup(block_size=7)
+        run.advance(3, block_size=2)
+    with model.resume_run(directory) as run:
+        run.advance(5, block_size=3)
+        fit = run.fit()
+        assert fit.chain_ids == (3, 5)
+        assert fit.num_draws_warmup == 40
+        np.testing.assert_array_equal(fit.draws(inc_warmup=True), np.concatenate((warmup, posterior)))
+        assert read_checkpoint(run.checkpoint_path)[1] == expected
+
+
+@pytest.mark.parametrize("method", ["optimizer", "vi", "pathfinder", "pathfinders"])
+def test_native_checkpoint_run_other_methods(models, tmp_path, method):
+    """Compare checkpointed blocks against an uninterrupted explicit algorithm."""
+    from pystan._checkpoint import read_checkpoint
+
+    model = models[0]
+    data = {"N": 3, "y": [0.2, 0.4, -0.3]}
+    factory = {
+        "optimizer": model.optimizer,
+        "vi": model.variational_session,
+        "pathfinder": model.pathfinder_session,
+        "pathfinders": model.pathfinders,
+    }[method]
+    options = {"initial": [2.0], "seed": 42}
+    result_options = {} if method == "optimizer" else {"draws": 12, "seed": 3}
+    if method == "vi":
+        options.update(
+            initial=[0.0],
+            eta=0.1,
+            defer_adaptation=True,
+            adapt_iter=50,
+            eval_elbo=5,
+            grad_samples=2,
+            elbo_samples=20,
+        )
+    if method == "pathfinders":
+        options.update(initial=None, initials=[[2.0], [-1.0]], num_paths=2, parallel_paths=2)
+    with factory(data, **options) as baseline:
+        if method == "vi":
+            baseline.adapt()
+        baseline.advance(6)
+        expected = read_checkpoint(baseline.save(tmp_path / "baseline.zip"))[1]
+        fit = baseline.result(**result_options)
+    directory = tmp_path / "run"
+    with model.checkpoint_run(directory, data, method=method, **options) as run:
+        if method == "vi":
+            run.adapt(7, block_size=3)
+        else:
+            run.advance(1)
+    with model.resume_run(directory) as run:
+        if method == "vi":
+            run.adapt(block_size=17)
+            run.advance(6, block_size=2)
+        else:
+            run.advance(5, block_size=2)
+        assert read_checkpoint(run.checkpoint_path)[1] == expected
+        actual = run.result(**result_options)
+        if method == "optimizer":
+            np.testing.assert_array_equal(actual.to_numpy(), fit.to_numpy())
+        else:
+            np.testing.assert_array_equal(actual.draws(), fit.draws())

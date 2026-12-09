@@ -739,3 +739,102 @@ memory. Neither drawing nor resampling advances the search. These APIs
 checkpoint between complete iterations, not inside line searches or proposal
 ELBO evaluations. Live explicit-session notebook controls and recovery of
 valid sub-blocks after a failed native operation remain outside this update.
+
+## Persistent explicit inference runs
+
+The `checkpoint_run()` API orchestrates the explicit native algorithm sessions
+above. Unlike a cooperative service session or an ordinary fit, a run stores
+both the numerical algorithm checkpoint and all completed sampler output blocks
+on disk. Continue with the same model binary, data, tuning and RNG, including
+across Python processes. This layer does not change native ABI 22.
+
+```python
+with model.checkpoint_run(
+    "chain-run", data, chains=4, num_warmup=500, seed=42
+) as run:
+    run.warmup(block_size=25)
+    run.advance(500, block_size=50)
+    print(run.status, run.checkpoint_path)
+
+with model.resume_run("chain-run") as run:
+    run.advance(1000, block_size=50)
+    fit = run.fit()
+    print(fit.num_draws_sampling)  # 1500 draws per chain, not only the latest 1000
+    fit.save("continued.nc")
+```
+
+The `directory` must be new at construction. `sample`/`mcmc`/`samplers` use
+`model.samplers()`; `sampler` uses the single-chain constructor. `optimizer`
+(or `optimize`), `vi` (or `variational`), `pathfinder` and `pathfinders` use
+their corresponding explicit native sessions. Constructor keyword arguments
+are those of the explicit session, not the batch service. There is no fixed
+posterior or optimizer step budget. Warmup still has the fixed Stan schedule
+chosen at construction. Deferred ADVI adaptation must be requested explicitly;
+otherwise the eager eta search happens before the first checkpoint.
+
+```python
+with model.checkpoint_run(
+    "advi-run", data, method="vi", defer_adaptation=True, adapt_iter=50, seed=42
+) as run:
+    run.adapt(block_size=10)
+    run.advance(100, block_size=10)
+    vi = run.result(draws=1000, seed=123)
+```
+
+`advance()`, `warmup()` and `adapt()` return a `RunStatus`. `submit()` uses the
+same block runner on a background Python thread and returns a
+`concurrent.futures.Future`; `phase="warmup"` and `phase="adapt"` select the
+other phases. Use `await asyncio.wrap_future(future)` in asynchronous code.
+There is only one active job per run. `pause()` stops between committed blocks,
+not inside an active native operation. A running Future cannot be cancelled;
+call `pause()` and wait for `future.result()` before submitting another job.
+A context manager pauses and joins its worker on exit.
+
+```python
+with model.resume_run("chain-run") as run:
+    future = run.submit(1000, block_size=25)
+    print(run.status)  # nonblocking, most recently committed progress
+    run.pause()
+    progress = future.result()
+    print(progress.committed_budget)
+```
+
+`committed_budget` counts the requested budgets of successfully committed
+blocks in the latest job; optimizer/Pathfinder convergence or completed ADVI
+adaptation may consume fewer actual iterations. Inspect `run.state` for
+committed native iteration counts, convergence codes, and adaptation state.
+`run.iter_states()` reconstructs the historical native snapshots from the
+original binary, one at a time; it is more expensive than a numerical trace.
+
+Sampling blocks retain raw float64 draws, original chain IDs and full result
+metadata. `run.iter_blocks()` returns labeled warmup DataTrees and detached
+posterior fits, without accumulating the whole run in memory. `run.fit()`
+requires at least one posterior block and combines all committed warmup and
+posterior draws. Pass `include_warmup=False` to omit the saved warmup rows, or
+`draws_path="combined.npy"` to assemble into a memory-mapped array. Apply custom
+`coords` and `dims` at this point. Use the existing NetCDF/Zarr result APIs for
+portable analysis archives. For optimizer, ADVI and Pathfinder, `result()`
+returns the current approximation/estimate; separate approximation draws are
+not concatenated into a synthetic MCMC chain.
+
+Each generation directory contains a native `state.zip`, a checksummed
+`commit.json`, and (for sampling) a non-pickle NumPy `draws.npz` file. A
+numbered generation becomes visible only after all of its files are written
+and the staging directory is atomically renamed. Abandoned `.pending-*`
+directories are ignored on resume. A failed block poisons the live run;
+`recover()` discards its uncommitted state, or close and reopen using
+`resume_run()`. No automatic retry of a deterministic failing step is attempted.
+A process failure loses at most the uncommitted block after the last published
+generation. Use `block_size=1` for the finest available checkpoint boundary.
+There is no checkpoint inside a native transition, gradient evaluation, or
+line search. Initial native context construction is not checkpointed.
+
+The journal is designed for a trusted local filesystem supporting atomic
+same-directory rename and OS file locks. It is not a power-loss-safe or
+network-filesystem transaction database. Use one writer; a second writer is
+rejected. Resume checks the manifest chain and latest native state; sampling
+blocks and older native snapshots are checked when read. `verify()` scans all
+committed state and output file checksums. Every checkpoint is retained; smaller
+blocks cost more I/O, binary verification and disk space. There is no checkpoint
+retention/pruning policy yet. The existing ipywidgets dashboard is still the
+cooperative-service interface, not a dashboard for this persistent runner.

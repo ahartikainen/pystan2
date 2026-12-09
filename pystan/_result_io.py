@@ -127,26 +127,9 @@ def _classes():
     }
 
 
-def archive_tree(fit):
-    """Return a complete result tree with lossless native storage metadata."""
-    import xarray as xr
-
-    from ._restarts import InferenceRuns
+def _result_manifest(fit):
+    """Shared lossless result metadata and native values, independent of xarray."""
     from .fit import StanOptimization
-
-    if isinstance(fit, InferenceRuns):
-        tree = xr.DataTree(
-            xr.Dataset(
-                attrs={
-                    "pystan_runs_schema": 1,
-                    "base_seed": fit.seed,
-                    "method": fit.method,
-                }
-            )
-        )
-        for i, run in fit.items():
-            tree[f"run_{i}"] = archive_tree(run)
-        return tree
 
     class_name = type(fit).__name__
     if _classes().get(class_name) is not type(fit):
@@ -180,6 +163,30 @@ def archive_tree(fit):
             adaptation=fit._adaptation,
             tuning=None if fit.tuning is None else fit.tuning.to_dict(),
         )
+    return manifest, raw
+
+
+def archive_tree(fit):
+    """Return a complete result tree with lossless native storage metadata."""
+    import xarray as xr
+
+    from ._restarts import InferenceRuns
+
+    if isinstance(fit, InferenceRuns):
+        tree = xr.DataTree(
+            xr.Dataset(
+                attrs={
+                    "pystan_runs_schema": 1,
+                    "base_seed": fit.seed,
+                    "method": fit.method,
+                }
+            )
+        )
+        for i, run in fit.items():
+            tree[f"run_{i}"] = archive_tree(run)
+        return tree
+
+    manifest, raw = _result_manifest(fit)
     payload = json.dumps(_encode(manifest), ensure_ascii=False, allow_nan=False).encode("utf-8")
     tree = fit.to_datatree()
     tree[_ARCHIVE] = xr.DataTree(
@@ -207,45 +214,16 @@ def archive_tree(fit):
     return tree
 
 
-def from_archive_tree(tree):
-    """Reconstruct a detached result; no source compilation or pickle loading."""
+def _from_result_manifest(manifest, raw):
+    """Reconstruct core fit metadata from a validated native buffer."""
     from ._tuning import SamplingTuning
     from .fit import StanOptimization, _Layout
 
-    if "pystan_runs_schema" in tree.attrs:
-        from ._restarts import InferenceRuns
-
-        count = len(tree.children)
-        if (
-            tree.attrs["pystan_runs_schema"] != 1
-            or not count
-            or set(tree.children) != {f"run_{i}" for i in range(1, count + 1)}
-        ):
-            raise ValueError("Invalid PyStan run collection archive")
-        result = InferenceRuns(
-            [from_archive_tree(tree[f"run_{i}"]) for i in range(1, count + 1)],
-            seed=tree.attrs["base_seed"],
-        )
-        if result.method != tree.attrs["method"]:
-            raise ValueError("Run collection method mismatch")
-        return result
-
-    schema = tree.attrs.get("pystan_result_schema")
-    if schema not in _READABLE_SCHEMAS or _ARCHIVE not in tree.children:
-        raise ValueError("Not a supported PyStan result archive")
-    archive = tree[_ARCHIVE].to_dataset()
-    if archive.attrs.get("pystan_schema_version") != schema:
-        raise ValueError("Unsupported PyStan archive schema")
-    manifest = _decode(json.loads(np.asarray(archive["manifest"], dtype=np.uint8).tobytes()))
-    if manifest.get("version") != schema:
-        raise ValueError("Unsupported PyStan result manifest")
     cls = _classes().get(manifest["type"])
     if cls is None:
         raise ValueError("Unknown PyStan result type")
-    raw = np.asarray(archive["native_values"])
     if raw.dtype.kind != "f" or raw.dtype.itemsize != 8:
         raise ValueError("Invalid archived native float64 buffer")
-    raw = np.array(raw, dtype=np.float64, order="F", copy=True)
     layout = _Layout(**manifest["layout"])
     common = {
         key: manifest[key] for key in ("seed", "data", "model_code", "model_name", "messages")
@@ -277,6 +255,42 @@ def from_archive_tree(tree):
             raise ValueError(f"Unknown result metadata field: {key}")
         setattr(fit, key, value)
     fit._provenance = manifest["provenance"]
+    return fit
+
+
+def from_archive_tree(tree):
+    """Reconstruct a detached result; no source compilation or pickle loading."""
+    if "pystan_runs_schema" in tree.attrs:
+        from ._restarts import InferenceRuns
+
+        count = len(tree.children)
+        if (
+            tree.attrs["pystan_runs_schema"] != 1
+            or not count
+            or set(tree.children) != {f"run_{i}" for i in range(1, count + 1)}
+        ):
+            raise ValueError("Invalid PyStan run collection archive")
+        result = InferenceRuns(
+            [from_archive_tree(tree[f"run_{i}"]) for i in range(1, count + 1)],
+            seed=tree.attrs["base_seed"],
+        )
+        if result.method != tree.attrs["method"]:
+            raise ValueError("Run collection method mismatch")
+        return result
+
+    schema = tree.attrs.get("pystan_result_schema")
+    if schema not in _READABLE_SCHEMAS or _ARCHIVE not in tree.children:
+        raise ValueError("Not a supported PyStan result archive")
+    archive = tree[_ARCHIVE].to_dataset()
+    if archive.attrs.get("pystan_schema_version") != schema:
+        raise ValueError("Unsupported PyStan archive schema")
+    manifest = _decode(json.loads(np.asarray(archive["manifest"], dtype=np.uint8).tobytes()))
+    if manifest.get("version") != schema:
+        raise ValueError("Unsupported PyStan result manifest")
+    raw = np.asarray(archive["native_values"])
+    if raw.dtype.kind != "f" or raw.dtype.itemsize != 8:
+        raise ValueError("Invalid archived native float64 buffer")
+    fit = _from_result_manifest(manifest, np.array(raw, dtype=np.float64, order="F", copy=True))
     if "history_values" in archive:
         if schema < 2 or not hasattr(fit, "_history_group"):
             raise ValueError("Unexpected archived inference history")

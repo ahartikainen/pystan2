@@ -1049,3 +1049,35 @@ CMake/Ninja still build the Python extension.
   explicit Pathfinder payload version 1. Earlier checkpoints require their
   original compatible binary. Mid-step checkpoints, live explicit-session
   notebook controls and recovery of valid sub-blocks remain out of scope.
+
+## Transactional explicit inference runs
+
+- Added `CheckpointRun` and `RunStatus` over the six existing explicit
+  session/collection classes. Synchronous and Future-based block execution,
+  cooperative pause, single-writer locking, process restart, and explicit
+  recovery of an uncommitted block share the same commit path. Native ABI 22,
+  standalone checkpoint schema 1 and fit archive schema 5 remain unchanged.
+- Every completed sampler block retains its full native float64 output with
+  warmup phase, offsets, chain IDs and provenance. The native checkpoint and
+  output are published in one numbered directory. Historical state snapshots
+  and combined detached fits can be reconstructed after reopening. The runner
+  uses local filesystem atomic rename; it is not a guarantee of persistence
+  after power failure or a network filesystem transaction service. No new
+  required packages. Retention/compaction and the live widget are still pending.
+- Focused synthetic bridge tests: **15 passed**. They exercise single and
+  multichain NUTS/static HMC, optimizer, ordinary and deferred-adaptation ADVI,
+  single and multipath Pathfinder, exact native payload and draw equality,
+  asynchronous pause, writer exclusion, output corruption detection, injected
+  I/O failure and recovery, and a forced subprocess exit between checkpoint
+  creation and output publication. They do not prove numerical correctness of
+  Stan itself. Six additional real-Stan parametrizations are included in CI.
+- Reduced local non-native regression, using the existing synthetic C++
+  fixture and pybind11 3.0.1 headers, in two cleanly exited groups:
+  **87 passed, 4 skipped, 140 deselected** (10.49 s) in test_build.py,
+  test_bridge.py and test_native.py with `-m 'not native' -k 'not
+  test_single_model_make_graph'`; **283 passed, 35 skipped, 4 deselected**
+  (30.09 s) in the remaining modules excluding test_linux_build.py.
+  Combined **370 passed, 39 skipped, 144 deselected**. Full native Stan,
+  Windows/macOS, optional storage backends, pinned Ruff 0.17.6 and pinned
+  pybind11 3.1.0 were not available locally. Mid-transition, mid-gradient
+  and mid-line-search checkpoints are outside this update.

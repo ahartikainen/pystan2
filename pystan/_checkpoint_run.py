@@ -1,0 +1,610 @@
+"""Blockwise explicit inference with a transactional, resumable local journal."""
+
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+from concurrent.futures import Future
+from copy import deepcopy
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Event, RLock, Thread, current_thread
+
+import numpy as np
+from filelock import FileLock
+
+from . import _checkpoint
+from ._optimizer_state import load_checkpoint
+from ._result_io import _SCHEMA, _decode, _encode, _from_result_manifest, _result_manifest
+from ._sampler_state import _warmup_tree
+from ._stream import allocate_draws, complete_draws
+from .model import _int
+
+_METHODS = {
+    "sample": "samplers",
+    "mcmc": "samplers",
+    "sampler": "sampler",
+    "samplers": "samplers",
+    "optimize": "optimizer",
+    "optimizer": "optimizer",
+    "vi": "variational_session",
+    "variational": "variational_session",
+    "pathfinder": "pathfinder_session",
+    "pathfinders": "pathfinders",
+}
+_SAMPLERS = {"sampler", "sampler_collection"}
+_KINDS = _SAMPLERS | {"optimizer", "variational", "pathfinder", "pathfinder_collection"}
+_SCHEMA_RUN = 1
+
+
+@dataclass(frozen=True)
+class RunStatus:
+    """Progress of the latest job; budgets are requested, not actual iterations.
+
+    Native algorithms may finish early. ``state`` on the run provides their
+    actual iteration counters, termination codes and adaptation progress.
+    """
+
+    lifecycle: str
+    committed_blocks: int
+    phase: str | None
+    requested: int
+    committed_budget: int
+
+
+def _hash_file(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _verify(path, expected):
+    if _hash_file(path) != expected:
+        raise ValueError(f"Checkpoint run checksum mismatch: {path}")
+
+
+def _write_file(path, payload):
+    with path.open("xb") as stream:
+        stream.write(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _write_fit(path, fit):
+    manifest, raw = _result_manifest(fit)
+    payload = _checkpoint.canonical_json(_encode(manifest))
+    with path.open("xb") as stream:
+        np.savez(stream, raw=raw, manifest=np.frombuffer(payload, dtype=np.uint8))
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _read_fit(path, record):
+    _verify(path, record["output_sha256"])
+    with np.load(path, allow_pickle=False) as archive:
+        if set(archive.files) != {"raw", "manifest"}:
+            raise ValueError("Invalid checkpoint run output archive")
+        encoded = archive["manifest"]
+        if encoded.dtype != np.uint8 or encoded.ndim != 1:
+            raise ValueError("Invalid checkpoint run result manifest")
+        manifest = _decode(json.loads(encoded.tobytes()))
+        raw = archive["raw"]
+    if (
+        manifest["version"] != _SCHEMA
+        or manifest["type"] != "StanMCMC"
+        or manifest["warmup"] != 0
+        or raw.dtype != np.float64
+        or raw.ndim != 3
+        or raw.shape[0] != record["rows"]
+    ):
+        raise ValueError("Invalid checkpoint run sampling block")
+    settings = manifest["fields"]["_inference_settings"]
+    if (
+        settings["stateful_phase"] != record["phase"]
+        or settings["transition_start"] != record["start"]
+        or settings["transition_stop"] != record["start"] + record["rows"]
+    ):
+        raise ValueError("Checkpoint run sampling block offsets do not match")
+    return manifest, raw
+
+
+def _folder(root, index):
+    return root / f"{index:012d}"
+
+
+def _records(root):
+    """Read published generations only, ignoring abandoned staging directories."""
+    records = []
+    folders = sorted(p for p in root.iterdir() if p.name.isdigit())
+    for i, folder in enumerate(folders):
+        if folder != _folder(root, i) or not folder.is_dir():
+            raise ValueError("Missing or invalid checkpoint run generation")
+        record = json.loads((folder / "commit.json").read_bytes())
+        if not isinstance(record, dict):
+            raise ValueError("Invalid checkpoint run commit")
+        checksum = record.pop("sha256", None)
+        if checksum != _checkpoint.digest(_checkpoint.canonical_json(record)):
+            raise ValueError("Checkpoint run commit checksum mismatch")
+        if (
+            set(record) != {
+                "schema",
+                "index",
+                "kind",
+                "phase",
+                "budget",
+                "start",
+                "rows",
+                "state_sha256",
+                "output_sha256",
+                "previous",
+            }
+            or record["schema"] != _SCHEMA_RUN
+            or record["index"] != i
+            or record["kind"] not in _KINDS
+            or not all(
+                type(record[k]) is int and record[k] >= 0 for k in ("budget", "start", "rows")
+            )
+            or record["previous"] != (records[-1]["sha256"] if records else None)
+        ):
+            raise ValueError("Invalid checkpoint run commit")
+        sampling = record["kind"] in _SAMPLERS
+        if i == 0:
+            valid = record["phase"] == "initial" and not any(
+                record[k] for k in ("budget", "start", "rows")
+            )
+        else:
+            phases = {"warmup", "posterior"} if sampling else {"advance", "adapt"}
+            valid = (
+                record["kind"] == records[0]["kind"]
+                and record["phase"] in phases
+                and record["budget"] > 0
+                and record["rows"] == (record["budget"] if sampling else 0)
+                and record["start"] == records[-1]["start"] + records[-1]["rows"]
+                and not (record["phase"] == "warmup" and records[-1]["phase"] == "posterior")
+                and not (record["phase"] == "adapt" and record["kind"] != "variational")
+                and not (record["phase"] == "adapt" and records[-1]["phase"] == "advance")
+            )
+        if (
+            not valid
+            or bool(record["output_sha256"]) != bool(record["rows"])
+            or not (folder / "state.zip").is_file()
+            or bool(record["rows"]) != (folder / "draws.npz").is_file()
+        ):
+            raise ValueError("Invalid checkpoint run generation contents")
+        record["sha256"] = checksum
+        records.append(record)
+    if not records:
+        raise ValueError("No committed checkpoint run found")
+    return records
+
+
+class CheckpointRun:
+    """Own one explicit algorithm and commit its state after each completed block.
+
+    Use a context manager. At most one writer may own a run directory. Pause
+    stops at a committed block boundary; it never interrupts a native step.
+    Only complete generations are visible after a process interruption. This
+    is a local filesystem journal, not a distributed or power-loss-safe DB.
+    """
+
+    def __init__(self, model, directory, data=None, *, method="sample", **options):
+        if method not in _METHODS:
+            raise ValueError(f"Unsupported checkpoint run method: {method}")
+        self._setup(model, directory, create=True)
+        try:
+            self._session = getattr(model, _METHODS[method])(data, **options)
+            self._kind = self._session.metadata["kind"]
+            self._snapshot = self._session.state
+            self._commit("initial", 0, None)
+        except BaseException:
+            self.close()
+            raise
+
+    def _setup(self, model, directory, *, create):
+        self.directory = Path(directory).expanduser().absolute()
+        if create:
+            self.directory.mkdir(parents=True, exist_ok=False)
+        elif not self.directory.is_dir():
+            raise NotADirectoryError(self.directory)
+        self._writer = FileLock(self.directory / ".writer.lock", thread_local=False)
+        self._writer.acquire(timeout=0)
+        self._model = model
+        self._lock = RLock()
+        self._stop = Event()
+        self._thread = None
+        self._future = None
+        self._session = None
+        self._closed = False
+        self._closing = False
+        self._failed = False
+        self._records = []
+        self._phase = None
+        self._requested = self._budget = 0
+
+    @classmethod
+    def restore(cls, model, directory):
+        """Restore the most recent committed generation of a trusted run."""
+        run = cls.__new__(cls)
+        run._setup(model, directory, create=False)
+        try:
+            run._records = _records(run.directory)
+            run._kind = run._records[0]["kind"]
+            run._restore_latest()
+            return run
+        except BaseException:
+            run.close()
+            raise
+
+    def _restore_latest(self):
+        record = self._records[-1]
+        path = _folder(self.directory, record["index"]) / "state.zip"
+        _verify(path, record["state_sha256"])
+        session = load_checkpoint(path, model=self._model)
+        try:
+            if session.metadata["kind"] != self._kind:
+                raise ValueError("Checkpoint run algorithm kind mismatch")
+            state = session.state
+            if self._kind in _SAMPLERS:
+                states = state if isinstance(state, tuple) else (state,)
+                total = record["start"] + record["rows"]
+                warmup = sum(r["rows"] for r in self._records if r["phase"] == "warmup")
+                if any(s.iteration != total or s.warmup_completed != warmup for s in states):
+                    raise ValueError("Checkpoint run draw count does not match native state")
+        except BaseException:
+            session.close()
+            raise
+        if self._session is not None:
+            self._session.close()
+        self._session = session
+        self._snapshot = state
+
+    def _commit(self, phase, budget, fit):
+        # One atomic directory publication is the transaction boundary. Never
+        # publish output ahead of its corresponding native RNG state (or vice versa).
+        index = len(self._records)
+        previous = self._records[-1] if index else None
+        stage = Path(tempfile.mkdtemp(prefix=".pending-", dir=self.directory))
+        try:
+            checkpoint = self._session.save(stage / "state.zip")
+            output_hash = None
+            rows = 0
+            if fit is not None:
+                rows = fit.num_draws_sampling
+                _write_fit(stage / "draws.npz", fit)
+                output_hash = _hash_file(stage / "draws.npz")
+            record = {
+                "schema": _SCHEMA_RUN,
+                "index": index,
+                "kind": self._kind,
+                "phase": phase,
+                "budget": budget,
+                "start": previous["start"] + previous["rows"] if previous else 0,
+                "rows": rows,
+                "state_sha256": _hash_file(checkpoint),
+                "output_sha256": output_hash,
+                "previous": previous["sha256"] if previous else None,
+            }
+            record["sha256"] = _checkpoint.digest(_checkpoint.canonical_json(record))
+            _write_file(stage / "commit.json", _checkpoint.canonical_json(record))
+            # Snapshot before publication, so native inspection failure cannot
+            # leave a successfully published generation marked as uncommitted.
+            snapshot = self._session.state
+            if self._kind in _SAMPLERS:
+                states = snapshot if isinstance(snapshot, tuple) else (snapshot,)
+                if rows != budget or any(s.iteration != record["start"] + rows for s in states):
+                    raise RuntimeError("Incomplete checkpoint run sampler block")
+            with self._lock:
+                target = _folder(self.directory, index)
+                if target.exists():
+                    raise FileExistsError(target)
+                stage.rename(target)
+                self._records.append(record)
+                self._snapshot = snapshot
+                self._budget += budget
+        finally:
+            if stage.exists():
+                shutil.rmtree(stage)
+
+    @property
+    def kind(self):
+        return self._kind
+
+    @property
+    def state(self):
+        """Detached state at the last committed boundary, safe to inspect while running."""
+        with self._lock:
+            return deepcopy(self._snapshot)
+
+    @property
+    def status(self):
+        with self._lock:
+            lifecycle = (
+                "closed"
+                if self._closed
+                else "failed"
+                if self._failed
+                else "running"
+                if self._busy()
+                else "paused"
+            )
+            return RunStatus(
+                lifecycle, len(self._records) - 1, self._phase, self._requested, self._budget
+            )
+
+    def _busy(self):
+        return self._future is not None and not self._future.done()
+
+    def _require_idle(self, *, allow_failed=False):
+        if self._closed or self._closing:
+            raise RuntimeError("Checkpoint run is closed")
+        if self._busy():
+            raise RuntimeError("Checkpoint run already has an active job")
+        if self._failed and not allow_failed:
+            raise RuntimeError("Checkpoint run failed; recover() or reopen the run")
+
+    def _budget_for(self, n, phase):
+        snapshot = self._snapshot
+        first = snapshot[0] if isinstance(snapshot, tuple) else snapshot
+        if phase == "warmup":
+            if self.kind not in _SAMPLERS or not first.warmup_remaining:
+                raise ValueError("No sampler warmup remains")
+            remaining = first.warmup_remaining
+            n = remaining if n is None else _int(n, "n", 1)
+            if n > remaining:
+                raise ValueError("Warmup exceeds the configured schedule")
+        elif phase == "adapt":
+            if self.kind != "variational" or not first.adapting:
+                raise ValueError("No deferred ADVI eta adaptation remains")
+            remaining = first.adaptation.remaining_upper_bound
+            n = remaining if n is None else min(remaining, _int(n, "n", 1))
+        elif phase == "advance":
+            if self.kind in _SAMPLERS and first.warmup_remaining:
+                raise ValueError("Complete sampler warmup before advance()")
+            if self.kind == "variational" and first.adapting:
+                raise ValueError("Complete eta adaptation before advance()")
+            n = _int(n, "n", 1)
+        else:
+            raise ValueError("phase must be advance, warmup or adapt")
+        return n
+
+    def _terminal(self, phase):
+        snapshot = self._snapshot
+        if phase == "adapt":
+            return not snapshot.adapting
+        if phase == "advance" and self.kind in {"optimizer", "pathfinder", "pathfinder_collection"}:
+            states = snapshot if isinstance(snapshot, tuple) else (snapshot,)
+            return all(s.termination_code != 0 for s in states)
+        return False
+
+    def _work(self, future, n, size, phase):
+        try:
+            remaining = n
+            while remaining and not self._stop.is_set() and not self._terminal(phase):
+                count = min(remaining, size)
+                fit = None
+                if phase == "warmup":
+                    fit = self._session._warmup(count, raw_fit=True)
+                elif phase == "adapt":
+                    self._session.adapt(count)
+                else:
+                    result = self._session.advance(count)
+                    if self.kind in _SAMPLERS:
+                        fit = result
+                self._commit(
+                    "posterior" if phase == "advance" and fit is not None else phase, count, fit
+                )
+                remaining -= count
+            with self._lock:
+                status = RunStatus("paused", len(self._records) - 1, phase, n, self._budget)
+        except BaseException as exc:
+            with self._lock:
+                self._failed = True
+            future.set_exception(exc)
+        else:
+            future.set_result(status)
+
+    def submit(self, n=None, *, block_size=100, phase="advance"):
+        """Start a background job; returns a concurrent.futures.Future[RunStatus].
+
+        Use asyncio.wrap_future in an async application. Future.cancel() cannot
+        stop a running job; call pause() to stop at the next committed boundary.
+        """
+        size = _int(block_size, "block_size", 1)
+        with self._lock:
+            self._require_idle()
+            n = self._budget_for(n, phase)
+            self._stop.clear()
+            self._phase, self._requested, self._budget = phase, n, 0
+            future = Future()
+            future.set_running_or_notify_cancel()
+            self._future = future
+            self._thread = Thread(
+                target=self._work, args=(future, n, size, phase), name="pystan-checkpoint-run"
+            )
+            try:
+                self._thread.start()
+            except BaseException as exc:
+                self._thread = None
+                future.set_exception(exc)
+                raise
+            return future
+
+    def _wait(self, future):
+        try:
+            return future.result()
+        except KeyboardInterrupt:
+            self.pause()
+            raise
+
+    def advance(self, n=1, *, block_size=100):
+        """Synchronously advance up to n main-phase steps in committed blocks."""
+        return self._wait(self.submit(n, block_size=block_size))
+
+    def warmup(self, n=None, *, block_size=100):
+        """Synchronously commit up to n adaptive sampler transitions per chain."""
+        return self._wait(self.submit(n, block_size=block_size, phase="warmup"))
+
+    def adapt(self, n=None, *, block_size=100):
+        """Synchronously commit deferred ADVI eta-search updates."""
+        return self._wait(self.submit(n, block_size=block_size, phase="adapt"))
+
+    def pause(self):
+        """Request a stop between committed blocks; does not wait or discard output."""
+        self._stop.set()
+
+    def recover(self):
+        """Discard an uncommitted failed block, restoring the last durable state."""
+        with self._lock:
+            self._require_idle(allow_failed=True)
+            if self._failed:
+                self._records = _records(self.directory)
+                self._restore_latest()
+                self._failed = False
+            return self.state
+
+    @property
+    def checkpoint_path(self):
+        """The most recently committed native checkpoint (immutable path)."""
+        with self._lock:
+            return _folder(self.directory, self._records[-1]["index"]) / "state.zip"
+
+    def iter_states(self, *, include_initial=False):
+        """Restore detached historical snapshots, without changing the live run.
+
+        This reads native checkpoints one at a time and requires the original
+        compiled model, even after closing the run. It is not a cheap trace
+        iterator; every snapshot reconstructs its native algorithm context.
+        """
+        with self._lock:
+            records = tuple(self._records if include_initial else self._records[1:])
+        for record in records:
+            path = _folder(self.directory, record["index"]) / "state.zip"
+            _verify(path, record["state_sha256"])
+            with load_checkpoint(path, model=self._model) as session:
+                state = session.state
+            yield state
+
+    def verify(self):
+        """Check every committed state and output file against its stored hash.
+
+        Resume verifies the commit chain and latest native checkpoint; full
+        verification is opt-in to avoid rereading potentially large histories.
+        """
+        with self._lock:
+            records = tuple(self._records)
+        for record in records:
+            folder = _folder(self.directory, record["index"])
+            _verify(folder / "state.zip", record["state_sha256"])
+            if record["rows"]:
+                _verify(folder / "draws.npz", record["output_sha256"])
+        return len(records)
+
+    def _sampling_records(self):
+        if self.kind not in _SAMPLERS:
+            raise ValueError("Sampling output is available only for sampler runs")
+        with self._lock:
+            return tuple(r for r in self._records if r["rows"])
+
+    def iter_blocks(self):
+        """Read an immutable snapshot of committed blocks, one at a time.
+
+        Warmup blocks are labeled DataTrees, not posterior fits; posterior
+        blocks are detached StanMCMC results. Works after close and while busy.
+        """
+        for record in self._sampling_records():
+            manifest, raw = _read_fit(
+                _folder(self.directory, record["index"]) / "draws.npz", record
+            )
+            fit = _from_result_manifest(manifest, np.asfortranarray(raw))
+            if record["phase"] == "warmup":
+                yield _warmup_tree(
+                    fit, record["start"], fit.metadata["settings"]["stateful_warmup"]
+                )
+            else:
+                yield fit
+
+    def fit(self, *, include_warmup=True, coords=None, dims=None, draws_path=None):
+        """Combine committed samples into a detached StanMCMC, preserving chain order.
+
+        Requires at least one posterior block. Optionally allocate the combined
+        native array on disk; each input block is loaded only once.
+        """
+        records = self._sampling_records()
+        posterior = [r for r in records if r["phase"] == "posterior"]
+        if not posterior:
+            raise ValueError("No committed posterior draws")
+        warmup = sum(r["rows"] for r in records if r["phase"] == "warmup") if include_warmup else 0
+        count = sum(r["rows"] for r in posterior)
+        selected = records if include_warmup else tuple(posterior)
+        output = marker = last = None
+        offset = 0
+        identity = None
+        for record in selected:
+            manifest, raw = _read_fit(
+                _folder(self.directory, record["index"]) / "draws.npz", record
+            )
+            key = (
+                manifest["layout"],
+                manifest["chain_ids"],
+                manifest["seed"],
+                manifest["provenance"].get("model_fingerprint"),
+                manifest["provenance"].get("data_fingerprint"),
+            )
+            if output is None:
+                identity = key
+                output, marker = allocate_draws((warmup + count, *raw.shape[1:]), draws_path)
+            if identity != key or output.shape[1:] != raw.shape[1:]:
+                raise ValueError("Inconsistent checkpoint run sampling blocks")
+            output[offset : offset + len(raw)] = raw
+            offset += len(raw)
+            last = manifest
+        last["warmup"] = warmup
+        settings = last["fields"]["_inference_settings"]
+        settings.update(
+            iter_warmup=settings["stateful_warmup"],
+            adapt=int(settings["stateful_warmup"] > 0),
+            iter_sampling=count,
+            save_warmup=bool(warmup),
+            stateful_phase="combined",
+            transition_start=selected[0]["start"],
+            transition_stop=selected[-1]["start"] + selected[-1]["rows"],
+        )
+        last["provenance"]["settings"] = deepcopy(settings)
+        fit = _from_result_manifest(last, output).set_labels(coords=coords, dims=dims)
+        complete_draws(output, marker)
+        return fit
+
+    def result(self, **kwargs):
+        """Combined sampler fit, or the current optimizer/ADVI/Pathfinder result."""
+        if self.kind in _SAMPLERS:
+            return self.fit(**kwargs)
+        with self._lock:
+            self._require_idle()
+            return self._session.result(**kwargs)
+
+    def close(self):
+        """Stop at a committed boundary, join the job and release the writer lock."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closing = True
+            self.pause()
+            worker = self._thread
+        if worker is not None and worker is not current_thread():
+            worker.join()
+        with self._lock:
+            if not self._closed:
+                try:
+                    if self._session is not None:
+                        self._session.close()
+                finally:
+                    self._closed = True
+                    self._writer.release()
+
+    def __enter__(self):
+        with self._lock:
+            self._require_idle()
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
