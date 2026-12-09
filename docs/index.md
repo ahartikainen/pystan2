@@ -85,6 +85,12 @@ approximation against a reliable posterior or a known analytic solution.
 For difficult models, inspect divergences, R-hat, ESS and posterior predictive
 checks before interpreting sampling results. No diagnostic alone proves accuracy.
 
+## Documentation website
+
+See [building and publishing documentation](building.md) for branch selection,
+GitHub Pages setup and local HTML preview. The static site build is independent
+of the native inference examples.
+
 ## Release checklist
 
 This branch is experimental. The most useful remaining work before a stable

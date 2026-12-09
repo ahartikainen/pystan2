@@ -1,0 +1,36 @@
+site_name: PyStan 2 (experimental modernization)
+site_description: User guide and runnable examples for the experimental PyStan modernization
+repo_url: https://github.com/ahartikainen/pystan2
+repo_name: ahartikainen/pystan2
+edit_uri: ''
+site_url: !ENV [DOCS_SITE_URL, '']
+docs_dir: build/docs-source
+site_dir: build/docs-site
+use_directory_urls: true
+theme:
+  name: mkdocs
+  highlightjs: true
+plugins:
+  - search
+markdown_extensions:
+  - admonition
+  - toc:
+      permalink: true
+validation:
+  links:
+    anchors: warn
+    unrecognized_links: warn
+nav:
+  - Home: README.md
+  - Getting started: docs/index.md
+  - Tutorials:
+      - Normal mean: docs/normal.md
+      - Eight Schools: docs/eight-schools.md
+      - Linear regression: docs/regression.md
+  - Working with results: docs/results.md
+  - Interactive workflows: docs/workflows.md
+  - Technical reference: docs/reference.md
+  - Compatibility: API_COMPATIBILITY.md
+  - Validation: VALIDATION.md
+  - Performance benchmarks: benchmarks/paired-windows-2026-12-08.md
+  - Building documentation: docs/building.md

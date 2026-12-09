@@ -31,7 +31,7 @@ docs = ["xarray>=2025.6", "pandas>=2.2", "h5netcdf[h5py]>=1.8", "zarr>=3.0", "ar
 [tool.scikit-build]
 cmake.version = ">=3.24"
 wheel.packages = ["pystan"]
-sdist.include = ["cpp/**", "pystan/**", "tests/**", "benchmarks/**", "docs/**", "examples/**", "CMakeLists.txt", "README.md", "API_COMPATIBILITY.md", "VALIDATION.md", "LICENSE"]
+sdist.include = ["cpp/**", "pystan/**", "tests/**", "benchmarks/**", "docs/**", "examples/**", "tools/stage_docs.py", "mkdocs.yml", "requirements-docs.txt", "CMakeLists.txt", "README.md", "API_COMPATIBILITY.md", "VALIDATION.md", "LICENSE"]
 build-dir = "build/{wheel_tag}"
 
 [tool.pytest.ini_options]

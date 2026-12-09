@@ -3,8 +3,8 @@
 [User guide](index.md) · [Runnable script](../examples/normal.py) · [Stan model](../examples/models/normal.stan)
 
 This deliberately simple model has an exact answer, so it is a useful first
-check of both inference and the output API. The prior is \(\mu\sim N(0,1)\),
-with independent observations \(y_i\sim N(\mu,1)\). For the three observations
+check of both inference and the output API. The prior is `mu ~ Normal(0, 1)`,
+with independent observations `y[i] ~ Normal(mu, 1)`. For the three observations
 `[1, 1, 1]`, the posterior is Normal with mean 0.75 and standard deviation 0.5.
 The mode is 0.75. Here Normal's second argument is a standard deviation.
 These are analytic values, not reported runtime results.
