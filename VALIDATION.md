@@ -713,3 +713,29 @@ CI validation requirements. Source archive SHA-256 values are recorded, not
 compared against pinned source digests. Downloaded stanc3 release binaries are
 checked against published release digests. CmdStan reference comparisons remain
 optional and use a separate installation only when explicitly selected.
+
+## Space-safe native build paths
+
+Linux automatically uses a separate native argv-based build cache for spaced
+source/tool paths (or `PYSTAN_BUILD_BACKEND=direct`). TBB 2020.3 is the sole
+remaining Make build in that backend and is compiled in a private space-free
+scratch directory. The final library and all model artifacts remain in the
+requested cache. Windows uses the existing native compiler and linker backend.
+The ordinary Linux Make backend is retained; macOS CI remains disabled.
+
+- Final focused run: 27 passed across Linux spaced-path fixtures, Windows
+  build fixtures, offline installer and documentation-provenance tests.
+- Four Linux fixture combinations use actual GCC/Clang, PCH on/off, spaced
+  compiler/Make/header/cache paths, native SUNDIALS/TBB stand-ins, cached
+  service/model objects and a fresh-process runtime-library load.
+- The GCC Make graph with PCH and LTO enabled passed separately. An initial
+  25-test build group also passed; a later larger combined run timed out,
+  so these results are not a completed full-suite regression.
+- CI now uses an actual spaced Stan cache for Linux/Clang and installed
+  Windows profiles, while GCC retains the existing space-free Make route.
+- Ruff 0.17.6 formatting and linting passed. No inference ABI change.
+
+Real upstream TBB/SUNDIALS, Stan compilation and actual Windows runtime
+execution remain unverified locally. The fixture tests are not proof of a
+successful full upstream build. Full CMake migration is intentionally deferred;
+CMake/Ninja still build the Python extension.

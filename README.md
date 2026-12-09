@@ -24,7 +24,10 @@ The installer downloads Stan, Stan Math, RapidJSON and stanc3 directly from
 their upstream GitHub repositories, using pinned versions. Neither CmdStan nor
 CmdStanPy nor an HTTP server is needed to build or run models. Linux and
 Windows CI are active. macOS CI and hosted benchmarks are temporarily disabled;
-macOS support is not presently validated. Compile only trusted model code.
+macOS support is not presently validated. Linux and Windows build backends
+handle [paths containing spaces](docs/reference.md#paths-containing-spaces)
+without manual drive mappings (full native CI validation pending). Compile only
+trusted model code.
 
 ```python
 import pystan

@@ -99,9 +99,9 @@ python -m pystan prepare --stan-home /path/to/stan-2.40.0-math-5.4.0 --jobs 2
 
 Set `PYSTAN_STAN_HOME` to that same location for subsequent Python sessions, or pass
 `stan_home=` to model-building functions. The default is a platform-specific
-user cache. On Unix the path must not contain spaces or shell/make metacharacters.
-The native Windows backend passes paths as individual subprocess arguments. The
-installer does not overwrite existing trees. The previous CmdStan-based cache
+user cache. Paths containing spaces are supported by the native Windows backend
+and the Linux direct backend. On macOS, the existing Make backend still requires
+a space-free path. The installer does not overwrite existing trees. The previous CmdStan-based cache
 is not reused: remove its `PYSTAN_STAN_HOME` override or choose a new directory.
 There is no need to delete the old cache. On Unix, first preparation rebuilds
 TBB and Sundials; keep `math/make/local` empty. Windows keeps its patched headers
@@ -173,6 +173,44 @@ successfully built Stan and ran inference in the preceding CI run; portable
 profiles remain unverified.
 
 On Unix `PYSTAN_CXX` selects the Stan C++ compiler and `PYSTAN_MAKE` selects Make.
+
+### Paths containing spaces
+
+Linux automatically selects the argument-list native compiler backend if the
+Stan cache, C++ compiler, linker or Make executable path is unsuitable for GNU Make.
+The direct backend retains the requested source and model cache paths and uses
+parallel subprocess calls for SUNDIALS, PCH, services and model compilation.
+Only the pinned TBB build is staged in a private, space-free directory under
+`/tmp`. The completed TBB library is copied to the common cache; the temporary
+files are removed. A relative ELF runtime search path resolves that library
+without depending on the temporary directory. No drive mappings, system-wide
+PATH changes, administrator privileges or symlinks to the user's cache are
+required. Windows continues to use its existing native MSVC-ABI backend.
+
+On Linux, `PYSTAN_BUILD_BACKEND=auto` (default) retains GNU Make for ordinary
+paths and selects direct compilation for problematic paths. `direct` explicitly
+selects the new backend; `make` requires Make-compatible paths. The two build
+backends use separate object-cache keys. GNU Make is still needed for the cold
+TBB build on Linux, even with `direct`. CMake/Ninja are used for building the
+Python extension, not for the TBB 2020.3 source build.
+
+For example, on Linux:
+
+```sh
+export PYSTAN_STAN_HOME="$HOME/Stan models/stan-2.40.0-math-5.4.0"
+python -m pystan install --jobs 4
+```
+
+On Windows (cmd.exe):
+
+```bat
+set "PYSTAN_STAN_HOME=C:\Stan models\stan-2.40.0-math-5.4.0"
+python -m pystan install --jobs 4
+```
+
+The spaced-path native fixtures pass on Linux with GCC and Clang, PCH on and off.
+Full native Stan compilation through these paths remains a CI validation target.
+
 `PYSTAN_OPT_LEVEL` selects compiler optimization (`0`, `1`, `2`, `3`, `s`;
 default `3`; on Windows `3` maps to `/O2`). Use a fresh Unix Stan tree when changing
 compiler/flags. `STAN_THREADS` is enabled for thread-local autodiff; separately

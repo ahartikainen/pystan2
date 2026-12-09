@@ -298,14 +298,45 @@ def _root_path(root=None):
     )
 
 
-def _check_path(root):
-    # The upstream GNU Make rules do not consistently escape these characters.
+def _unsafe_make_path(path):
+    return any(c.isspace() or c in "#$()'\";&|`\\" for c in Path(path).as_posix())
+
+
+def _build_backend(root, compiler=None):
+    """Use native argv builds on Windows and for spaced Linux paths."""
+    requested = os.environ.get("PYSTAN_BUILD_BACKEND", "auto")
+    if requested not in {"auto", "direct", "make"}:
+        raise ValueError("PYSTAN_BUILD_BACKEND must be auto, direct or make")
     if os.name == "nt":
-        return  # Native Windows subprocess calls use separate arguments.
-    if any(c.isspace() or c in "#$()'\";&|`\\" for c in root.as_posix()):
+        if requested == "make":
+            raise BuildError("The Windows model backend uses native MSVC-ABI tools, not Make")
+        return "windows"
+    make = shutil.which(os.environ.get("PYSTAN_MAKE", "make"))
+    linker = None
+    if compiler is not None and "clang" in compiler.name:
+        sibling = compiler.with_name("ld.lld")
+        linker = sibling if sibling.is_file() else shutil.which("ld.lld")
+    unsafe = (
+        _unsafe_make_path(root)
+        or (compiler is not None and _unsafe_make_path(compiler))
+        or (make is not None and _unsafe_make_path(make))
+        or (linker is not None and _unsafe_make_path(linker))
+    )
+    if sys.platform.startswith("linux") and (
+        requested == "direct" or (requested == "auto" and unsafe)
+    ):
+        return "direct"
+    if requested == "direct":
+        raise BuildError("The direct Unix backend currently supports Linux only")
+    if unsafe:
         raise BuildError(
-            "Stan home must have a simple path without spaces or shell/make metacharacters"
+            "GNU Make requires a path without spaces or shell/make metacharacters; use the direct backend on Linux"
         )
+    return "make"
+
+
+def _check_path(root):
+    _build_backend(root)
 
 
 def _source_check(root):
@@ -394,8 +425,6 @@ def _compiler():
     resolved = shutil.which(name)
     if resolved is None:
         raise BuildError(f"Stan C++ compiler {name!r} is unavailable on PATH")
-    path = Path(resolved).resolve()
-    _check_path(path)
     if not any(x in Path(resolved).name for x in ("g++", "clang++")):
         # Some systems resolve g++ to a versioned target containing the same name.
         raise BuildError("Use GCC or Clang on Unix")
@@ -446,6 +475,7 @@ def _config(root, *, build_profile=None, cpu_target=None, derivatives=None, lto=
             link_flags,
             linker,
         )
+    backend = _build_backend(root, compiler)
     version = _run([str(compiler), "--version"], root)
     # Do not mix our immutable standalone sources with local Make overrides.
     local = root / "math" / "make" / "local"
@@ -478,6 +508,16 @@ def _config(root, *, build_profile=None, cpu_target=None, derivatives=None, lto=
         STAN_VERSION,
         MATH_VERSION,
     )
+    if backend == "direct":
+        from . import _linux_build, _native_tasks
+
+        fingerprint = _hash(
+            fingerprint,
+            backend,
+            root,
+            Path(_linux_build.__file__).read_bytes(),
+            Path(_native_tasks.__file__).read_bytes(),
+        )
     pch = os.environ.get("PYSTAN_PCH", "1")
     if pch not in ("0", "1"):
         raise ValueError("PYSTAN_PCH must be 0 or 1")
@@ -532,8 +572,8 @@ def _common_sources(root, config):
     src = _common_source_files()
     common = _common_directory(config, src)
     folder = root / common
-    if os.name == "nt":
-        # Windows dependencies are private to each compiler/configuration cache.
+    if _build_backend(root, config[0]) != "make":
+        # Native subprocess dependencies are private to each compiler/configuration cache.
         folder.mkdir(exist_ok=True)
         for name, data in src.items():
             _write(folder / name, data)
@@ -572,6 +612,10 @@ def _common_ready(root, common, config, variant="all"):
         from . import _windows_build
 
         return _windows_build.ready(folder, config, variant)
+    if _build_backend(root, config[0]) == "direct":
+        from . import _linux_build
+
+        return _linux_build.ready(folder, config, variant)
     required = [_ready_name(variant), *(name + ".o" for name in _service_objects(variant))]
     if config[3]:
         suffix = ".pch" if "clang" in config[0].name else ".gch"
@@ -649,6 +693,15 @@ def prepare_stan(root=None, *, jobs=None, services=None, lto=None):
             if not _common_ready(root, common, config, variant):
                 marker.unlink(missing_ok=True)
                 _windows_build.build(root, folder, config, jobs, variant=variant)
+                marker.touch()
+            _check_stanc(root)
+            return root, common, config
+        if _build_backend(root, config[0]) == "direct":
+            from . import _linux_build
+
+            if not _common_ready(root, common, config, variant):
+                marker.unlink(missing_ok=True)
+                _linux_build.build(root, folder, config, jobs, variant=variant)
                 marker.touch()
             _check_stanc(root)
             return root, common, config
@@ -853,12 +906,12 @@ def _task_kind(target):
         return "pch"
     if path.name in {"model.o", "model.obj"}:
         return "model"
-    if path.name.startswith("sundials_") or path.parent.name == "sundials-obj":
+    if path.name.startswith(("sundials_", "libsundials_")) or path.parent.name == "sundials-obj":
         return "sundials"
     return "service"
 
 
-def _task_report(timings, phases=None):
+def _task_report(timings, phases=None, backend=None):
     """Summarize elapsed command times; parallel task durations are not additive wall time."""
     tasks = []
     totals = {}
@@ -871,8 +924,8 @@ def _task_report(timings, phases=None):
         "native_task_seconds_by_kind": totals,
         "native_phases": phases or {},
         "native_task_timing_scope": (
-            "Windows compile/archive/link commands and preparation phases"
-            if os.name == "nt"
+            "Native compile/archive/link commands and preparation phases"
+            if os.name == "nt" or backend == "direct"
             else "PyStan Make recipes only; upstream dependency recipes are not timed separately"
         ),
     }
@@ -919,6 +972,7 @@ def build_model(
     config = _config(
         root, build_profile=build_profile, cpu_target=cpu_target, derivatives=derivatives, lto=lto
     )
+    backend = _build_backend(root, config[0])
     configuration_seconds = time.perf_counter() - started
     variant = _service_variant(services)
     cache = root / _CACHE
@@ -958,6 +1012,7 @@ def build_model(
         if info is not None:
             info.update(
                 compiler=str(config[0]),
+                build_backend=backend,
                 jobs=jobs,
                 common_cache_hit=common_hit,
                 compiler_flags=list(config[4]),
@@ -978,6 +1033,7 @@ def build_model(
             library.is_file()
             and marker.is_file()
             and (os.name != "nt" or (folder / "tbb.dll").is_file())
+            and (backend != "direct" or (root / common / "libtbb.so.2").is_file())
         ):
             if info is not None:
                 info.update(
@@ -986,7 +1042,7 @@ def build_model(
                     common_artifacts_rebuilt=[],
                     common_artifacts_reused=None,
                     native_command_seconds=0.0,
-                    **_task_report({}),
+                    **_task_report({}, backend=backend),
                     native_build_seconds=time.perf_counter() - started,
                 )
             return library
@@ -1004,6 +1060,19 @@ def build_model(
             from . import _windows_build
 
             _windows_build.build(
+                root,
+                root / common,
+                config,
+                jobs,
+                model=folder,
+                variant=variant,
+                timings=timings,
+                phases=phases,
+            )
+        elif backend == "direct":
+            from . import _linux_build
+
+            _linux_build.build(
                 root,
                 root / common,
                 config,
@@ -1038,7 +1107,7 @@ def build_model(
                 common_artifacts_rebuilt=sorted(k for k, v in after.items() if before.get(k) != v),
                 common_artifacts_reused=sorted(k for k, v in after.items() if before.get(k) == v),
                 native_command_seconds=time.perf_counter() - command_started,
-                **_task_report(timings, phases),
+                **_task_report(timings, phases, backend=backend),
                 native_build_seconds=time.perf_counter() - started,
             )
     return library

@@ -8,9 +8,9 @@ import subprocess
 import time
 import urllib.request
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from . import _native_tasks
 from . import _toolchain as tc
 from ._build import (
     BuildError,
@@ -21,8 +21,8 @@ from ._build import (
     _service_objects,
     _write,
 )
+from ._native_tasks import SUNDIALS_LIBS, _execute, _sundials_sources, _target
 
-SUNDIALS_LIBS = ("cvodes", "idas", "kinsol", "nvecserial")
 MACROS = (
     "PS_BUILD_PLUGIN",
     "BOOST_DISABLE_ASSERTS",
@@ -73,6 +73,7 @@ def fingerprint(root, compiler_path, optimization):
         *(f"{p}:{p.stat().st_size}:{p.stat().st_mtime_ns}" for p in tools),
         Path(__file__).read_bytes(),
         Path(tc.__file__).read_bytes(),
+        Path(_native_tasks.__file__).read_bytes(),
     )
 
 
@@ -254,60 +255,6 @@ def _patch_sundials(source, common):
             _write(path, changed.encode())
         (include / "ready").touch()
     return include
-
-
-def _sundials_sources(source):
-    src = source / "src"
-    common = [p for p in (src / "sundials").glob("*.c") if p.name != "sundials_profiler.c"]
-    for folder in (
-        "sunmatrix/band",
-        "sunmatrix/dense",
-        "sunlinsol/band",
-        "sunlinsol/dense",
-        "sunnonlinsol/newton",
-        "sunnonlinsol/fixedpoint",
-    ):
-        common.extend(p for p in (src / folder).glob("*.c") if not p.name.startswith("f"))
-    groups = {
-        name: sorted(set(common + list((src / name).glob("*.c"))))
-        for name in SUNDIALS_LIBS
-        if name != "nvecserial"
-    }
-    groups["nvecserial"] = [
-        src / "nvector/serial/nvector_serial.c",
-        src / "sundials/sundials_math.c",
-    ]
-    for name, sources in groups.items():
-        if not sources or not all(p.is_file() for p in sources):
-            raise BuildError(f"Missing SUNDIALS sources for {name}")
-    return groups
-
-
-def _execute(tasks, jobs):
-    """One bounded pool for independent C/C++ compile tasks, not multiple models."""
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = [pool.submit(task) for task in tasks]
-        for future in futures:
-            future.result()
-
-
-def _target(command, target, env, *, outputs=(), timings=None):
-    paths = (target, *outputs)
-    if all(p.is_file() for p in paths):
-        return
-    for p in paths:
-        p.unlink(missing_ok=True)
-    try:
-        started = time.perf_counter()
-        _run(command, target.parent, log=target.with_suffix(target.suffix + ".log"), env=env)
-        if not all(p.is_file() for p in paths):
-            raise BuildError(f"Compiler did not produce {paths}")
-        if timings is not None:
-            timings[str(target)] = time.perf_counter() - started
-    except BaseException:
-        for p in paths:
-            p.unlink(missing_ok=True)
-        raise
 
 
 def _pch_command(cxx, args, common):

@@ -10,6 +10,7 @@ import tarfile
 
 import pytest
 
+from pystan import _native_tasks
 from pystan import _toolchain as tc
 from pystan import _windows_build as wb
 from pystan._build import BuildError
@@ -86,7 +87,7 @@ def test_target_cache_and_cleanup(tmp_path, monkeypatch):
         calls.append(command)
         target.touch()
 
-    monkeypatch.setattr(wb, "_run", success)
+    monkeypatch.setattr(_native_tasks, "_run", success)
     timings = {}
     wb._target(["compiler"], target, {}, timings=timings)
     assert timings[str(target)] >= 0
@@ -100,7 +101,7 @@ def test_target_cache_and_cleanup(tmp_path, monkeypatch):
         target.touch()
         raise BuildError("compiler failed")
 
-    monkeypatch.setattr(wb, "_run", failure)
+    monkeypatch.setattr(_native_tasks, "_run", failure)
     with pytest.raises(BuildError, match="compiler failed"):
         wb._target(["compiler"], target, {})
     assert not target.exists()

@@ -32,6 +32,7 @@ def test_single_model_make_graph(tmp_path, monkeypatch, compiler_name, use_pch, 
         and not shutil.which("ld.lld")
     ):
         pytest.skip("Clang LTO requires LLD")
+    monkeypatch.setenv("PYSTAN_BUILD_BACKEND", "make")
     monkeypatch.setenv("PYSTAN_LTO", str(int(lto)))
     root = tmp_path / "stan"
     root.mkdir()
