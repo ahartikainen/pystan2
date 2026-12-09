@@ -12,6 +12,7 @@
 #include <stan/services/util/create_rng.hpp>
 #include <tbb/task_arena.h>
 #include <cmath>
+#include <mutex>
 #include <chrono>
 #include <limits>
 #include <algorithm>
@@ -90,7 +91,9 @@ struct State {
 
 struct Log final : stan::callbacks::logger {
   std::string text;
+  std::mutex guard;
   void append(const std::string& msg) {
+    std::lock_guard<std::mutex> lock(guard);
     if (text.size() < 60000) text += msg.substr(0, 60000 - text.size()) + '\n';
   }
   void info(const std::string& s) override { append(s); }
@@ -124,13 +127,15 @@ struct Interrupt final : stan::callbacks::interrupt {
   ps_progress_fn progress;
   void* progress_arg;
   size_t started = 0;
+  std::mutex multi_guard;
+  bool concurrent;
   ps_cancel_fn boundary;
   void* boundary_arg;
   ps_profile* profile;
   size_t warmup;
   Clock::time_point begin{}, first{}, sampling{};
   Interrupt(ps_cancel_fn f, void* a, ps_progress_fn p, void* pa, const ps_options& o)
-      : fn(f), arg(a), progress(p), progress_arg(pa), boundary((o.algorithm <= 4) ? o.boundary : nullptr),
+      : fn(f), arg(a), progress(p), progress_arg(pa), concurrent(o.algorithm == 10), boundary((o.algorithm <= 4 || o.algorithm == 9) ? o.boundary : nullptr),
         boundary_arg(o.boundary_arg), profile(o.profile), warmup(o.warmup) {
     if (profile) begin = Clock::now();
   }
@@ -145,6 +150,8 @@ struct Interrupt final : stan::callbacks::interrupt {
   }
   void operator()() override {
     ps::check_cancel(fn, arg);
+    std::unique_lock<std::mutex> lock(multi_guard, std::defer_lock);
+    if (concurrent) lock.lock();
     ps::check_cancel(boundary, boundary_arg);
     if (progress || profile) {
       ++started;
@@ -225,16 +232,18 @@ Names columns(const State& state, const ps_options& options) {
   Names result{"lp__", "accept_stat__"};
   if (algorithm == 0) {
     result.insert(result.end(), {"stepsize__", "treedepth__", "n_leapfrog__", "divergent__", "energy__"});
+  } else if (algorithm == 9) {
+    result.insert(result.end(), {"stepsize__", "int_time__", "energy__"});
   } else if (algorithm >= 2 && algorithm <= 4) {
     result = {"lp__", "converged__"};
   } else if (algorithm == 5 || algorithm == 6) {
     result = {"lp__", "log_p__", "log_g__"};
   } else if (algorithm == 7) {
     result = {"log_p__", "log_q__"};
-  } else if (algorithm == 8) {
+  } else if (algorithm == 8 || algorithm == 10) {
     result = {"lp_approx__", "lp__", "path__"};
   }
-  const auto& flat = algorithm > 1 ? state.flat
+  const auto& flat = algorithm > 1 && algorithm != 9 ? state.flat
       : options.save_transformed ? (options.save_generated ? state.flat : state.with_tp)
       : options.save_generated ? state.with_gq : state.parameters;
   result.insert(result.end(), flat.begin(), flat.end());
@@ -313,6 +322,14 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
         code = ps::laplace(model, init, *o, interrupt, logger, writer);
       } else if (o->algorithm == 8) {
         code = ps::pathfinder(model, init, *o, interrupt, logger, init_writer, writer);
+      } else if (o->algorithm == 9) {
+        code = ps::static_hmc(sampling_model, init, *o, interrupt, logger, init_writer, writer, diagnostic_writer);
+      } else if (o->algorithm == 10) {
+        // Upstream serializes writes to the final parameter writer. Cancellation
+        // must also work during constrained output after path optimization.
+        writer.cancel = cancel;
+        writer.cancel_arg = cancel_arg;
+        code = ps::pathfinder_multi(model, init, *o, interrupt, logger, writer);
       } else if (o->algorithm == 0) {
         switch (o->metric) {
           case 0: code = ps::nuts(sampling_model, init, *o, interrupt, logger, init_writer, writer, diagnostic_writer); break;

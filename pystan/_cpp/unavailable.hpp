@@ -5,6 +5,16 @@
 #include <stdexcept>
 
 namespace ps {
+#ifndef PS_HAVE_STATIC_HMC
+int static_hmc(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&) {
+  throw std::runtime_error("Static HMC service is not compiled into this library");
+}
+#endif
+#ifndef PS_HAVE_PATHFINDER_MULTI
+int pathfinder_multi(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&) {
+  throw std::runtime_error("Multi-path Pathfinder service is not compiled into this library");
+}
+#endif
 #ifndef PS_HAVE_NUTS
 int nuts(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&) {
   throw std::runtime_error("NUTS service is not compiled into this library");

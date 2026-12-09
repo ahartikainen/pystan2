@@ -166,7 +166,7 @@ def test_approximation_interfaces(fake_model):
     assert gq.column_names == ("x",)
     np.testing.assert_array_equal(gq.stan_variable("x"), pathfinder.stan_variable("x"))
     with pytest.raises(NotImplementedError):
-        fake_model.pathfinder(num_paths=2)
+        fake_model.pathfinder(num_paths=2, save_history=True)
     with pytest.raises(ValueError, match="Jacobian"):
         fake_model.laplace_sample(mode=result, jacobian=False)
 
@@ -1024,3 +1024,61 @@ def test_interface_completion(fake_model, tmp_path):
     vb = fake_model.vb(output_samples=3, sample_file=tmp_path / "vb.csv")
     assert vb["args"]["sample_file"] == str(tmp_path / "vb.csv")
     assert load_csv(tmp_path / "vb.csv").num_draws_sampling == 3
+
+
+@pytest.mark.bridge
+@pytest.mark.parametrize("metric", ["diag_e", "dense_e", "unit_e"])
+@pytest.mark.parametrize("adapt", [True, False])
+def test_static_hmc_bridge(fake_model, tmp_path, metric, adapt):
+    fit = fake_model.sample(
+        algorithm="static",
+        int_time=1.5,
+        metric=metric,
+        chains=2,
+        iter_warmup=4 if adapt else 0,
+        iter_sampling=8,
+        seed=7,
+        step_size=0.1,
+        save_warmup=True,
+    )
+    assert fit.draws().shape == (8, 2, 6)
+    assert fit.metadata["settings"]["algorithm"] == "static"
+    assert "max_depth" not in fit.metadata["settings"]
+    assert "divergent__" not in fit.column_names
+    assert "treedepth__" not in fit.column_names
+    np.testing.assert_array_equal(fit.method_variables()["int_time__"], 1.5)
+    assert fit.tuning.metric == metric
+    from pystan import load_csv
+
+    restored = load_csv(fit.to_csv(tmp_path / "chains"))
+    np.testing.assert_array_equal(restored.draws(inc_warmup=True), fit.draws(inc_warmup=True))
+    assert restored.metadata["settings"]["algorithm"] == "static"
+    assert restored.metadata["settings"]["int_time"] == 1.5
+    assert "integration_time" in fit.to_datatree().sample_stats
+    with pytest.raises(ValueError, match="only applicable"):
+        fake_model.sample(algorithm="nuts", int_time=1)
+    with pytest.raises(ValueError, match="only applicable"):
+        fake_model.sample(algorithm="static", control={"max_treedepth": 5})
+
+
+@pytest.mark.bridge
+def test_multi_pathfinder_bridge(fake_model, tmp_path):
+    from pystan import load_csv
+    from pystan._result_io import archive_tree, from_archive_tree
+
+    fit = fake_model.pathfinder(
+        num_paths=3, num_draws=20, num_multi_draws=12, num_elbo_draws=5, seed=8
+    )
+    assert fit.draws().shape == (12, 1, 4)
+    assert fit.metadata["settings"]["psis_resample"] is True
+    assert fit.metadata["settings"]["num_draws"] == 20
+    assert set(fit.method_variables()["path__"].ravel()) == {1, 2, 3}
+    np.testing.assert_array_equal(from_archive_tree(archive_tree(fit)).draws(), fit.draws())
+    restored = load_csv(fit.to_csv(tmp_path / "paths"))
+    np.testing.assert_array_equal(restored.draws(), fit.draws())
+    assert restored.metadata["settings"]["num_paths"] == 3
+    assert restored.metadata["settings"]["num_multi_draws"] == 12
+    with pytest.raises(NotImplementedError, match="requires calculate_lp"):
+        fake_model.pathfinder(num_paths=2, calculate_lp=False)
+    with pytest.raises(NotImplementedError, match="Per-path histories"):
+        fake_model.pathfinder(num_paths=2, save_history=True)

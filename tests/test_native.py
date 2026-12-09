@@ -839,3 +839,52 @@ def test_accepted_initialization(models):
     no_init = model.sample(**kw, save_initial=False)
     np.testing.assert_array_equal(fit.draws(), no_init.draws())
     assert no_init.initial_unconstrained is None
+
+
+@pytest.mark.parametrize("metric", ["diag_e", "unit_e", "dense_e"])
+@pytest.mark.parametrize("warmup", [0, 80])
+def test_native_static_hmc(models, metric, warmup):
+    model, _ = models
+    data = {"N": 3, "y": [1.0, 1.0, 1.0]}
+    fit = model.sample(
+        data,
+        algorithm="static",
+        metric=metric,
+        int_time=0.8,
+        step_size=0.15,
+        chains=2,
+        iter_warmup=warmup,
+        iter_sampling=400,
+        seed=310,
+        inits=0,
+        save_warmup=True,
+    )
+    assert fit.draws().shape == (400, 2, 9)
+    assert np.isfinite(fit.draws()).all()
+    assert fit.tuning.metric == metric
+    assert (fit.step_size > 0).all()
+    assert "treedepth__" not in fit.column_names
+    np.testing.assert_array_equal(fit.method_variables()["int_time__"], 0.8)
+    # Broad smoke bounds; detailed calibrated checks run independently.
+    assert abs(fit.stan_variable("mu").mean() - 0.75) < 0.3
+    assert 0.2 < fit.stan_variable("mu").std() < 0.9
+
+
+def test_native_multipath_pathfinder(models):
+    model, _ = models
+    data = {"N": 3, "y": [1.0, 1.0, 1.0]}
+    fit = model.pathfinder(
+        data,
+        num_paths=3,
+        num_draws=200,
+        num_multi_draws=350,
+        num_elbo_draws=25,
+        seed=765,
+        threads=2,
+    )
+    assert fit.draws().shape == (350, 1, 7)
+    assert np.isfinite(fit.draws()).all()
+    assert set(fit.method_variables()["path__"].ravel()).issubset({1, 2, 3})
+    assert abs(fit.stan_variable("mu").mean() - 0.75) < 0.2
+    assert 0.25 < fit.stan_variable("mu").std() < 0.8
+    assert fit.to_datatree().posterior.mu.dims == ("sample",)

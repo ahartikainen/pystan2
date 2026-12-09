@@ -70,10 +70,12 @@ extern "C" int ps_run(void*, const char*, const ps_options* o, double* out, size
       std::snprintf(err, cap, "Sampling cancelled");
       return 1;
     }
-    if (o->algorithm <= 1 && boundary()) return 1;
+    if ((o->algorithm <= 1 || o->algorithm == 9) && boundary()) return 1;
     if (progress) progress(progress_arg, 0, r+1);
     for (size_t c = 0; c < cols; ++c)
       out[c * stride + r] = 10000 * o->chain + 100 * (selected ? selected[c] : c) + r;
+    if (o->algorithm == 10 && !selected) out[2 * stride + r] = 1 + r % o->num_paths;
+    if (o->algorithm == 9 && !selected) out[3 * stride + r] = o->int_time;
     if (progress) progress(progress_arg, 1, r+1);
     if (o->seed == 991) std::this_thread::sleep_for(std::chrono::milliseconds(35));
   }

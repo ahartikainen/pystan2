@@ -79,7 +79,7 @@ The examples do not download data or require a hosted inference service.
 
 - `pystan` is the modern API, `pystan.pystan2api` opts into legacy extraction,
   and `pystan.pystan3api` uses a data-bound interface.
-- `sample`, `optimize`, `vi`, `pathfinder` (single path), `laplace_sample`,
+- `sample`, `optimize`, `vi`, `pathfinder` (single or multi-path PSIS), `laplace_sample`,
   fixed-parameter simulation and standalone generated quantities have distinct
   native result classes.
 - `to_datatree()` requires xarray but not ArviZ; `to_arviz()` targets

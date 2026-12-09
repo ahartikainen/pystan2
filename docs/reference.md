@@ -402,7 +402,7 @@ separates the initial variational-mean row from approximate posterior draws.
 and the placeholder is omitted from ArviZ sample statistics. Laplace uses
 Stan's native approximation around an unconstrained mode (matching Jacobian
 settings); the mode must be a suitable maximum with negative-definite Hessian.
-Pathfinder is single-path only, without multi-path PSIS resampling. These
+Pathfinder supports single-path draws or native multi-path PSIS resampling. These
 approximate fits use `StanFit` with an `inference_method` attribute in the
 DataTree posterior group. They are not independent MCMC chains; do not apply
 MCMC convergence diagnostics to them as if they were.
@@ -495,7 +495,7 @@ compiler and Stan version, and is not included in default Windows CI. No
 MinGW integration is enabled in the main build. The nutpie helper has not
 been tested with real nutpie in this environment.
 
-Other current limitations: static HMC, multi-path Pathfinder, direct native
+Other current limitations: per-path histories and unresampled multi-path Pathfinder, direct native
 CmdStan diagnostic file output, full reverse-AD/NUTS internal profiling, complex
 and tuple output, model-level standalone function export, and unsupported
 legacy options. Sampling uses current Stan algorithms, so results need not
@@ -1387,7 +1387,7 @@ imported = pystan.load_csv(paths)
 imported.to_datatree()
 ```
 
-The adapter reads complete NUTS and fixed-parameter CmdStan-style CSV chains.
+The adapter reads complete NUTS, static HMC and fixed-parameter CmdStan-style CSV chains.
 It preserves chain IDs, saved warmup, thinning, scalar column order, array
 shapes, float64 values, source versions and adaptation comments. Export writes
 one file per chain at full precision; it does not invent timing logs. CSV lacks unconstrained coordinate order and complete parameter-block metadata,
@@ -1397,7 +1397,7 @@ the parameter block, supply `parameter_names=[...]` explicitly before using
 it as an initialization source.
 
 The supported numerical CSV schemas also cover optimization (including saved
-iterations), ADVI (center row and draws), Laplace, single-path non-resampled
+iterations), ADVI (center row and draws), Laplace, single-path and PSIS-resampled multi-path
 Pathfinder and generated quantities. An optimizer CSV with no termination
 code has `converged is None`. Independent approximation runs are imported
 separately, not combined as MCMC chains. Legacy `sample_file` writes after
@@ -1670,3 +1670,52 @@ use the same native service as their synchronous counterparts. Cancellation
 of an inference task requests cooperative native cancellation and normally
 waits for cleanup. Compilation itself is not interruptible. These are local
 async extensions, not an httpstan server or its generated HTTP API.
+
+## Static HMC and multi-path Pathfinder
+
+Static HMC uses the same Stan Hamiltonian integrator and Euclidean metrics as
+upstream static HMC. Unlike NUTS it uses a specified nominal integration time.
+
+```python
+fit = model.sample(
+    data,
+    algorithm="static",
+    metric="diag_e",
+    int_time=1.0,
+    chains=4,
+    iter_warmup=1000,
+    iter_sampling=1000,
+    seed=42,
+)
+fit.method_variables()["int_time__"]
+fit.to_datatree().sample_stats.integration_time
+```
+
+All three metrics support adaptation and reusable tuning. No `divergent__`,
+`treedepth__` or `n_leapfrog__` columns are fabricated for static HMC. The
+NUTS-only diagnostic checks are unavailable, not passed. Avoid fixed integration
+times that cause resonant trajectories; NUTS is still the default.
+
+```python
+pf = model.pathfinder(
+    data,
+    num_paths=4,
+    num_draws=500,
+    num_multi_draws=1000,
+    num_elbo_draws=25,
+    threads=4,
+    seed=42,
+)
+pf.to_datatree().posterior
+pf.method_variables()["path__"]
+```
+
+`num_draws` is the proposal count per path; `num_multi_draws` is the final
+resampled row count. The latter defaults to `num_draws`. Stan handles the PSIS
+calculation; no optional Python statistical package is needed. The output is a
+sample-dimensional approximation, not independent MCMC chains. Resampling
+can duplicate proposals; the row count is not an effective sample size.
+Multi-path currently uses one shared initialization specification, requires
+`calculate_lp=True`, and does not expose per-path numerical histories or
+unresampled output. Native tests are provided; do not infer numerical correctness
+from the synthetic bridge tests alone.

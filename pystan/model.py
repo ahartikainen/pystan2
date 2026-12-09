@@ -31,6 +31,7 @@ from .fit import (
     NUTS_COLUMNS,
     OPT_COLUMNS,
     PATHFINDER_COLUMNS,
+    STATIC_COLUMNS,
     VI_COLUMNS,
     StanFit,
     StanFixedParam,
@@ -494,6 +495,8 @@ class StanModel:
         initialization=None,
         initialization_options=None,
         fixed_param=False,
+        algorithm="nuts",
+        int_time=None,
         init_radius=2.0,
         pars=None,
         output_vars=None,
@@ -508,7 +511,7 @@ class StanModel:
         coords=None,
         dims=None,
     ):
-        """Sample using Stan NUTS (diagonal, unit or dense) or fixed parameters.
+        """Sample using Stan NUTS, static HMC (all three metrics) or fixed parameters.
 
         With ``profile=True``, expose per-chain native phase timings and
         overall wall time in ``fit.sampling_profile``. Timings overlap
@@ -525,6 +528,27 @@ class StanModel:
         thin = _int(thin, "thin", 1)
         if warmup + samples > 2**31 - 1:
             raise ValueError("Total iterations exceed the Stan service's int range")
+        algorithm = str(algorithm).lower()
+        if algorithm not in {"nuts", "hmc", "static", "fixed_param"}:
+            raise ValueError("algorithm must be nuts, static/hmc or fixed_param")
+        fixed_param = bool(fixed_param or algorithm == "fixed_param")
+        static = algorithm in {"hmc", "static"}
+        if fixed_param and static:
+            raise ValueError("Static HMC and fixed_param are mutually exclusive")
+        control = dict(control or {})
+        if "int_time" in control:
+            if int_time is not None:
+                raise ValueError("Specify int_time or control['int_time'], not both")
+            int_time = control.pop("int_time")
+        if not static and int_time is not None:
+            raise ValueError("int_time is only applicable to static HMC")
+        if static and "max_treedepth" in control:
+            raise ValueError("max_treedepth is only applicable to NUTS")
+        integration_time = (
+            _real(2 * math.pi if int_time is None else int_time, "int_time", strict=True)
+            if static
+            else None
+        )
         if fixed_param and warmup:
             raise ValueError("fixed_param requires iter_warmup=0")
         if fixed_param and (
@@ -551,7 +575,7 @@ class StanModel:
         if initialization is not None:
             if initialization not in {"hessian", "pathfinder"}:
                 raise ValueError("initialization must be hessian or pathfinder")
-            if fixed_param or not control_options["adapt"]:
+            if fixed_param or static or not control_options["adapt"]:
                 raise ValueError("Approximate initialization requires NUTS warmup and adaptation")
             if (
                 tuning is not None
@@ -563,9 +587,13 @@ class StanModel:
                 )
         elif initialization_options is not None:
             raise ValueError("initialization_options requires initialization")
-        diagnostics = FIXED_COLUMNS if fixed_param else NUTS_COLUMNS
+        diagnostics = FIXED_COLUMNS if fixed_param else STATIC_COLUMNS if static else NUTS_COLUMNS
         library = self._service_library(
-            "fixed" if fixed_param else _METRIC_SERVICES[control_options["metric"]]
+            "fixed"
+            if fixed_param
+            else "static_hmc"
+            if static
+            else _METRIC_SERVICES[control_options["metric"]]
         )
         check_cancel(cancel_token)
         metadata_start = time.perf_counter() if profile else None
@@ -633,6 +661,8 @@ class StanModel:
             initial_steps = step_array(
                 control_options["stepsize"] if step_size is None else step_size, chains
             )
+            if static and np.any(initial_steps <= integration_time / (2**31 - 1)):
+                raise ValueError("int_time / step_size exceeds the native leapfrog count range")
             if inverse_metric is not None and metric_name != "unit_e":
                 metric_json = [_encode({"inv_metric": arr.tolist()}) for arr in initial_metrics]
 
@@ -674,7 +704,8 @@ class StanModel:
             "save_warmup": int(bool(save_warmup)),
             "save_transformed": int(bool(save_transformed)),
             "save_generated": int(bool(save_generated)),
-            "algorithm": int(bool(fixed_param)),
+            "algorithm": 9 if static else int(bool(fixed_param)),
+            **({"int_time": integration_time} if static else {}),
             "threads_per_chain": threads_per_chain,
             "profile": bool(profile),
             "return_tuning": not fixed_param,
@@ -851,7 +882,11 @@ class StanModel:
             "save_generated": bool(save_generated),
             "save_transformed": bool(save_transformed),
             "metric": None if fixed_param else metric_name,
+            "algorithm": "fixed_param" if fixed_param else "static" if static else "nuts",
+            **({"int_time": integration_time} if static else {}),
         }
+        if static:
+            fit._inference_settings.pop("max_depth", None)
         fit._parameter_names = tuple(param_layout.variables)
         if save_initial and all(item is not None for item in initial_positions):
             fit._initial_positions = initial_positions
@@ -935,7 +970,7 @@ class StanModel:
         total = _int(iter, "iter", 1)
         warmup = total // 2 if warmup is None else _int(warmup, "warmup")
         algorithm = (algorithm or "NUTS").lower()
-        if algorithm not in ("nuts", "fixed_param"):
+        if algorithm not in ("nuts", "hmc", "static", "fixed_param"):
             raise NotImplementedError(f"Unsupported sampling algorithm: {algorithm}")
         fixed = algorithm == "fixed_param"
         if fixed:
@@ -952,6 +987,7 @@ class StanModel:
         metric = kwargs.pop("metric", None)
         inverse_metric = kwargs.pop("inverse_metric", None)
         step_size = kwargs.pop("step_size", None)
+        int_time = kwargs.pop("int_time", None)
         tuning = kwargs.pop("tuning", None)
         initialization = kwargs.pop("initialization", None)
         initialization_options = kwargs.pop("initialization_options", None)
@@ -1003,6 +1039,8 @@ class StanModel:
             initialization=initialization,
             initialization_options=initialization_options,
             fixed_param=fixed,
+            algorithm=algorithm,
+            int_time=int_time,
             init_radius=init_radius,
             pars=pars if pars is not None and len(pars) else None,
             output_vars=output_vars,
@@ -1115,6 +1153,7 @@ class StanModel:
             6: "variational",
             7: "laplace",
             8: "pathfinder",
+            10: "pathfinder_multi",
         }[algorithm]
         library = self._service_library(service)
         check_cancel(cancel_token)
@@ -1566,6 +1605,8 @@ class StanModel:
         inits="random",
         num_paths=1,
         num_draws=1000,
+        num_multi_draws=None,
+        psis_resample=True,
         num_elbo_draws=25,
         max_lbfgs_iters=1000,
         calculate_lp=True,
@@ -1585,25 +1626,48 @@ class StanModel:
         save_history=False,
         on_history=None,
     ):
-        """Native single-path Pathfinder (multi-path/PSIS resampling not implemented)."""
-        if num_paths != 1:
-            raise NotImplementedError("Only single-path Pathfinder is implemented")
+        """Native Pathfinder; multiple paths use Stan's own PSIS resampling.
+
+        ``num_draws`` counts proposals per path. ``num_multi_draws`` counts
+        returned resampled draws (defaults to num_draws). Multi-path runs
+        currently support a common initialization and no per-path histories.
+        """
+        num_paths = _int(num_paths, "num_paths", 1)
+        multi = num_paths > 1
+        if not isinstance(psis_resample, (bool, np.bool_)):
+            raise ValueError("psis_resample must be boolean")
+        if multi and (not calculate_lp or not psis_resample):
+            raise NotImplementedError(
+                "Multi-path currently requires calculate_lp and PSIS resampling"
+            )
+        if multi and (save_history or on_history is not None):
+            raise NotImplementedError(
+                "Per-path histories are not yet exposed for multi-path Pathfinder"
+            )
+        if not multi and num_multi_draws is not None:
+            raise ValueError("num_multi_draws requires multiple paths")
         options = _optimizer_options(
             history_size, init_alpha, tol_obj, tol_rel_obj, tol_grad, tol_rel_grad, tol_param
         )
         draws = _int(num_draws, "num_draws", 1)
+        returned = _int(
+            num_multi_draws if num_multi_draws is not None else draws, "num_multi_draws", 1
+        )
+        if multi and num_paths * draws > 2**31 - 1:
+            raise ValueError("Total Pathfinder proposals exceed the supported int range")
         result = self._single_service(
             data,
             seed,
             inits,
-            8,
+            10 if multi else 8,
             PATHFINDER_COLUMNS,
-            draws,
+            returned,
             {
                 **options,
                 "iterations": _int(max_lbfgs_iters, "max_lbfgs_iters", 1),
                 "elbo_samples": _int(num_elbo_draws, "num_elbo_draws", 1, draws),
                 "calculate_lp": int(bool(calculate_lp)),
+                **({"num_paths": num_paths, "path_draws": draws} if multi else {}),
             },
             threads=threads,
             init_radius=init_radius,
@@ -1617,6 +1681,8 @@ class StanModel:
             **options,
             "num_paths": num_paths,
             "num_draws": draws,
+            "num_multi_draws": returned if multi else None,
+            "psis_resample": multi,
             "num_elbo_draws": num_elbo_draws,
             "max_lbfgs_iters": max_lbfgs_iters,
             "calculate_lp": bool(calculate_lp),

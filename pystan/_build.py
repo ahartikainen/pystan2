@@ -39,6 +39,8 @@ _SERVICE_GROUPS = {
     "pathfinder": "pathfinder",
     "nuts_unit": "sample_nuts_unit",
     "nuts_dense": "sample_nuts_dense",
+    "static_hmc": "sample_static",
+    "pathfinder_multi": "pathfinder_multi",
 }
 
 

@@ -74,7 +74,7 @@ uploads their tables and plots on successful execution.
 | Full posterior uncertainty | `sample` / `mcmc` | `StanMCMC` |
 | A single optimized point | `optimize` | `StanOptimization` |
 | Fast variational approximation | `vi` / `variational` | `StanVariational` |
-| Single-path quasi-Newton approximation | `pathfinder` | `StanPathfinder` |
+| Single or multi-path quasi-Newton approximation | `pathfinder` | `StanPathfinder` |
 | Local Gaussian approximation | `laplace_sample` | `StanLaplace` |
 | Forward/prior simulations | `sample(fixed_param=True)` | `StanFixedParam` |
 | Recompute predictions at retained draws | `generate_quantities` | `StanGeneratedQuantities` |
@@ -109,7 +109,7 @@ release is validation rather than another public API redesign.
   and benchmark time, peak memory and output overhead on the same host as a
   pinned CmdStanPy baseline. Numerical regression tolerances must account for
   Monte Carlo error rather than demand bitwise agreement across platforms.
-- Decide whether static HMC and multipath/PSIS Pathfinder are release blockers
+- Validate static HMC and multipath/PSIS Pathfinder in native CI
   or documented future work. Deeper native histories, dynamically extensible
   sessions, exact cross-process checkpoints and fully out-of-core histories
   remain separate development projects. No WASM backend is planned here.

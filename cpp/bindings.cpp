@@ -467,6 +467,7 @@ class Library {
     PS_OPTION(eval_elbo); PS_OPTION(calculate_lp); PS_OPTION(init_alpha);
     PS_OPTION(tol_obj); PS_OPTION(tol_rel_obj); PS_OPTION(tol_grad);
     PS_OPTION(tol_rel_grad); PS_OPTION(tol_param); PS_OPTION(eta);
+    PS_OPTION(int_time); PS_OPTION(num_paths); PS_OPTION(path_draws);
     o.threads_per_chain = 1; PS_OPTION(threads_per_chain);
     o.save_transformed = 1; PS_OPTION(save_transformed);
     o.save_generated = 1; PS_OPTION(save_generated);

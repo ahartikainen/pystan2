@@ -57,6 +57,8 @@ def test_single_model_make_graph(tmp_path, monkeypatch, compiler_name, use_pch, 
             "pathfinder",
             "sample_nuts_unit",
             "sample_nuts_dense",
+            "sample_static",
+            "pathfinder_multi",
         )
     ):
         (sources / f"{name}.cpp").write_text(
@@ -162,7 +164,7 @@ extern "C" __attribute__((visibility("default"))) int answer() {
     assert not any("ps_prepare" in call for call in calls)
     common = next((root / _build._CACHE).glob("common-*"))
     objects = list(common.glob("*.o"))
-    assert len(objects) == 11
+    assert len(objects) == 13
     headers = list(common.glob("*.gch")) + list(common.glob("*.pch"))
     assert len(headers) == int(use_pch)
     if use_pch and compiler_name == "g++":

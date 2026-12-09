@@ -15,6 +15,7 @@ from .fit import (
     NUTS_COLUMNS,
     OPT_COLUMNS,
     PATHFINDER_COLUMNS,
+    STATIC_COLUMNS,
     VI_COLUMNS,
     StanFixedParam,
     StanGeneratedQuantities,
@@ -116,6 +117,8 @@ def _read_chain(table, path):
         diagnostics, method = FIXED_COLUMNS, "fixed_param"
     elif algorithm == "hmc" and config.get("engine", "nuts") == "nuts":
         diagnostics, method = NUTS_COLUMNS, "sample"
+    elif algorithm == "hmc" and config.get("engine") == "static":
+        diagnostics, method = STATIC_COLUMNS, "sample"
     else:
         raise ValueError(f"Unsupported sampling algorithm: {algorithm}")
     try:
@@ -200,6 +203,8 @@ def load_csv(paths, *, data=None, model_code="", parameter_names=None):
                     "metric",
                     "engine",
                     "engaged",
+                    "int_time",
+                    "max_depth",
                 )
             )
         ):
@@ -226,6 +231,12 @@ def load_csv(paths, *, data=None, model_code="", parameter_names=None):
     fit._inference_settings = first["settings"]
     if first["method"] == "sample" and "metric" in first["config"]:
         fit._inference_settings["metric"] = first["config"]["metric"]
+    if first["method"] == "sample":
+        fit._inference_settings["algorithm"] = first["config"].get("engine", "nuts")
+        if "int_time" in first["config"]:
+            fit._inference_settings["int_time"] = float(first["config"]["int_time"])
+        if "max_depth" in first["config"]:
+            fit._inference_settings["max_depth"] = int(first["config"]["max_depth"])
     _set_csv_metadata(fit, [r["config"] for r in records], ids, seeds, parameter_names)
     return fit
 
@@ -361,11 +372,26 @@ def _load_other(tables, *, data, model_code, parameter_names):
             if int(config.get("draws", len(rows))) != len(rows):
                 raise ValueError("Wrong Laplace CSV draw count")
         elif method == "pathfinder":
-            if int(config.get("num_paths", "1")) != 1 or _flag(config, "psis_resample"):
-                raise ValueError("Only single-path, non-resampled Pathfinder CSV is supported")
-            cls, internal = StanPathfinder, "pathfinder"
-            if int(config.get("num_draws", len(rows))) != len(rows):
+            paths = int(config.get("num_paths", "1"))
+            resampled = _flag(config, "psis_resample")
+            proposals = int(config.get("num_draws", len(rows)))
+            if paths < 1 or proposals < 1:
+                raise ValueError("Invalid Pathfinder CSV path/draw count")
+            if resampled and paths == 1:
+                # Upstream accepts the flag for a single path but does not resample.
+                resampled = False
+            expected = (
+                int(config.get("num_multi_draws", len(rows))) if resampled else paths * proposals
+            )
+            if expected != len(rows):
                 raise ValueError("Wrong Pathfinder CSV draw count")
+            cls, internal = StanPathfinder, "pathfinder"
+            settings.update(
+                num_paths=paths,
+                num_draws=proposals,
+                psis_resample=resampled,
+                num_multi_draws=expected if resampled else None,
+            )
         else:
             cls, internal = StanGeneratedQuantities, "generate_quantities"
         if method == "generate_quantities":
@@ -434,10 +460,11 @@ def _write_chain(fit, stream, c, inc_warmup):
     if seed is not None:
         config["seed"] = seed
     if method == "hmc":
-        config["engine"] = "nuts"
+        config["engine"] = "static" if "int_time__" in fit.column_names else "nuts"
         for original, exported in (
             ("metric", "metric"),
             ("max_depth", "max_depth"),
+            ("int_time", "int_time"),
             ("adapt", "engaged"),
         ):
             if settings.get(original) is not None:
@@ -531,7 +558,14 @@ def _write_other(fit, stream, c):
         elif isinstance(fit, StanLaplace):
             config.update(draws=len(rows))
         elif isinstance(fit, StanPathfinder):
-            config.update(num_paths=1, psis_resample=0, num_draws=len(rows))
+            paths = settings.get("num_paths", 1)
+            resampled = bool(settings.get("psis_resample", False))
+            proposals = settings.get("num_draws", len(rows))
+            config.update(num_paths=paths, psis_resample=int(resampled), num_draws=proposals)
+            if resampled:
+                config["num_multi_draws"] = len(rows)
+            elif paths * proposals != len(rows):
+                raise ValueError("Pathfinder metadata and saved CSV draw counts disagree")
         elif isinstance(fit, StanGeneratedQuantities):
             config.update(
                 pystan_source_method=getattr(fit, "_source_method", fit.method),

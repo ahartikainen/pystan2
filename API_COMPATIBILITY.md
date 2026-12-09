@@ -11,12 +11,12 @@ macOS build and benchmark jobs are temporarily disabled.
 | Capability | Modern `pystan` | `pystan.pystan2api` | `pystan.pystan3api` |
 | --- | --- | --- | --- |
 | Compile model | `StanModel` | `StanModel`, `stan`, `stanc` | `build` |
-| NUTS / fixed parameter | `sample`, `sampling` | `sampling` | `sample`, `fixed_param`, `hmc_nuts_diag_e_adapt` |
+| NUTS / static HMC / fixed parameter | `sample`, `sampling` | `sampling` | `sample`, `fixed_param`, `hmc_nuts_diag_e_adapt` |
 | Sampling dimensions | `(draw, chain, ...)` | Permuted `(draw * chain, ...)` by default | `(..., draw * chain)`; scalar `(1, draw * chain)` |
 | Warmup | Explicit, off by default in `sample` | Legacy `sampling` retains by default | Included in adapter arrays if saved |
 | Optimize | `optimize`, `optimizing` | Same, legacy mapping available | Native result via `optimize` extension |
 | ADVI | `vi`, `variational`, `vb` | Same, legacy `vb` mapping | Native result via `vi` / `variational` extension |
-| Pathfinder / Laplace | Single path / native Laplace | Same | Native result extensions |
+| Pathfinder / Laplace | Single or multi-path PSIS / native Laplace | Same | Native result extensions |
 | Generated quantities | Fit or supported CSV source | Same | Extension accepts adapter or native result |
 | Density / transforms | `bind`, fit operations | Same | Bound-model operations |
 | Model persistence | Source bundle | Source bundle | Source bundle; re-supply data |
@@ -49,8 +49,10 @@ compile, infer, extract or save results.
   upstream generated service name. Explicit `*_async` methods offload existing
   inference calls and request cooperative cancellation when cancelled. Native
   compilation cannot be interrupted.
-- Static HMC, raw diagnostic CSV, CSV append and multipath/PSIS Pathfinder are
-  not implemented. Legacy `check_hmc_diagnostics` and `verbose` are functional;
+- Raw diagnostic CSV and CSV append are not implemented. Multi-path Pathfinder
+  supports PSIS-resampled output, not per-path histories or unresampled runs.
+  Static HMC has native integration-time/energy diagnostics, not NUTS tree depth
+  or divergence flags. Legacy `check_hmc_diagnostics` and `verbose` are functional;
   logging is not an exact reproduction of the historical console output.
 - CSV supports the documented numerical column schemas and own exporter;
   actual CmdStanPy interoperability needs independent tests. Unknown optimizer

@@ -21,6 +21,7 @@ NUTS_COLUMNS = (
     "divergent__",
     "energy__",
 )
+STATIC_COLUMNS = ("lp__", "accept_stat__", "stepsize__", "int_time__", "energy__")
 FIXED_COLUMNS = ("lp__", "accept_stat__")
 OPT_COLUMNS = ("lp__", "converged__")
 VI_COLUMNS = ("lp__", "log_p__", "log_g__")
@@ -30,6 +31,7 @@ _STATS = {
     "lp__": ("lp", None),
     "accept_stat__": ("acceptance_rate", None),
     "stepsize__": ("step_size", None),
+    "int_time__": ("integration_time", None),
     "treedepth__": ("tree_depth", np.int64),
     "n_leapfrog__": ("n_steps", np.int64),
     "divergent__": ("diverging", bool),
@@ -994,7 +996,7 @@ class StanLaplace(StanFit):
 
 
 class StanPathfinder(StanFit):
-    """Approximate draws from a single Pathfinder path."""
+    """Approximate draws from one path or native multi-path PSIS resampling."""
 
     _history_group = "pathfinder_history"
 
