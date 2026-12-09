@@ -14,8 +14,8 @@ from uuid import uuid4
 
 import numpy as np
 
-_SCHEMA = 3
-_READABLE_SCHEMAS = {1, 2, 3}
+_SCHEMA = 4
+_READABLE_SCHEMAS = {1, 2, 3, 4}
 _ARCHIVE = "pystan_archive"
 _FIELDS = (
     "_coords",
@@ -34,6 +34,9 @@ _FIELDS = (
     "_source_method",
     "_history_param_names",
     "_history_multi",
+    "_trace_names",
+    "_trace_algorithm",
+    "_trace_seen",
 )
 
 
@@ -191,6 +194,11 @@ def archive_tree(fit):
             fit.history_array, dims=("history_row", "history_column")
         )
         tree[_ARCHIVE]["history_values"].encoding["_FillValue"] = None
+    if fit.trace_array is not None:
+        tree[_ARCHIVE]["trace_values"] = xr.DataArray(
+            fit.trace_array, dims=("trace_row", "trace_column")
+        )
+        tree[_ARCHIVE]["trace_values"].encoding["_FillValue"] = None
     tree[_ARCHIVE]["native_values"].encoding["_FillValue"] = None
     tree[_ARCHIVE]["manifest"].encoding["_FillValue"] = None
     tree.attrs["pystan_result_schema"] = _SCHEMA
@@ -274,6 +282,20 @@ def from_archive_tree(tree):
         if values.dtype.kind != "f" or values.dtype.itemsize != 8:
             raise ValueError("Invalid archived history float64 buffer")
         fit._set_history(np.array(values, dtype=np.float64, copy=True))
+    if "trace_values" in archive:
+        if schema < 4:
+            raise ValueError("Unexpected detailed native trace in older archive")
+        values = np.asarray(archive["trace_values"])
+        if values.dtype.kind != "f" or values.dtype.itemsize != 8:
+            raise ValueError("Invalid archived native trace dtype")
+        fit._set_trace(
+            np.array(values, dtype=np.float64, copy=True),
+            fit._trace_names,
+            fit._trace_seen,
+            fit._trace_algorithm,
+        )
+    elif any(hasattr(fit, name) for name in ("_trace_names", "_trace_seen", "_trace_algorithm")):
+        raise ValueError("Missing archived native trace")
     return fit
 
 
@@ -413,6 +435,10 @@ class FitArchive:
     def history_values(self, *, run=None):
         """Lossless native history DataArray, or None when not captured."""
         return self.group(_ARCHIVE, run=run).get("history_values")
+
+    def trace_values(self, *, run=None):
+        """Lossless native evaluation/state rows without eagerly loading the fit."""
+        return self.group(_ARCHIVE, run=run).get("trace_values")
 
     def load(self, *, run=None):
         """Materialize the full detached result, or just a selected restart."""

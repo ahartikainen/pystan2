@@ -816,3 +816,40 @@ CMake/Ninja still build the Python extension.
   trajectories, Pathfinder ELBO and variable-size matrix histories, mutable
   native algorithm state, dynamic budgets and exact serializable checkpoints
   remain separate development work.
+
+## Native optimizer evaluations and ADVI distribution state (2026-12-09)
+
+- Private model-library ABI **17**, result archive schema **4**. Rebuild the
+  bridge and model libraries. The archive reader supports schemas 1-4; the
+  existing history schemas and callback interfaces are unchanged.
+- Private content-addressed overlays of three pinned Stan headers capture
+  BFGS/LBFGS objective and gradient evaluations and ADVI distribution states.
+  The downloaded headers are unmodified. Unique anchor checks fail closed if
+  the expected source differs. No extra density/gradient/RNG calls are added.
+  The hooks observe accepted and rejected candidates, including failed domain
+  evaluations, but do not capture pre-optimizer initialization attempts, Newton
+  evaluations or the ADVI eta adaptation trials. Capture is optional; the
+  optimizer has a retained-row cap and ADVI has a snapshot stride. Packed
+  fullrank factors still require quadratic storage per snapshot. Detailed
+  traces are available on completed results, not in the live history callback
+  or partial-result recovery. They are not exact resumable checkpoints.
+- GCC compiled the bridge using available pybind11 3.0.1 headers rather than
+  pinned 3.1.0. Synthetic plugin tests exercise the actual hooks and bridge,
+  native callback counts, rejected candidates, domain failures, parallel scope
+  isolation, capped traces, disk maps, state stride and final snapshot, packed
+  covariance reconstruction, independent restarts and archive reconstruction.
+  These tests compare synthetic capture/no-capture results. Ten focused trace
+  tests passed, including explicit older-schema-3 history recovery.
+- Non-native regression before final refinements: **244 passed, 39 skipped,
+  80 native tests deselected** (60.61 s). Final non-native regression:
+  **247 passed, 39 skipped, 80 native tests deselected** (60.71 s).
+  Ruff 0.17.6 lint and formatting passed.
+- The full pinned Stan and Math trees are unavailable locally. Four new real
+  Stan test parametrizations check trace/no-trace numerical equivalence and
+  the captured gradients/distributions. Compiling the generated overlay against
+  Stan, real numerical equivalence, Windows execution and actual optional
+  NetCDF/Zarr archive testing remain CI requirements. The fixture tests alone
+  cannot establish native numerical equivalence.
+- Pathfinder ELBO and variable-sized matrix histories, Newton evaluation
+  histories, explicit mutable native state, dynamic budgets and exact
+  serializable checkpoints remain separate development work.

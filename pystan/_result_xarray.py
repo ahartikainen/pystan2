@@ -87,6 +87,66 @@ def _profile_dataset(fit):
     return xr.Dataset(values, coords={"profile_chain": list(chains)} if chains else {})
 
 
+def trace_dataset(fit):
+    """Detailed algorithm trace. Never interpret these rows as posterior draws."""
+    import xarray as xr
+
+    raw = fit.trace_array
+    names = list(fit._trace_names)
+    n = len(names)
+    attrs = {"records_seen": fit.trace_seen, "truncated": int(fit.trace_truncated)}
+    if fit._trace_algorithm in {2, 3}:
+        axis = "evaluation"
+        ds = xr.Dataset(
+            {
+                "status": (axis, raw[:, 2].astype(np.int64)),
+                "accepted": (axis, raw[:, 3].astype(bool)),
+                "alpha": (axis, raw[:, 4]),
+                "lp": (axis, raw[:, 5]),
+                "position": ((axis, "unconstrained_parameter"), raw[:, 6 : 6 + n]),
+                "gradient": ((axis, "unconstrained_parameter"), raw[:, 6 + n :]),
+            },
+            coords={
+                axis: np.arange(len(raw)),
+                "iteration": (axis, raw[:, 0].astype(np.int64)),
+                "search": (axis, raw[:, 1].astype(np.int64)),
+                "unconstrained_parameter": names,
+            },
+            attrs={
+                **attrs,
+                "description": "Actual BFGS/LBFGS objective and gradient evaluations. Failed evaluations have missing objective/gradient. Initialization attempts before the optimizer are excluded.",
+            },
+        )
+        ds["status"].attrs["description"] = (
+            "0: successful evaluation, 1: domain error, 2: nonfinite objective, 3: nonfinite gradient"
+        )
+        return ds
+    axis = "iteration"
+    data = {
+        "eta": (axis, raw[:, 1]),
+        "mean": ((axis, "unconstrained_parameter"), raw[:, 2 : 2 + n]),
+    }
+    coords = {axis: raw[:, 0].astype(np.int64), "unconstrained_parameter": names}
+    if fit._trace_algorithm == 5:
+        data["log_scale"] = ((axis, "unconstrained_parameter"), raw[:, 2 + n :])
+    else:
+        i, j = np.tril_indices(n)
+        coords.update(
+            factor_entry=np.arange(len(i)),
+            factor_row=("factor_entry", i),
+            factor_column=("factor_entry", j),
+        )
+        data["factor"] = ((axis, "factor_entry"), raw[:, 2 + n :])
+    return xr.Dataset(
+        data,
+        coords=coords,
+        attrs={
+            **attrs,
+            "description": "ADVI post-adaptation initial and stochastic ascent states, including final state. Eta is the scalar step-size schedule, not the elementwise effective step. Fullrank factor is packed lower triangular in row-major order.",
+        },
+    )
+
+
 def history_dataset(fit, *, coords=None, dims=None):
     """Build method-specific numerical histories, not posterior samples."""
     import xarray as xr
@@ -255,6 +315,8 @@ def draw_tree(fit, *, coords=None, dims=None, save_warmup=True, **kwargs):
         )
     if fit.history_array is not None:
         result[fit._history_group] = history_dataset(fit, coords=coords, dims=dims)
+    if fit.trace_array is not None:
+        result["variational_state"] = trace_dataset(fit)
     tuning = fit.tuning
     if tuning is not None:
         axes = ("chain", "unconstrained_parameter")
@@ -320,6 +382,8 @@ def optimization_tree(fit, *, coords=None, dims=None):
             groups[name] = _dataset({key: fit.data[key] for key in keys}, coords, dims)
     if fit.history_array is not None:
         groups[fit._history_group] = history_dataset(fit, coords=coords, dims=dims)
+    if fit.trace_array is not None:
+        groups["optimizer_evaluations"] = trace_dataset(fit)
     for ds in groups.values():
         ds.attrs.update(_attrs(fit))
     return xr.DataTree.from_dict({"/": xr.Dataset(attrs=_attrs(fit)), **groups})

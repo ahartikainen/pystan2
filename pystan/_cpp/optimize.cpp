@@ -1,5 +1,6 @@
 // GPL-3.0-only. Reusable optimization service instantiations.
 #include "service_common.hpp"
+#include "trace_hooks.hpp"
 #include <stan/services/optimize/lbfgs.hpp>
 #include <stan/services/optimize/bfgs.hpp>
 #include <stan/services/optimize/newton.hpp>
@@ -23,6 +24,9 @@ int run(ps::Model& model, ps::Context& init, const ps_options& o, ps::Interrupt&
 }
 int ps::optimize(Model& model, Context& init, const ps_options& o, Interrupt& interrupt,
                  Logger& logger, Writer& init_writer, Writer& writer) {
-  return o.jacobian ? run<true>(model, init, o, interrupt, logger, init_writer, writer)
+  ps_trace::Scope scope(o);
+  const int code = o.jacobian ? run<true>(model, init, o, interrupt, logger, init_writer, writer)
                     : run<false>(model, init, o, interrupt, logger, init_writer, writer);
+  scope.finish();
+  return code;
 }

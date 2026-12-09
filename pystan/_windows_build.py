@@ -314,7 +314,17 @@ def build(root, common, config, jobs, model=None, *, variant="all", timings=None
     args = [
         *flags(opt, family),
         *extra,
-        *["/I" + str(p) for p in (overlay, *includes, include, sundials / "src/sundials", common)],
+        *[
+            "/I" + str(p)
+            for p in (
+                common / "trace-overlay",
+                overlay,
+                *includes,
+                include,
+                sundials / "src/sundials",
+                common,
+            )
+        ],
     ]
     # SUNDIALS C sources and the large C++ PCH are independent.
     groups = _sundials_sources(sundials)

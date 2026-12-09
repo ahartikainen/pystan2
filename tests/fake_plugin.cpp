@@ -1,5 +1,6 @@
 #define PS_BUILD_PLUGIN
 #include "abi.h"
+#include "trace_hooks.hpp"
 #include <cstring>
 #include <cstdio>
 #include <string>
@@ -7,6 +8,54 @@
 #include <thread>
 #include <vector>
 #include <limits>
+namespace {
+struct MeanFieldFixture {
+  std::vector<double> mean{1.0}, scale{-0.5};
+  int dimension() const { return 1; }
+  const auto& mu() const { return mean; }
+  const auto& omega() const { return scale; }
+};
+struct FullRankFixture {
+  std::vector<double> mean{1.0};
+  double factor = 0.75;
+  int dimension() const { return 1; }
+  const auto& mu() const { return mean; }
+  const FullRankFixture& L_chol() const { return *this; }
+  double operator()(size_t, size_t) const { return factor; }
+};
+template<class Q>
+void fixture_vi(const ps_options& o, Q q) {
+  ps_trace::vi_state(0, q, 1, false);
+  for (int i = 1; i <= o.iterations; ++i) {
+    q.mean[0] += 0.125;
+    ps_trace::vi_state(i, q, 1.0/i, i == o.iterations);
+  }
+}
+void fixture_trace(const ps_options& o) {
+  ps_trace::Scope scope(o);
+  if (o.algorithm == 2 || o.algorithm == 3) {
+    std::vector<double> x{2}, g{0};
+    double f = 0;
+    auto func = [](const auto& x, double& f, auto& g) {
+      if (x[0] == 99) return 1;
+      f = x[0]*x[0]/2;
+      g[0] = x[0];
+      return 0;
+    };
+    ps_trace::evaluate(func, x, f, g, 0, true);
+    ps_trace::begin_search(1, 0);
+    x[0] = 99;
+    ps_trace::evaluate(func, x, f, g, 3);
+    x[0] = -3;
+    ps_trace::evaluate(func, x, f, g, 2);
+    x[0] = 0;
+    ps_trace::evaluate(func, x, f, g, 1);
+    ps_trace::end_search(0);
+  } else if (o.algorithm == 5) fixture_vi(o, MeanFieldFixture{});
+  else if (o.algorithm == 6) fixture_vi(o, FullRankFixture{});
+  scope.finish();
+}
+}
 extern "C" int ps_abi_version() noexcept { return PS_ABI_VERSION; }
 extern "C" void* ps_create(const char*, uint32_t, char*, size_t) noexcept { return new int(0); }
 extern "C" void ps_destroy(void* p) noexcept { delete static_cast<int*>(p); }
@@ -22,6 +71,10 @@ extern "C" int ps_run(void*, const char*, const ps_options* o, double* out, size
     }
     return false;
   };
+  if (o->trace) {
+    try { fixture_trace(*o); }
+    catch (const std::exception& e) { std::snprintf(err, cap, "%s", e.what()); return 1; }
+  }
   if (o->history) {
     if (o->algorithm >= 2 && o->algorithm <= 4) {
       std::vector<double> history_row(cols);

@@ -554,11 +554,16 @@ def _make_args(root, common, config, jobs, variant="all"):
     ]
 
 
-def _common_source_files():
-    return {
+def _common_source_files(root=None):
+    src = {
         **{p.name: p.read_bytes() for p in sorted(_CPP.glob("*")) if p.is_file()},
         **_service_sources(),
     }
+    if root is not None and "trace_hooks.hpp" in src:
+        from ._instrumentation import instrument_headers
+
+        src.update(instrument_headers(root))
+    return src
 
 
 def _common_directory(config, src):
@@ -569,13 +574,14 @@ def _common_directory(config, src):
 def _common_sources(root, config):
     """Set up the content-addressed shared build directory under prepare.lock."""
     cache = root / _CACHE
-    src = _common_source_files()
+    src = _common_source_files(root)
     common = _common_directory(config, src)
     folder = root / common
     if _build_backend(root, config[0]) != "make":
         # Native subprocess dependencies are private to each compiler/configuration cache.
         folder.mkdir(exist_ok=True)
         for name, data in src.items():
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
             _write(folder / name, data)
         return common
     marker = cache / "toolchain.json"
@@ -602,6 +608,7 @@ def _common_sources(root, config):
         marker.write_text(json.dumps({"fingerprint": config[2]}, indent=2), encoding="utf-8")
     folder.mkdir(exist_ok=True)
     for name, data in src.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
         _write(folder / name, data)
     return common
 

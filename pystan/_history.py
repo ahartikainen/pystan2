@@ -56,3 +56,22 @@ def complete_path_counts(path_ids, num_paths, draws):
         ids, n = np.unique(block.astype(np.int64), return_counts=True)
         counts[ids - 1] += n
     return bool(np.all(counts == draws))
+
+
+def trace_columns(n, algorithm):
+    """Fixed lossless scalar columns for detailed native algorithm traces."""
+    if algorithm in {2, 3}:
+        return ("iteration", "search", "status", "accepted", "alpha", "lp") + tuple(
+            f"{name}.{i + 1}" for name in ("position", "gradient") for i in range(n)
+        )
+    if algorithm in {5, 6}:
+        return (
+            ("iteration", "eta")
+            + tuple(f"mean.{i + 1}" for i in range(n))
+            + (
+                tuple(f"log_scale.{i + 1}" for i in range(n))
+                if algorithm == 5
+                else tuple(f"factor.{i + 1}.{j + 1}" for i in range(n) for j in range(i + 1))
+            )
+        )
+    raise ValueError("Unsupported algorithm trace")

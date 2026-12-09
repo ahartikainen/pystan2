@@ -262,6 +262,89 @@ class Result(Mapping):
         return history_dataset(self)
 
     @property
+    def trace_array(self):
+        """Detailed native evaluation or distribution-state rows, or None."""
+        return getattr(self, "_trace", None)
+
+    @property
+    def trace_columns(self):
+        """Scalar column names in the detailed native trace."""
+        from ._history import trace_columns
+
+        return (
+            trace_columns(len(self._trace_names), self._trace_algorithm)
+            if hasattr(self, "_trace")
+            else ()
+        )
+
+    @property
+    def trace_seen(self):
+        """Total native records eligible for capture, including truncated rows."""
+        return getattr(self, "_trace_seen", None)
+
+    @property
+    def trace_truncated(self):
+        """Whether the evaluation cap omitted records (does not stop inference)."""
+        return self.trace_seen is not None and self.trace_seen > len(self.trace_array)
+
+    def _set_trace(self, values, names, seen, algorithm):
+        from ._history import trace_columns
+
+        names = tuple(names)
+        raw = np.asarray(values)
+        valid_algorithm = (
+            self.method == "optimize"
+            and algorithm in {2, 3}
+            and self.algorithm == {2: "LBFGS", 3: "BFGS"}[algorithm]
+            or self.method == "advi_meanfield"
+            and algorithm == 5
+            or self.method == "advi_fullrank"
+            and algorithm == 6
+        )
+        if (
+            not valid_algorithm
+            or not names
+            or not all(isinstance(n, str) and n for n in names)
+            or len(set(names)) != len(names)
+            or raw.dtype != np.float64
+            or raw.ndim != 2
+            or raw.shape[1] != len(trace_columns(len(names), algorithm))
+            or not len(raw)
+            or type(seen) is not int
+            or seen < len(raw)
+        ):
+            raise ValueError("Invalid detailed native trace schema")
+        iteration = raw[:, 0]
+        if (
+            not np.isfinite(iteration).all()
+            or iteration[0] != 0
+            or np.any(iteration != np.floor(iteration))
+            or np.any(np.diff(iteration) < 0)
+        ):
+            raise ValueError("Invalid native trace iteration coordinates")
+        if algorithm in {2, 3}:
+            if (
+                not np.isin(raw[:, 2], [0, 1, 2, 3]).all()
+                or not np.isin(raw[:, 3], [0, 1]).all()
+                or np.any((raw[:, 2] != 0) & (raw[:, 3] == 1))
+                or raw[0, 1] != 0
+                or raw[0, 3] != 1
+                or not np.isfinite(raw[:, 1]).all()
+                or np.any(raw[:, 1] != np.floor(raw[:, 1]))
+                or np.any(np.diff(raw[:, 1]) < 0)
+            ):
+                raise ValueError("Invalid native line-search records")
+        elif seen != len(raw) or len(raw) < 2 or np.any(np.diff(iteration) <= 0):
+            raise ValueError("Incomplete native variational state trace")
+        raw.setflags(write=False)
+        self._trace, self._trace_names, self._trace_seen, self._trace_algorithm = (
+            raw,
+            names,
+            seen,
+            algorithm,
+        )
+
+    @property
     def profile(self):
         """Available profiling measurements, or None."""
         return getattr(self, "_sampling_profile", None)

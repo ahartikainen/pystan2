@@ -25,7 +25,9 @@ for (i in 1:2) for (j in 1:3) { m[i,j] = 10*i+j; a[i,j] = 10*i+j; } }"""
 def models():
     first = StanModel(model_code=NORMAL, build_jobs=2, services="all")
     config = _build._config(first._stan_home)
-    common = first._stan_home / _build._common_directory(config, _build._common_source_files())
+    common = first._stan_home / _build._common_directory(
+        config, _build._common_source_files(first._stan_home)
+    )
     cached = {
         p.name: p.stat().st_mtime_ns
         for p in common.iterdir()
@@ -1027,3 +1029,55 @@ def test_native_parallel_raw_pathfinder_without_target_density(models):
     assert set(fit.history.path.values) == {1, 2, 3}
     assert np.isnan(fit.log_importance_ratio).any()
     assert np.isfinite(fit.stan_variable("mu")).all()
+
+
+@pytest.mark.parametrize("algorithm", ["LBFGS", "BFGS"])
+def test_native_optimizer_evaluation_capture(models, algorithm):
+    model = models[0]
+    data = {"N": 3, "y": [1.0, 1.0, 1.0]}
+    kwargs = dict(
+        algorithm=algorithm,
+        seed=42,
+        inits={"mu": -3.0},
+        init_alpha=10.0,
+        save_history=True,
+        jacobian=True,
+    )
+    baseline = model.optimize(data, **kwargs)
+    fit = model.optimize(data, **kwargs, save_evaluations=True)
+    np.testing.assert_array_equal(fit.optimized_params_np, baseline.optimized_params_np)
+    np.testing.assert_array_equal(fit.history_array, baseline.history_array)
+    evaluations = fit.evaluation_history
+    ok = evaluations.status.values == 0
+    assert np.any(~evaluations.accepted.values)
+    np.testing.assert_allclose(
+        evaluations.gradient.values[ok, 0],
+        3 - 4 * evaluations.position.values[ok, 0],
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    assert evaluations.position.values[evaluations.accepted.values][-1, 0] == fit["mu"]
+    assert not fit.trace_truncated
+
+
+@pytest.mark.parametrize("algorithm", ["meanfield", "fullrank"])
+def test_native_advi_state_capture(models, algorithm):
+    model = models[0]
+    data = {"N": 3, "y": [1.0, 1.0, 1.0]}
+    kwargs = dict(
+        algorithm=algorithm,
+        seed=33,
+        inits={"mu": 0.0},
+        adapt_engaged=False,
+        eta=0.1,
+        iter=17,
+        eval_elbo=100,
+        draws=10,
+    )
+    baseline = model.vi(data, **kwargs)
+    fit = model.vi(data, **kwargs, save_state=True, state_stride=5)
+    np.testing.assert_array_equal(fit.draws(), baseline.draws())
+    assert fit.state_history.iteration.values.tolist() == [0, 5, 10, 15, 17]
+    np.testing.assert_allclose(fit.state_history["mean"][-1, 0], fit.variational_mean["mu"])
+    assert np.isfinite(fit.state_covariance()).all()
+    assert fit.state_covariance()[0, 0] > 0

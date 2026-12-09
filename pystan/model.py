@@ -1185,6 +1185,7 @@ class StanModel:
         draws_path=None,
         history_path=None,
         on_draws=None,
+        trace_path=None,
     ):
         if on_draws is not None and (not callable(on_draws) or algorithm <= 4):
             raise TypeError("on_draws requires a callable and an approximation service")
@@ -1235,7 +1236,7 @@ class StanModel:
         native = _native_module()
         cancel = native.Cancel()
         settings["threads_per_chain"] = _int(threads, "threads", 1)
-        from ._history import laplace_columns, pathfinder_columns
+        from ._history import laplace_columns, parameter_names, pathfinder_columns, trace_columns
 
         history_columns = (
             layout.columns
@@ -1261,6 +1262,16 @@ class StanModel:
                 (capacity, len(history_columns)), history_path
             )
             settings["history_buffer"] = history_buffer
+        trace_buffer = trace_marker = None
+        trace = None
+        if "trace_limit" in settings:
+            trace_names = parameter_names(metadata, nparams)
+            trace_cols = trace_columns(nparams, algorithm)
+            if trace_path is not None:
+                trace_buffer, trace_marker = allocate_history(
+                    (settings["trace_limit"], len(trace_cols)), trace_path
+                )
+                settings["trace_buffer"] = trace_buffer
         reporter = ProgressReporter(progress, [1], None, method=service)
         counter = (
             native.Progress()
@@ -1366,6 +1377,23 @@ class StanModel:
                         complete_history(
                             history_buffer, history_marker, len(history), history_columns, service
                         )
+                    if "trace_limit" in settings:
+                        trace_raw = native_result[2]["trace"]
+                        trace_seen = native_result[2]["trace_seen"]
+                        trace = (trace_raw, trace_names, trace_seen, algorithm)
+                        if trace_buffer is not None:
+                            if not np.shares_memory(trace_raw, trace_buffer) and len(trace_raw):
+                                raise RuntimeError(
+                                    "Native bridge does not support disk-backed traces"
+                                )
+                            complete_history(
+                                trace_buffer,
+                                trace_marker,
+                                len(trace_raw),
+                                trace_cols,
+                                "optimizer_evaluations" if algorithm <= 3 else "variational_state",
+                                seen_rows=trace_seen,
+                            )
                     if reporter.enabled:
                         reporter.update(
                             ProgressEvent(
@@ -1377,7 +1405,7 @@ class StanModel:
                     raise
         finally:
             reporter.close()
-        return output, layout, metadata, input_data, seed, messages, history, marker
+        return output, layout, metadata, input_data, seed, messages, history, marker, trace
 
     def optimize(
         self,
@@ -1404,8 +1432,16 @@ class StanModel:
         save_history=False,
         on_history=None,
         history_path=None,
+        save_evaluations=False,
+        evaluation_path=None,
+        max_evaluations=100000,
     ):
-        """CmdStanPy-style point optimization with LBFGS, BFGS or Newton."""
+        """CmdStanPy-style point optimization with LBFGS, BFGS or Newton.
+
+        ``save_evaluations`` captures actual BFGS/LBFGS trial evaluations.
+        ``max_evaluations`` limits retained rows without limiting inference;
+        ``evaluation_path`` enables direct disk-backed capture.
+        """
         algorithms = {"LBFGS": 2, "BFGS": 3, "NEWTON": 4}
         algorithm = algorithm.upper()
         if algorithm not in algorithms:
@@ -1413,14 +1449,27 @@ class StanModel:
         options = _optimizer_options(
             history_size, init_alpha, tol_obj, tol_rel_obj, tol_grad, tol_rel_grad, tol_param
         )
-        raw, layout, meta, data, seed, messages, history, _ = self._single_service(
+        capture = bool(save_evaluations or evaluation_path is not None)
+        if capture and algorithm == "NEWTON":
+            raise ValueError("Evaluation tracing currently supports LBFGS and BFGS only")
+        trace_options = (
+            {"trace_limit": _int(max_evaluations, "max_evaluations", 1), "trace_stride": 1}
+            if capture
+            else {}
+        )
+        raw, layout, meta, data, seed, messages, history, _, trace = self._single_service(
             data,
             seed,
             inits,
             algorithms[algorithm],
             OPT_COLUMNS,
             1,
-            {**options, "samples": _int(iter, "iter", 1), "jacobian": int(bool(jacobian))},
+            {
+                **options,
+                **trace_options,
+                "samples": _int(iter, "iter", 1),
+                "jacobian": int(bool(jacobian)),
+            },
             threads=threads,
             init_radius=init_radius,
             progress=progress,
@@ -1428,6 +1477,7 @@ class StanModel:
             save_history=save_history,
             on_history=on_history,
             history_path=history_path,
+            trace_path=evaluation_path,
         )
         params, _ = _Layout.from_metadata(meta, (), parameters_only=True)
         fit = StanOptimization(
@@ -1443,12 +1493,16 @@ class StanModel:
             model_code=self.model_code,
         )
         fit._set_history(history)
+        if trace is not None:
+            fit._set_trace(*trace)
         fit._inference_settings = {
             **options,
             "save_history": history is not None,
             "algorithm": algorithm,
             "jacobian": bool(jacobian),
             "iter": iter,
+            "save_evaluations": capture,
+            "max_evaluations": trace_options.get("trace_limit"),
         }
         fit._inference_settings["threads"] = _int(threads, "threads", 1)
         return self._record_result_provenance(fit.set_labels(coords=coords, dims=dims))
@@ -1457,7 +1511,8 @@ class StanModel:
         """Run independent optimizers; return an ordered InferenceRuns collection.
 
         ``runs``, ``parallel_runs``, ``seed`` and ``inits`` govern restarts;
-        ``history_directory`` creates a new memory-mapped history per run;
+        ``history_directory`` and ``evaluation_directory`` create separate
+        memory-mapped histories and evaluation traces per run;
         remaining options are passed to :meth:`optimize` for each run.
         """
         from ._restarts import run_restarts
@@ -1499,7 +1554,7 @@ class StanModel:
         )
 
     def _service_fit(self, result, method, *, drop_first=False, history_multi=False):
-        raw, layout, metadata, data, seed, messages, history, marker = result
+        raw, layout, metadata, data, seed, messages, history, marker, trace = result
         result_type = (
             StanVariational
             if method.startswith("advi_")
@@ -1531,6 +1586,8 @@ class StanModel:
             if history_multi:
                 fit._history_multi = True
             fit._set_history(history)
+        if trace is not None:
+            fit._set_trace(*trace)
         from ._stream import complete_draws
 
         complete_draws(raw, marker)
@@ -1563,12 +1620,26 @@ class StanModel:
         on_draws=None,
         save_history=True,
         on_history=None,
+        save_state=False,
+        state_stride=1,
+        state_path=None,
     ):
-        """Native meanfield/fullrank ADVI. Return approximate draws and variational_mean."""
+        """Native meanfield/fullrank ADVI. Return approximate draws and variational_mean.
+
+        ``save_state`` captures the unconstrained distribution after adaptation,
+        at each ``state_stride`` iteration and at termination. ``state_path``
+        enables disk-backed capture; ELBO history remains a separate stream.
+        """
         algorithm = algorithm.lower()
         if algorithm not in {"meanfield", "fullrank"}:
             raise ValueError("algorithm must be meanfield or fullrank")
         draws = _int(output_samples, "output_samples", 1, 2**31 - 2)
+        iterations = _int(iter, "iter", 1)
+        capture = bool(save_state or state_path is not None)
+        stride = _int(state_stride, "state_stride", 1)
+        trace_options = (
+            {"trace_limit": iterations // stride + 2, "trace_stride": stride} if capture else {}
+        )
         result = self._single_service(
             data,
             seed,
@@ -1578,7 +1649,8 @@ class StanModel:
             draws + 1,
             {
                 "samples": draws,
-                "iterations": _int(iter, "iter", 1),
+                "iterations": iterations,
+                **trace_options,
                 "grad_samples": _int(grad_samples, "grad_samples", 1),
                 "elbo_samples": _int(elbo_samples, "elbo_samples", 1),
                 "eta": _real(eta, "eta", strict=True),
@@ -1596,6 +1668,7 @@ class StanModel:
             on_draws=on_draws,
             draws_path=draws_path,
             on_history=on_history,
+            trace_path=state_path,
         )
         fit = self._service_fit(result, "advi_" + algorithm, drop_first=True)
         fit._inference_settings = {
@@ -1610,6 +1683,8 @@ class StanModel:
             "adapt_iter": adapt_iter,
             "tol_rel_obj": tol_rel_obj,
             "eval_elbo": eval_elbo,
+            "save_state": capture,
+            "state_stride": stride if capture else None,
         }
         fit._inference_settings["threads"] = _int(threads, "threads", 1)
         return self._record_result_provenance(fit.set_labels(coords=coords, dims=dims))
@@ -1625,8 +1700,8 @@ class StanModel:
     def vi_restarts(self, data=None, **kwargs):
         """Run independent ADVI fits without pooling approximate draws.
 
-        Use fresh ``history_directory`` and/or ``draws_directory`` paths for
-        per-run memory mappings. Callbacks carry the corresponding run IDs.
+        Use fresh ``history_directory``, ``draws_directory`` or
+        ``state_directory`` paths for per-run memory mappings. Callbacks carry the corresponding run IDs.
         """
         from ._restarts import run_restarts
 

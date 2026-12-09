@@ -70,7 +70,8 @@ The groups depend on the method and output options. Additional groups include
 `warmup_posterior`, `warmup_sample_stats`, `tuning`, `profiling`,
 `posterior_predictive`, `predictions`, `observed_data`, `constant_data`,
 `predictions_constant_data`, `log_likelihood`, `variational_center`,
-`variational_history`, `optimization_stats`, `optimization_history`,
+`variational_history`, `variational_state`, `optimization_stats`,
+`optimization_history`, `optimizer_evaluations`,
 `pathfinder_history` and `laplace_diagnostics`. A missing group means its data
 were not captured or are not applicable; do not assume all groups exist.
 

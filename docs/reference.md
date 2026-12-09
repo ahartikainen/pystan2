@@ -1292,7 +1292,7 @@ A result archive contains both ordinary labeled analysis groups and a private
 and a versioned UTF-8 metadata manifest. This guarantees reconstruction of
 hidden legacy-selected variables, native diagnostic columns, parameter ordering,
 coordinates, messages, tuning, numerical histories and metadata without pickles or a compiled model.
-The archive schema is now 3; schema-1 and schema-2 result archives remain readable.
+The archive schema is now 4; schema-1, schema-2 and schema-3 result archives remain readable.
 **Storage trade-off:** the archive duplicates model draw values in the analysis
 and native groups, so it can require roughly twice the uncompressed draw storage.
 For analysis-only output, use `fit.to_datatree().to_netcdf(...)` or
@@ -1523,8 +1523,10 @@ numerical equivalence of different compiler builds.
 `API_COMPATIBILITY.md` summarizes the supported public interfaces and remaining
 limits.
 
-Remaining work includes complete optimizer gradient/line-search histories,
-ADVI variational states, Pathfinder ELBO/internal matrices,
+BFGS/LBFGS evaluation histories and ADVI distribution-state histories are
+covered in the [workflows guide](workflows.md#native-optimizer-evaluations-and-advi-distribution-states).
+Remaining work includes Newton evaluation histories, ADVI eta-adaptation
+trials, Pathfinder ELBO/internal matrices,
 serializable checkpoints and extensible native budgets, complete out-of-core
 intermediate storage, complete CSV/API compatibility, and cross-platform
 numerical and performance validation.
@@ -1714,7 +1716,7 @@ the Hessian is of the log density using the service's Jacobian setting, not
 its negative inverse. It is a dense O(P^2) result and may be large. The
 structured capture does not add model evaluations or change inference RNG
 consumption. Histories are separate DataTree groups and are restored by
-`load_fit`. Archive schema 3 reads schema 1 and 2 as well.
+`load_fit`. Archive schema 4 reads schemas 1 through 3 as well.
 
 ### Async calls in the PyStan 3-style adapter
 

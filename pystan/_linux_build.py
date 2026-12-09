@@ -132,7 +132,11 @@ def _model_flags(common, config, includes):
         "-Wno-sign-compare",
         *([] if clang else ["-fno-gnu-unique", "-Wno-class-memaccess"]),
         *extra,
-        *[flag for p in (common, *includes[:3]) for flag in ("-I", str(p))],
+        *[
+            flag
+            for p in (common / "trace-overlay", common, *includes[:3])
+            for flag in ("-I", str(p))
+        ],
         *[flag for p in includes[3:] for flag in ("-isystem", str(p))],
     ]
 

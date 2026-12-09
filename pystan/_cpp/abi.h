@@ -12,7 +12,7 @@
 #endif
 
 // No C++ ownership, STL objects, exceptions, or Python objects cross this ABI.
-#define PS_ABI_VERSION 16
+#define PS_ABI_VERSION 17
 // Optional per-chain profiling; owned by the caller for the duration of ps_run.
 struct ps_profile {
   double construction_seconds, service_seconds, initialization_seconds, warmup_seconds,
@@ -56,6 +56,11 @@ struct ps_options {
   double int_time; // static HMC nominal integration time
   int32_t num_paths, path_draws; // multi-path Pathfinder; samples is output capacity
   int32_t psis_resample; // 0 raw proposals, 1 native PSIS
+  ps_history_fn trace; // optional detailed algorithm trace, separate from history
+  void* trace_arg;
+  size_t trace_limit;
+  size_t* trace_seen;
+  int32_t trace_stride;
 };
 // 0 = NUTS, 1 = fixed parameter, 2 = LBFGS, 3 = BFGS, 4 = Newton,
 // 5 = meanfield, 6 = fullrank, 7 = Laplace, 8 = single-path Pathfinder,

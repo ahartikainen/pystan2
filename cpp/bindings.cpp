@@ -553,6 +553,36 @@ class Library {
       o.history = &History::append;
       o.history_arg = &history;
     }
+    History trace;
+    py::array trace_buffer;
+    size_t trace_seen = 0;
+    const bool save_trace = settings.contains("trace_limit");
+    if (save_trace) {
+      if (o.algorithm != 2 && o.algorithm != 3 && o.algorithm != 5 && o.algorithm != 6)
+        throw py::value_error("Detailed tracing requires BFGS/LBFGS or ADVI");
+      o.trace_limit = settings["trace_limit"].cast<size_t>();
+      o.trace_stride = settings["trace_stride"].cast<int32_t>();
+      if (!o.trace_limit || o.trace_stride < 1)
+        throw py::value_error("Invalid trace limit or stride");
+      if (settings.contains("trace_buffer")) {
+        if (!py::isinstance<py::array>(settings["trace_buffer"]))
+          throw py::value_error("Trace buffer must be a NumPy array");
+        trace_buffer = settings["trace_buffer"].cast<py::array>();
+        if (trace_buffer.ndim() != 2 || !trace_buffer.dtype().is(py::dtype::of<double>()) ||
+            !(trace_buffer.flags() & py::array::c_style) || !trace_buffer.writeable() ||
+            trace_buffer.shape(1) <= 0)
+          throw py::value_error("Expected a writable C-order float64 trace array");
+        trace.disk_backed = true;
+        trace.mapped = static_cast<double*>(trace_buffer.mutable_data());
+        trace.mapped_rows = static_cast<size_t>(trace_buffer.shape(0));
+        trace.mapped_width = static_cast<size_t>(trace_buffer.shape(1));
+      }
+      o.trace = &History::append;
+      o.trace_arg = &trace;
+      o.trace_seen = &trace_seen;
+    } else if (settings.contains("trace_buffer")) {
+      throw py::value_error("Trace buffer requires a trace limit");
+    }
     std::array<char, 65536> error{};
     int code;
     std::string adaptation;
@@ -576,6 +606,7 @@ class Library {
       auto start = profile ? Clock::now() : Clock::time_point{};
       auto m = model(data, o.seed);
       auto ready = profile ? Clock::now() : Clock::time_point{};
+      if (save_trace) trace.configure(ps::trace_width(num_params_(m.get()), o.algorithm), o.trace_limit);
       if (save_history && o.algorithm == 7)
         history.configure(ps::laplace_history_width(num_params_(m.get())), 1);
       if (save_history && o.algorithm == 8)
@@ -619,7 +650,9 @@ class Library {
       if (code == 0) adaptation = adaptation_(m.get());
     }
     if (code != 0) throw std::runtime_error("Stan service failed (" + std::to_string(code) + "): " + error.data());
-    if (profile || return_tuning || save_history || return_initial) {
+    if (save_trace && (!trace_seen || trace.count != std::min(trace_seen, o.trace_limit)))
+      throw std::runtime_error("Missing or inconsistent native algorithm trace; check instrumented build");
+    if (profile || return_tuning || save_history || return_initial || save_trace) {
       py::dict result;
       if (save_history) {
         if (history.disk_backed) {
@@ -627,6 +660,13 @@ class Library {
           result["history"] = history_buffer.attr("__getitem__")(
               py::slice(0, static_cast<py::ssize_t>(history.count), 1));
         } else result["history"] = history.since(0);
+      }
+      if (save_trace) {
+        result["trace_seen"] = trace_seen;
+        if (trace.disk_backed) {
+          result["trace"] = trace_buffer.attr("__getitem__")(
+              py::slice(0, static_cast<py::ssize_t>(trace.count), 1));
+        } else result["trace"] = trace.since(0);
       }
       if (return_initial && initial.seen) {
         py::array_t<double> unconstrained(initial_u.size()), constrained(initial_c.size());

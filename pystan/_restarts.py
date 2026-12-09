@@ -145,6 +145,8 @@ def run_restarts(
     on_draws=None,
     history_directory=None,
     draws_directory=None,
+    evaluation_directory=None,
+    state_directory=None,
     cancel_token=None,
     **kwargs,
 ):
@@ -166,8 +168,19 @@ def run_restarts(
         raise TypeError("on_draws requires a callable and VI restarts")
     if draws_directory is not None and method != "vi":
         raise ValueError("draws_directory is only available for VI restarts")
+    if method != "vi" and (state_directory is not None or kwargs.get("state_path") is not None):
+        raise ValueError("state_directory is only available for VI restarts")
+    if method != "optimize" and (
+        evaluation_directory is not None or kwargs.get("evaluation_path") is not None
+    ):
+        raise ValueError("evaluation_directory is only available for optimization restarts")
     directories = {}
-    for key, directory in (("history_path", history_directory), ("draws_path", draws_directory)):
+    for key, directory in (
+        ("history_path", history_directory),
+        ("draws_path", draws_directory),
+        ("evaluation_path", evaluation_directory),
+        ("state_path", state_directory),
+    ):
         if count > 1 and kwargs.get(key) is not None:
             raise ValueError(f"Use {key.removesuffix('_path')}_directory for multiple restarts")
         if directory is not None:
@@ -175,7 +188,7 @@ def run_restarts(
                 raise ValueError(f"Specify either {key} or its directory")
             directories[key] = Path(directory).expanduser().resolve()
     if len(set(directories.values())) != len(directories):
-        raise ValueError("History and draw directories must be distinct")
+        raise ValueError("Inference output directories must be distinct")
     check_cancel(cancel_token)
     base_seed = _seed(seed)
     seeds = _restart_seeds(base_seed, count)

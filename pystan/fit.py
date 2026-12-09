@@ -969,6 +969,13 @@ class StanOptimization(Result):
         )
 
     @property
+    def evaluation_history(self):
+        """Actual BFGS/LBFGS evaluations, including rejected line-search candidates."""
+        from ._result_xarray import trace_dataset
+
+        return trace_dataset(self) if self.trace_array is not None else None
+
+    @property
     def optimum(self):
         """Labeled optimized point estimate."""
         return self.to_xarray()
@@ -1014,6 +1021,25 @@ class StanVariational(StanFit):
     def history_columns(self):
         """Native ADVI diagnostic columns in row order."""
         return ("iteration", "elapsed_seconds", "elbo")
+
+    @property
+    def state_history(self):
+        """Native ADVI distribution states on the unconstrained scale."""
+        from ._result_xarray import trace_dataset
+
+        return trace_dataset(self) if self.trace_array is not None else None
+
+    def state_covariance(self, index=-1):
+        """Reconstruct one covariance, without expanding all saved factors."""
+        if self.trace_array is None:
+            raise ValueError("No variational state history; use save_state=True")
+        n = len(self._trace_names)
+        scale = self.trace_array[index, 2 + n :]
+        if self._trace_algorithm == 5:
+            return np.diag(np.exp(2 * scale))
+        factor = np.zeros((n, n), dtype=np.float64)
+        factor[np.tril_indices(n)] = scale
+        return factor @ factor.T
 
 
 class StanLaplace(StanFit):

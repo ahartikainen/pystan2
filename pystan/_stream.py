@@ -107,7 +107,7 @@ def allocate_history(shape, path):
     return _allocate(shape, path, fortran_order=False, kind="history")
 
 
-def complete_history(array, marker, rows, columns, method):
+def complete_history(array, marker, rows, columns, method, *, seen_rows=None):
     """Publish the valid row count only after the native service has returned."""
     array.flush()
     path = Path(array.filename)
@@ -118,6 +118,8 @@ def complete_history(array, marker, rows, columns, method):
         "capacity": array.shape[0],
         "valid_rows": rows,
     }
+    if seen_rows is not None:
+        record["seen_rows"] = seen_rows
     # The incomplete marker remains until both data and metadata are available.
     sidecar = path.with_name(path.name + ".json")
     with sidecar.open("x", encoding="utf-8") as stream:

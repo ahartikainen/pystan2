@@ -59,11 +59,13 @@ compile, infer, extract or save results.
   actual CmdStanPy NUTS interoperability has independent opt-in tests; results are pending. Unknown optimizer
   convergence is represented by `None`; missing metadata is not fabricated.
 - Native histories and tuning are more detailed than CSV. Use fit archives for
-  full preservation. New optional archive fields are additive in schema 3;
-  older readers may reject these fields, whereas this reader handles old files.
+  full preservation. Schema 4 adds detailed native trace buffers; this reader
+  also handles schemas 1 through 3.
 - Sessions suspend running services, including independently gated sampling chains; dynamically extended budgets, exact
-  cross-process algorithm checkpoints, and all optimizer/VI/Pathfinder internal
-  histories remain separate work. `history_path` stores existing numerical
+  cross-process algorithm checkpoints, Newton evaluation history, ADVI eta
+  tuning history and deeper Pathfinder diagnostics remain separate work.
+  BFGS/LBFGS evaluation and ADVI distribution-state traces are opt-in, with
+  bounded disk storage and separate labeled groups. They are not checkpoints. `history_path` stores existing numerical
   history schemas directly in a memory map. `read_partial()` and
   `session.cancel_and_collect()` preserve only published rows, with separate
   chain/run lengths; `open_fit()` reads saved arrays lazily without changing

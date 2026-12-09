@@ -201,6 +201,73 @@ analysis may allocate additional arrays. Optimizer gradient evaluation repeats
 log-density calculations at accepted history points, not rejected line-search
 points. Native intermediate Pathfinder proposals remain in memory.
 
+### Native optimizer evaluations and ADVI distribution states
+
+```python
+opt = model.optimize(
+    data,
+    algorithm="LBFGS",
+    save_history=True,
+    save_evaluations=True,
+    max_evaluations=100000,
+    evaluation_path="evaluations.npy",
+)
+trace = opt.evaluation_history
+trace.lp.plot()
+rejected = trace.where(~trace.accepted, drop=True)
+print(opt.trace_seen, opt.trace_truncated)
+
+vi = model.vi(
+    data,
+    algorithm="fullrank",
+    iter=10000,
+    save_state=True,
+    state_stride=10,
+    state_path="vi-state.npy",
+)
+print(vi.state_history)
+print(vi.state_covariance(index=-1))
+```
+
+BFGS/LBFGS traces contain the successful initial optimizer evaluation and
+subsequent Wolfe line-search trials, including unsuccessful evaluations and
+trials that were not accepted. The initial evaluation has search ID zero.
+Search IDs increase when Stan retries a search. `lp` and `gradient` use the
+log-density sign convention, not the minimizer's negative objective. Failed
+model evaluations retain the tested position and alpha, with NaN objective
+and gradient rather than stale values. Initial random-position checks before
+the optimizer is constructed are not included. `max_evaluations` bounds
+storage, not computation: `trace_seen` counts all evaluations and
+`trace_truncated` indicates an omitted tail. Newton is not supported by this
+additional trace.
+
+ADVI states are in Stan's unconstrained coordinate order. State zero is the
+post-eta-adaptation starting distribution. We save every `state_stride` steps
+and the final distribution, independently of ELBO logging. The eta tuning
+trials themselves are not recorded. `eta` is the scalar schedule rather than
+the effective per-coordinate step size. Meanfield stores `log_scale`;
+fullrank stores the lower-triangular factor in packed row-major order. The
+factor's diagonal can be signed; covariance is `L @ L.T`. Reconstruct a
+single covariance with `state_covariance(index=...)` instead of expanding
+all factors to dense matrices. Fullrank history still scales quadratically
+with the number of unconstrained parameters, so choose the stride carefully.
+
+The native overlay adds observational hooks to a private, content-addressed
+copy of the pinned Stan headers. It does not modify the downloaded sources,
+change line-search or convergence rules, or introduce density evaluations,
+gradient calculations or random draws. Actual numerical equivalence is tested
+in native CI. These are inspection histories, not serializable checkpoints.
+Detailed traces are accessible on completed results, not currently through
+`on_history` or the live dashboard. Existing history callbacks retain their
+original schemas.
+
+Both `evaluation_path` and `state_path` enable capture directly into a fresh
+memory map, with a `.json` sidecar and incomplete marker as for `history_path`.
+The sidecar additionally records `seen_rows`. `open_history()` exposes only
+the stored prefix. Use `evaluation_directory` for optimizer restarts and
+`state_directory` for ADVI restarts to keep each run's file independent.
+NetCDF/Zarr result archives retain these detailed traces; CSV does not.
+
 ### Disk-backed histories and approximation journals
 
 ```python
@@ -273,6 +340,7 @@ with pystan.open_fit("posterior.zarr") as archive:
     mu = archive.group("posterior").mu.isel(draw=slice(0, 100)).load()
     raw = archive.native_values().isel(native_row=slice(0, 100)).load()
     history = archive.history_values()  # None if not captured
+    trace = archive.trace_values()  # Detailed optimizer/ADVI trace, if captured
     # archive.load() would reconstruct the complete fit in memory.
 ```
 
