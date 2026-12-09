@@ -18,7 +18,50 @@ class SessionStatus:
     state: str
 
 
+class _GateGroup:
+    """Independent native gates; advance every active chain by the same budget."""
+
+    def __init__(self, gates):
+        self.gates = tuple(gates)
+        self._done = set()
+        self._lock = Lock()
+
+    def enable_pause(self):
+        for gate in self.gates:
+            gate.enable_pause()
+
+    @property
+    def interrupted(self):
+        return any(gate.interrupted for gate in self.gates)
+
+    def request(self):
+        for gate in self.gates:
+            gate.request()
+
+    def complete(self, index):
+        with self._lock:
+            self._done.add(index)
+
+    def pause_status(self):
+        with self._lock:
+            states = [gate.pause_status() for gate in self.gates]
+            active = [waiting for i, (_, waiting) in enumerate(states) if i not in self._done]
+            return min(passed for passed, _ in states), bool(active) and all(active)
+
+    def grant(self, n):
+        with self._lock:
+            for i, gate in enumerate(self.gates):
+                if i not in self._done:
+                    gate.grant(n)
+
+    def release_all(self):
+        for gate in self.gates:
+            gate.release_all()
+
+
 class _SessionToken(CancellationToken):
+    _per_chain_pause = True
+
     def __init__(self):
         super().__init__()
         self.gate = None
@@ -34,7 +77,11 @@ class _SessionToken(CancellationToken):
 
 
 class InferenceSession:
-    """One live native service, with its original sampler/optimizer and RNG.
+    """Live native services, retaining each sampler/optimizer and RNG.
+
+    Sampling uses one independently gated native service per chain. All chains
+    must be able to run simultaneously. Boundaries are the minimum number
+    crossed by any chain, and advance grants that budget to each active chain.
 
     Use a context manager; closing cancels an unfinished run and joins the
     worker. The original maximum iteration budget and adaptation schedule are
@@ -52,11 +99,15 @@ class InferenceSession:
             raise ValueError("A session owns cancellation, progress and batch callbacks")
         self._sampling = method in {"sample", "mcmc"}
         if self._sampling:
-            if kwargs.get("chains", 1) != 1 or kwargs.get("initialization") is not None:
-                raise ValueError(
-                    "Sessions initially support one chain without approximate initialization"
-                )
-            kwargs["chains"] = 1
+            if kwargs.get("initialization") is not None:
+                raise ValueError("Sessions do not support approximate initialization")
+            chains = operator.index(kwargs.get("chains", 1))
+            if chains < 1:
+                raise ValueError("chains must be positive")
+            parallel = kwargs.get("parallel_chains")
+            if parallel is not None and parallel != -1 and parallel < chains:
+                raise ValueError("Sessions require all chains to run concurrently")
+            kwargs["chains"] = chains
             kwargs["on_draws"] = self._record
         else:
             kwargs["save_history"] = True

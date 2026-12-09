@@ -689,7 +689,18 @@ class StanModel:
             raise TypeError("on_draws must be callable")
         check_cancel(cancel_token)
         native = _native_module()
-        cancel = native.Cancel()
+        group = None
+        if getattr(cancel_token, "_per_chain_pause", False) and chains > 1:
+            from ._session import _GateGroup
+
+            if workers != chains:
+                raise ValueError("Sessions require all chains to run concurrently")
+            group = _GateGroup(native.Cancel() for _ in ids)
+            cancel = group
+            chain_gates = group.gates
+        else:
+            cancel = native.Cancel()
+            chain_gates = (cancel,) * chains
         reporter = ProgressReporter(
             progress, ids, warmup + samples, method="fixed_param" if fixed_param else "sample"
         )
@@ -716,7 +727,7 @@ class StanModel:
         initial_positions, initial_unconstrained = [None] * chains, [None] * chains
         adapted_metrics, adapted_steps = [None] * chains, [None] * chains
 
-        def run(index):
+        def run_chain(index):
             check_cancel(cancel_token)
             init_json, radius = initial[index]
             return library.run(
@@ -731,10 +742,17 @@ class StanModel:
                 },
                 draws,
                 index,
-                cancel,
+                chain_gates[index],
                 counters[index],
                 selection,
             )
+
+        def run(index):
+            try:
+                return run_chain(index)
+            finally:
+                if group is not None:
+                    group.complete(index)
 
         # Stan publishes saved rows with release/acquire ordering. Only the
         # calling Python thread runs display and user callbacks. Never expose
@@ -1136,6 +1154,7 @@ class StanModel:
         cancel_token=None,
         save_history=False,
         on_history=None,
+        draws_path=None,
     ):
         if on_history is not None and not callable(on_history):
             raise TypeError("on_history must be callable")
@@ -1162,7 +1181,9 @@ class StanModel:
         layout, nparams = _Layout.from_metadata(metadata, diagnostics)
         if not nparams:
             raise ValueError("Inference requires at least one unconstrained parameter")
-        output = np.empty((rows, 1, len(layout.columns)), dtype=np.float64, order="F")
+        from ._stream import allocate_draws
+
+        output, marker = allocate_draws((rows, 1, len(layout.columns)), draws_path)
         settings = {
             **_control(None, 0),
             "seed": seed,
@@ -1260,7 +1281,7 @@ class StanModel:
                     raise
         finally:
             reporter.close()
-        return output, layout, metadata, input_data, seed, messages, history
+        return output, layout, metadata, input_data, seed, messages, history, marker
 
     def optimize(
         self,
@@ -1295,7 +1316,7 @@ class StanModel:
         options = _optimizer_options(
             history_size, init_alpha, tol_obj, tol_rel_obj, tol_grad, tol_rel_grad, tol_param
         )
-        raw, layout, meta, data, seed, messages, history = self._single_service(
+        raw, layout, meta, data, seed, messages, history, _ = self._single_service(
             data,
             seed,
             inits,
@@ -1379,7 +1400,7 @@ class StanModel:
         )
 
     def _service_fit(self, result, method, *, drop_first=False):
-        raw, layout, metadata, data, seed, messages, history = result
+        raw, layout, metadata, data, seed, messages, history, marker = result
         result_type = (
             StanVariational
             if method.startswith("advi_")
@@ -1388,8 +1409,9 @@ class StanModel:
             else StanPathfinder
         )
         fit = result_type(
-            np.asfortranarray(raw[1:]) if drop_first else raw,
+            (raw[1:] if marker is not None else np.asfortranarray(raw[1:])) if drop_first else raw,
             layout,
+            _allow_column_stride=drop_first and marker is not None,
             seed=seed,
             data=data,
             model_code=self.model_code,
@@ -1408,6 +1430,9 @@ class StanModel:
 
                 fit._history_param_names = parameter_names(metadata, nparams)
             fit._set_history(history)
+        from ._stream import complete_draws
+
+        complete_draws(raw, marker)
         return fit._attach_library(self._library)
 
     def variational(
@@ -1432,6 +1457,7 @@ class StanModel:
         init_radius=2.0,
         progress=False,
         cancel_token=None,
+        draws_path=None,
         save_history=True,
         on_history=None,
     ):
@@ -1463,6 +1489,7 @@ class StanModel:
             progress=progress,
             cancel_token=cancel_token,
             save_history=save_history,
+            draws_path=draws_path,
             on_history=on_history,
         )
         fit = self._service_fit(result, "advi_" + algorithm, drop_first=True)
@@ -1550,6 +1577,7 @@ class StanModel:
         threads=1,
         progress=False,
         cancel_token=None,
+        draws_path=None,
         save_history=False,
     ):
         """Native Gaussian Laplace approximation around a compatible mode."""
@@ -1586,6 +1614,7 @@ class StanModel:
             progress=progress,
             cancel_token=cancel_token,
             save_history=save_history,
+            draws_path=draws_path,
         )
         fit = self._service_fit(result, "laplace")
         fit._inference_settings = {
@@ -1623,6 +1652,7 @@ class StanModel:
         init_radius=2.0,
         progress=False,
         cancel_token=None,
+        draws_path=None,
         save_history=False,
         on_history=None,
     ):
@@ -1674,6 +1704,7 @@ class StanModel:
             progress=progress,
             cancel_token=cancel_token,
             save_history=save_history,
+            draws_path=draws_path,
             on_history=on_history,
         )
         fit = self._service_fit(result, "pathfinder")

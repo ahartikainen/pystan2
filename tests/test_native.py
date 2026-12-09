@@ -888,3 +888,19 @@ def test_native_multipath_pathfinder(models):
     assert abs(fit.stan_variable("mu").mean() - 0.75) < 0.2
     assert 0.25 < fit.stan_variable("mu").std() < 0.8
     assert fit.to_datatree().posterior.mu.dims == ("sample",)
+
+
+def test_multichain_session_equivalence(models):
+    model, _ = models
+    data = {"N": 3, "y": [1.0, 1.0, 1.0]}
+    kwargs = dict(
+        chains=2, parallel_chains=2, iter_warmup=80, iter_sampling=30, save_warmup=True, seed=71
+    )
+    expected = model.sample(data, **kwargs)
+    with model.session(data, **kwargs) as session:
+        assert session.advance(17).boundaries == 17
+        assert session.advance(78).boundaries == 95
+        actual = session.finish()
+    np.testing.assert_array_equal(actual.draws(inc_warmup=True), expected.draws(inc_warmup=True))
+    np.testing.assert_array_equal(actual.inverse_metric, expected.inverse_metric)
+    np.testing.assert_array_equal(actual.step_size, expected.step_size)

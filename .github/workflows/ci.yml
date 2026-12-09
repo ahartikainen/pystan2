@@ -98,6 +98,7 @@ jobs:
             example-output/**/*.txt
           if-no-files-found: warn
       - run: python -m pip wheel --no-deps . -w dist
+      - run: python tools/check_wheel.py dist --native
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.os }}-py${{ matrix.python }}
@@ -145,6 +146,7 @@ jobs:
           PYSTAN_RUN_NATIVE: '1'
         run: python -m pytest -v -m native
       - run: python pystan/_toolchain.py -- python -m pip wheel --no-deps . -w dist
+      - run: python pystan/_toolchain.py -- python tools/check_wheel.py dist
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-windows-${{ matrix.profile }}-py${{ matrix.python }}
@@ -189,6 +191,7 @@ jobs:
           PYSTAN_RUN_NATIVE: '1'
         run: python -m pytest -v -m native
       - run: python pystan/_toolchain.py -- python -m pip wheel --no-deps . -w dist
+      - run: python pystan/_toolchain.py -- python tools/check_wheel.py dist
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-windows-${{ matrix.profile }}-py3.13

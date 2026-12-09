@@ -381,7 +381,9 @@ def _load_other(tables, *, data, model_code, parameter_names):
                 # Upstream accepts the flag for a single path but does not resample.
                 resampled = False
             expected = (
-                int(config.get("num_multi_draws", len(rows))) if resampled else paths * proposals
+                int(config.get("num_psis_draws", config.get("num_multi_draws", len(rows))))
+                if resampled
+                else paths * proposals
             )
             if expected != len(rows):
                 raise ValueError("Wrong Pathfinder CSV draw count")
@@ -486,7 +488,12 @@ def _write_chain(fit, stream, c, inc_warmup):
     if method == "hmc":
         adaptation = fit.get_adaptation_info()[c]
         if fit.tuning is not None:
-            _comment(stream, "Adaptation record (nominal tuning)")
+            _comment(
+                stream,
+                "Adaptation terminated"
+                if settings.get("adapt")
+                else "Adaptation record (nominal tuning)",
+            )
             _comment(stream, f"Step size = {fit.step_size[c]:.17g}")
             metric = fit.tuning.metric
             inverse = fit.inverse_metric[c]
@@ -508,7 +515,10 @@ def _write_chain(fit, stream, c, inc_warmup):
         else:
             _comment(stream, "Adaptation record unavailable")
     writer.writerows(raw[fit.num_draws_warmup :, c])
-    # Do not fabricate elapsed timings for results without a native profile.
+    # A footer delimiter stops external CSV readers parsing the metric.
+    # Do not fabricate elapsed timings. Two comment lines are needed by
+    # CmdStanPy 1.3.0's draw-count scanner.
+    _comment(stream, "Elapsed Time: unavailable (PyStan export)")
     _comment(stream, "End of PyStan export")
 
 
@@ -563,7 +573,7 @@ def _write_other(fit, stream, c):
             proposals = settings.get("num_draws", len(rows))
             config.update(num_paths=paths, psis_resample=int(resampled), num_draws=proposals)
             if resampled:
-                config["num_multi_draws"] = len(rows)
+                config["num_psis_draws"] = len(rows)
             elif paths * proposals != len(rows):
                 raise ValueError("Pathfinder metadata and saved CSV draw counts disagree")
         elif isinstance(fit, StanGeneratedQuantities):

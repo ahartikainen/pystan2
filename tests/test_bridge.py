@@ -871,8 +871,8 @@ def test_session_cancel_preserves_complete_batches(fake_model):
 
 @pytest.mark.bridge
 def test_session_exit_and_validation(fake_model):
-    with pytest.raises(ValueError, match="one chain"):
-        fake_model.session(chains=2)
+    with pytest.raises(ValueError, match="concurrently"):
+        fake_model.session(chains=2, parallel_chains=1)
     with pytest.raises(ValueError, match="owns"):
         fake_model.session(progress=True)
     with fake_model.session(iter_warmup=0, iter_sampling=10, seed=42) as session:
@@ -1082,3 +1082,81 @@ def test_multi_pathfinder_bridge(fake_model, tmp_path):
         fake_model.pathfinder(num_paths=2, calculate_lp=False)
     with pytest.raises(NotImplementedError, match="Per-path histories"):
         fake_model.pathfinder(num_paths=2, save_history=True)
+
+
+@pytest.mark.bridge
+def test_multichain_session(fake_model):
+    from pystan import SessionStatus
+
+    options = dict(
+        chains=3, parallel_chains=3, iter_warmup=2, iter_sampling=8, save_warmup=True, seed=123
+    )
+    expected = fake_model.sample(**options)
+    with fake_model.session(**options) as session:
+        assert session.status == SessionStatus(0, "paused")
+        assert session.advance(3) == SessionStatus(3, "paused")
+        assert session.advance(5) == SessionStatus(8, "paused")
+        actual = session.finish()
+    np.testing.assert_array_equal(actual.draws(inc_warmup=True), expected.draws(inc_warmup=True))
+    assert session.status == SessionStatus(10, "done")
+    for i, chain in enumerate(actual.chain_ids):
+        values = np.concatenate(
+            [batch.values for batch in session.batches if batch.chain_id == chain]
+        )
+        np.testing.assert_array_equal(values, actual.draws(inc_warmup=True)[:, i])
+
+
+@pytest.mark.bridge
+def test_multichain_session_cancel(fake_model):
+    from pystan import InferenceCancelled
+
+    with fake_model.session(
+        chains=2, parallel_chains=2, iter_warmup=0, iter_sampling=20, seed=42
+    ) as session:
+        assert session.advance(3).boundaries == 3
+        session.cancel()
+        with pytest.raises(InferenceCancelled):
+            session.finish()
+    assert session.status.state == "cancelled"
+    assert sum(len(batch.values) for batch in session.batches) == 6
+
+
+@pytest.mark.bridge
+@pytest.mark.parametrize(
+    "method, kwargs",
+    [
+        ("vi", {"draws": 5, "iter": 20, "eval_elbo": 10}),
+        ("pathfinder", {"num_draws": 8, "num_elbo_draws": 4}),
+        ("laplace_sample", {"draws": 5, "mode": {"mu": 0.1, "m": [[1, 2], [3, 4]]}}),
+    ],
+)
+def test_approximation_disk_output(fake_model, tmp_path, method, kwargs):
+    # The fixture ignores the Laplace mode; use its own optimizer to obtain a valid one.
+    if method == "laplace_sample":
+        kwargs = {"draws": 5, "mode": fake_model.optimize(jacobian=True)}
+    path = tmp_path / "approx.npy"
+    fit = getattr(fake_model, method)(seed=123, draws_path=path, **kwargs)
+    raw = np.load(path, mmap_mode="r")
+    if method == "vi":
+        raw = raw[1:]
+    np.testing.assert_array_equal(fit.draws(), raw)
+    base = fit._draws
+    while getattr(base, "base", None) is not None and not isinstance(base, np.memmap):
+        base = base.base
+    assert isinstance(base, np.memmap)
+    assert not path.with_name("approx.npy.incomplete").exists()
+    with pytest.raises(FileExistsError):
+        getattr(fake_model, method)(seed=123, draws_path=path, **kwargs)
+
+
+@pytest.mark.bridge
+def test_recomputed_optimizer_history_gradient(fake_model):
+    pytest.importorskip("xarray")
+    fit = fake_model.optimize(save_history=True, seed=123)
+    ds = fit.evaluate_history_gradients(fake_model)
+    assert ds.attrs["source"] == "reevaluated_accepted_history_points"
+    assert ds.sizes["history_row"] == len(fit.history_array)
+    theta = ds["unconstrained"].values
+    lp, gradient = fit.bound_model.log_density_gradient_batch(theta, jacobian=fit.jacobian)
+    np.testing.assert_array_equal(ds["gradient"].values, gradient)
+    np.testing.assert_array_equal(ds["evaluated_lp"].values, lp)

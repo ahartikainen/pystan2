@@ -243,12 +243,21 @@ class StanFit(Result):
         messages=None,
         adaptation=None,
         method="sample",
+        _allow_column_stride=False,
     ):
         draws = np.asarray(draws)
         if (
             draws.ndim != 3
             or draws.dtype != np.float64
-            or not draws.flags.f_contiguous
+            or not (
+                draws.flags.f_contiguous
+                or (
+                    _allow_column_stride
+                    and draws.shape[1] == 1
+                    and draws.strides[0] == 8
+                    and draws.strides[2] >= draws.shape[0] * 8
+                )
+            )
             or draws.shape[2] != len(layout.columns)
         ):
             raise ValueError("Expected a Fortran-order float64 (draw, chain, column) buffer")
@@ -916,6 +925,46 @@ class StanOptimization(Result):
             else np.nan,
             "converged": self.converged if self.converged is not None else np.nan,
         }
+
+    def evaluate_history_gradients(self, model=None):
+        """Re-evaluate accepted history points, not the internal line-search trace.
+
+        Return an xarray Dataset on the unconstrained scale. This performs
+        additional model evaluations; it does not reconstruct rejected steps
+        or gradients previously used by the native optimizer.
+        """
+        import xarray as xr
+
+        if self.history_array is None:
+            raise ValueError("Run optimize(save_history=True) first")
+        if model is not None:
+            self.attach_model(model)
+        bound = self.bound_model
+        names = self.parameter_names
+        if names is None:
+            raise ValueError("The result does not identify its parameter block")
+        raw = self.history_array[:, None, :]
+        parameters = {name: self._layout.variable(name, raw)[:, 0] for name in names}
+        theta = np.stack(
+            [
+                bound.unconstrain_params({n: v[i] for n, v in parameters.items()})
+                for i in range(len(raw))
+            ]
+        )
+        lp, grad = bound.log_density_gradient_batch(theta, jacobian=self.jacobian)
+        return xr.Dataset(
+            {
+                "unconstrained": (("history_row", "unconstrained_parameter"), theta),
+                "gradient": (("history_row", "unconstrained_parameter"), grad),
+                "evaluated_lp": ("history_row", lp),
+                "gradient_norm": ("history_row", np.linalg.norm(grad, axis=1)),
+            },
+            coords={
+                "history_row": np.arange(len(raw)),
+                "unconstrained_parameter": list(bound.unconstrained_param_names),
+            },
+            attrs={"source": "reevaluated_accepted_history_points", "jacobian": int(self.jacobian)},
+        )
 
     @property
     def optimum(self):
