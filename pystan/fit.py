@@ -970,7 +970,7 @@ class StanOptimization(Result):
 
     @property
     def evaluation_history(self):
-        """Actual BFGS/LBFGS evaluations, including rejected line-search candidates."""
+        """Actual BFGS/LBFGS/Newton evaluations, including rejected candidates."""
         from ._result_xarray import trace_dataset
 
         return trace_dataset(self) if self.trace_array is not None else None
@@ -1028,6 +1028,32 @@ class StanVariational(StanFit):
         from ._result_xarray import trace_dataset
 
         return trace_dataset(self) if self.trace_array is not None else None
+
+    def _set_eta_history(self, values):
+        raw = np.asarray(values)
+        if raw.dtype != np.float64 or raw.ndim != 2 or raw.shape[1] != 4:
+            raise ValueError("Invalid ADVI eta history buffer")
+        if len(raw):
+            if (
+                not 3 <= len(raw) <= 7
+                or raw[0, 0] != 0
+                or raw[-1, 0] != 2
+                or not np.all(raw[1:-1, 0] == 1)
+                or not np.isin(raw[:, 3], [0, 1]).all()
+                or not np.isfinite(raw[1:, 1]).all()
+                or np.any(raw[1:, 1] <= 0)
+                or raw[-1, 1] not in raw[1:-1, 1]
+            ):
+                raise ValueError("Invalid ADVI eta adaptation records")
+        raw.setflags(write=False)
+        self._eta_history = raw
+
+    @property
+    def eta_adaptation(self):
+        """Initial ELBO, eta candidates and selected eta, or None if not retained."""
+        from ._result_xarray import eta_dataset
+
+        return eta_dataset(self) if hasattr(self, "_eta_history") else None
 
     def state_covariance(self, index=-1):
         """Reconstruct one covariance, without expanding all saved factors."""
@@ -1105,6 +1131,39 @@ class StanPathfinder(StanFit):
         if not len(indices):
             raise KeyError(path)
         return history.isel(record=indices)
+
+    @property
+    def approximation_history(self):
+        """ELBO and optional native Taylor factor histories, separate from draws."""
+        from ._result_xarray import trace_dataset
+
+        return trace_dataset(self) if self.trace_array is not None else None
+
+    def approximation_for_path(self, path):
+        history = self.approximation_history
+        if history is None:
+            raise ValueError("No Pathfinder approximation history was captured")
+        indices = np.flatnonzero(history.path.values == path)
+        if not len(indices):
+            raise KeyError(path)
+        return history.isel(approximation=indices)
+
+    def approximation_covariance(self, index=-1):
+        """Reconstruct one proposal covariance from the native Taylor factors."""
+        ds = self.approximation_history
+        if ds is None or "L_approx" not in ds:
+            raise ValueError("Use save_matrices=True to retain the native Taylor factors")
+        record = ds.isel(approximation=index)
+        if not np.isfinite(record["rank"].item()):
+            raise ValueError("This record has no successful Taylor approximation")
+        rank = int(record["rank"].item())
+        L = record.L_approx.values[:rank, :rank]
+        if record.full.item() == 1:
+            return L.T @ L
+        Q = record.Qk.values[:, :rank]
+        transform = np.eye(len(self._trace_names)) + Q @ (L - np.eye(rank)) @ Q.T
+        transform = np.sqrt(record.alpha.values)[:, None] * transform
+        return transform @ transform.T
 
     @property
     def log_importance_ratio(self):

@@ -17,10 +17,29 @@ inline size_t multipath_history_width(size_t n) {
     throw std::overflow_error("Multipath history width overflow");
   return width + 1;
 }
-inline size_t trace_width(size_t n, int algorithm) {
+inline size_t pathfinder_trace_rank(size_t n, int history_size, bool matrices) {
+  if (!matrices) return 0;
+  if (history_size < 1) throw std::invalid_argument("Invalid Pathfinder memory size");
+  const auto m = static_cast<size_t>(history_size);
+  return m >= n/2 + n%2 ? n : 2*m;
+}
+inline constexpr size_t pathfinder_trace_scalars = 9;
+inline size_t pathfinder_trace_width(size_t n, size_t rank) {
+  const auto max = std::numeric_limits<size_t>::max();
+  if (!rank) return pathfinder_trace_scalars;
+  if (rank > n || n > (max-pathfinder_trace_scalars)/2)
+    throw std::overflow_error("Invalid Pathfinder trace dimensions");
+  size_t width = pathfinder_trace_scalars + 2*n;
+  if (rank > (max-width)/rank) throw std::overflow_error("Pathfinder L width overflow");
+  width += rank*rank;
+  if (n > (max-width)/rank) throw std::overflow_error("Pathfinder Q width overflow");
+  return width + n*rank;
+}
+inline size_t trace_width(size_t n, int algorithm, size_t rank = 0) {
   const auto max = std::numeric_limits<size_t>::max();
   if (n > (max-6)/2) throw std::overflow_error("Trace width overflow");
-  if (algorithm == 2 || algorithm == 3) return 6+2*n;
+  if (algorithm == 2 || algorithm == 3 || algorithm == 4) return 6+2*n;
+  if (algorithm == 8 || algorithm == 10) return pathfinder_trace_width(n, rank);
   if (algorithm == 5) return 2+2*n;
   if (algorithm != 6) throw std::invalid_argument("Unsupported native trace algorithm");
   if (n && n+1 > max/n) throw std::overflow_error("ADVI factor width overflow");

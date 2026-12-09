@@ -1081,3 +1081,65 @@ def test_native_advi_state_capture(models, algorithm):
     np.testing.assert_allclose(fit.state_history["mean"][-1, 0], fit.variational_mean["mu"])
     assert np.isfinite(fit.state_covariance()).all()
     assert fit.state_covariance()[0, 0] > 0
+
+
+def test_native_newton_evaluations(models):
+    model = models[0]
+    data = {"N": 3, "y": [1.0, 1.0, 1.0]}
+    kwargs = dict(algorithm="Newton", seed=42, inits={"mu": -3.0}, jacobian=True, save_history=True)
+    plain = model.optimize(data, **kwargs)
+    fit = model.optimize(data, **kwargs, save_evaluations=True)
+    np.testing.assert_array_equal(fit.optimized_params_np, plain.optimized_params_np)
+    np.testing.assert_array_equal(fit.history_array, plain.history_array)
+    ds = fit.evaluation_history
+    ok = ds.status.values == 0
+    np.testing.assert_allclose(ds.gradient.values[ok, 0], 3 - 4 * ds.position.values[ok, 0])
+    np.testing.assert_allclose(ds.position.values[ds.accepted.values][-1, 0], fit["mu"])
+
+
+@pytest.mark.parametrize("algorithm", ["meanfield", "fullrank"])
+def test_native_advi_eta_history(models, algorithm):
+    model = models[0]
+    data = {"N": 3, "y": [1.0, 1.0, 1.0]}
+    kwargs = dict(
+        algorithm=algorithm,
+        seed=42,
+        inits={"mu": 0.0},
+        adapt_iter=50,
+        iter=20,
+        eval_elbo=10,
+        draws=10,
+        save_state=True,
+    )
+    plain = model.vi(data, **kwargs)
+    fit = model.vi(data, **kwargs, save_eta_history=True)
+    np.testing.assert_array_equal(fit.draws(), plain.draws())
+    np.testing.assert_array_equal(fit.trace_array, plain.trace_array)
+    eta = fit.eta_adaptation
+    assert 1 <= eta.sizes["eta_trial"] <= 5
+    assert eta.selected.sum().item() == 1
+    assert eta.selected_eta.item() == fit.state_history.eta[0].item()
+
+
+@pytest.mark.parametrize("paths", [1, 3])
+def test_native_pathfinder_approximation_history(models, paths):
+    model = models[0]
+    data = {"N": 3, "y": [1.0, 1.0, 1.0]}
+    kwargs = dict(
+        num_paths=paths, num_draws=80, num_elbo_draws=10, max_lbfgs_iters=100, seed=765, threads=1
+    )
+    plain = model.pathfinder(data, **kwargs)
+    fit = model.pathfinder(data, **kwargs, save_matrices=True)
+
+    def sorted_rows(values):
+        matrix = values[:, 0, :]
+        return matrix[np.lexsort(matrix.T)]
+
+    np.testing.assert_array_equal(sorted_rows(fit.draws()), sorted_rows(plain.draws()))
+    for p in np.unique(fit.approximation_history.path):
+        ds = fit.approximation_for_path(p)
+        assert ds.iteration.values[0] == 0
+        assert np.isfinite(ds.elbo).any()
+        assert np.any(ds.became_best.values == 1)
+    valid = np.flatnonzero(np.isfinite(fit.approximation_history["rank"]))
+    assert len(valid) and fit.approximation_covariance(valid[-1])[0, 0] > 0

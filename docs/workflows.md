@@ -238,13 +238,16 @@ model evaluations retain the tested position and alpha, with NaN objective
 and gradient rather than stale values. Initial random-position checks before
 the optimizer is constructed are not included. `max_evaluations` bounds
 storage, not computation: `trace_seen` counts all evaluations and
-`trace_truncated` indicates an omitted tail. Newton is not supported by this
-additional trace.
+`trace_truncated` indicates an omitted tail. Newton is supported too: its
+base (alpha zero) and backtracking candidate evaluations use the same schema.
+The Newton Hessian and earlier service initialization checks are not retained.
+The `accepted` flag follows the native backtracking condition; inspect `status`
+as well when determining whether an evaluation succeeded.
 
 ADVI states are in Stan's unconstrained coordinate order. State zero is the
 post-eta-adaptation starting distribution. We save every `state_stride` steps
-and the final distribution, independently of ELBO logging. The eta tuning
-trials themselves are not recorded. `eta` is the scalar schedule rather than
+and the final distribution, independently of ELBO logging. The eta tuning trials are available separately with `save_eta_history=True`.
+`eta` in the state trajectory is the scalar schedule rather than
 the effective per-coordinate step size. Meanfield stores `log_scale`;
 fullrank stores the lower-triangular factor in packed row-major order. The
 factor's diagonal can be signed; covariance is `L @ L.T`. Reconstruct a
@@ -257,9 +260,13 @@ copy of the pinned Stan headers. It does not modify the downloaded sources,
 change line-search or convergence rules, or introduce density evaluations,
 gradient calculations or random draws. Actual numerical equivalence is tested
 in native CI. These are inspection histories, not serializable checkpoints.
-Detailed traces are accessible on completed results, not currently through
-`on_history` or the live dashboard. Existing history callbacks retain their
-original schemas.
+Detailed optimizer, ADVI-state and Pathfinder traces are accessible on
+completed results and through `on_trace` (read-only `HistoryBatch` objects
+published on the Python caller thread). Existing `on_history` callbacks retain
+their original schemas. The dashboard accepts e.g. `trace="detail:lp"`,
+`trace="detail:mean.1"`, or `trace="detail:elbo"`. ADVI eta tuning is returned
+only on completion. Detailed trace callbacks are not part of the session
+cancellation journal.
 
 Both `evaluation_path` and `state_path` enable capture directly into a fresh
 memory map, with a `.json` sidecar and incomplete marker as for `history_path`.
@@ -267,6 +274,55 @@ The sidecar additionally records `seen_rows`. `open_history()` exposes only
 the stored prefix. Use `evaluation_directory` for optimizer restarts and
 `state_directory` for ADVI restarts to keep each run's file independent.
 NetCDF/Zarr result archives retain these detailed traces; CSV does not.
+
+### ADVI eta tuning and Pathfinder approximation diagnostics
+
+```python
+opt = model.optimize(data, algorithm="Newton", save_evaluations=True)
+vi = model.vi(data, save_eta_history=True, save_state=True)
+print(vi.eta_adaptation)
+
+pf = model.pathfinder(
+    data,
+    num_paths=4,
+    save_approximation=True,
+    save_matrices=True,
+    approximation_path="pf-details.npy",
+)
+print(pf.approximation_for_path(1))
+pf.approximation_for_path(1).elbo.plot(x="iteration")
+```
+
+Eta tuning retains the actual initial ELBO, tested candidate step sizes,
+trial ELBOs, failure flags and the eta selected by Stan. An explicitly disabled
+adaptation produces an empty trial axis. It does not record every stochastic
+gradient inside each tuning trial.
+
+The Pathfinder approximation trace is independent of `save_history` and the
+proposal or posterior draws. It retains each path's ELBO, previous best ELBO,
+function-call count, best-update indicator and factor diagnostics. Initial or
+missing values are NaN; actual infinite ELBO estimates are preserved.
+`became_best` means that the approximation replaced the previous best at that
+step, not that it was necessarily the final selected approximation. Per-path
+iteration coordinates can repeat after unsuccessful steps.
+
+`save_matrices=True` additionally captures the native center, alpha, Cholesky
+factor and low-rank Q basis, padded to the bounded maximum factor rank with
+NaNs. The actual rank and dense/sparse flag identify the valid blocks. Use
+`pf.approximation_covariance(index=...)` on a record with a valid factor to
+reconstruct one proposal covariance, not the covariance of the posterior.
+Dense mode uses `L.T @ L`; low-rank mode uses Stan's native sampling
+transformation. Matrix storage can scale quadratically in dimension: omit it
+for ELBO-only plots. The temporary quasi-Newton update matrices are not saved.
+`approximation_path` enables direct disk-backed capture, readable via
+`open_history()`.
+
+```python
+model.notebook(data, method="pathfinder", trace="detail:elbo", num_paths=4)
+```
+
+Live dashboard traces retain separate paths. As with other histories, this
+is numerical inspection, not serialization of the complete algorithm state.
 
 ### Disk-backed histories and approximation journals
 

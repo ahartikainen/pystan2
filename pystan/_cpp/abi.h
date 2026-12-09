@@ -12,7 +12,7 @@
 #endif
 
 // No C++ ownership, STL objects, exceptions, or Python objects cross this ABI.
-#define PS_ABI_VERSION 17
+#define PS_ABI_VERSION 18
 // Optional per-chain profiling; owned by the caller for the duration of ps_run.
 struct ps_profile {
   double construction_seconds, service_seconds, initialization_seconds, warmup_seconds,
@@ -61,6 +61,9 @@ struct ps_options {
   size_t trace_limit;
   size_t* trace_seen;
   int32_t trace_stride;
+  int32_t trace_matrices; // Pathfinder: capture the native Taylor factors
+  ps_history_fn eta_history; // ADVI adaptation candidates (at most seven rows)
+  void* eta_history_arg;
 };
 // 0 = NUTS, 1 = fixed parameter, 2 = LBFGS, 3 = BFGS, 4 = Newton,
 // 5 = meanfield, 6 = fullrank, 7 = Laplace, 8 = single-path Pathfinder,

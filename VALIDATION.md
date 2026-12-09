@@ -853,3 +853,36 @@ CMake/Ninja still build the Python extension.
 - Pathfinder ELBO and variable-sized matrix histories, Newton evaluation
   histories, explicit mutable native state, dynamic budgets and exact
   serializable checkpoints remain separate development work.
+
+## Newton, eta adaptation and Pathfinder approximation traces (2026-12-09)
+
+- Private native ABI **18**, result archive schema **5** (reader supports
+  schemas 1-5). Rebuild both the extension and the model libraries.
+- Opt-in observational hooks capture Newton base and backtracking evaluations,
+  ADVI initial/candidate ELBOs and selected eta, and per-path Pathfinder ELBO
+  and Taylor factors. They add no explicit model, derivative or RNG calls.
+  The existing trace and history schemas remain unchanged. Failed evaluation
+  payloads do not reuse stale gradients. Missing Taylor fields are NaN.
+  Pathfinder matrix capture is independent of scalar capture and is bounded
+  by the configured history size and parameter count.
+- Detailed optimizer, ADVI-state and Pathfinder rows can be published through
+  `on_trace` and displayed in the notebook. Eta adaptation is returned on
+  completion; detailed traces are not yet a part of cancellation journals.
+  The detailed Newton Hessian, per-step eta adaptation trajectories, temporary
+  Pathfinder quasi-Newton updates and exact resumable algorithm state are not
+  retained. CSV does not preserve these histories.
+- GCC compiled the pybind11 bridge with the locally available 3.0.1 headers
+  rather than the pinned 3.1.0. GCC and Clang diagnostic adapter tests and
+  synthetic plugin tests exercise the hooks, live callbacks, mapped storage,
+  dense/low-rank proposal covariance, archive reconstruction and isolation
+  between paths. Full non-native regression before final refinements:
+  **263 passed, 39 skipped, 85 native tests deselected** (55.70 s). Final focused
+  regression including schema-4 backward compatibility and documentation:
+  **48 passed, 3 skipped, 15 deselected** (8.53 s). Ruff 0.17.6 lint and
+  formatting passed.
+- Actual pinned Stan/Math source trees were unavailable locally. Five added
+  real-Stan test parametrizations are pending CI; their native compilation
+  and numerical equivalence are not established by the synthetic tests.
+  Windows and optional on-disk NetCDF/Zarr archive integrations also require
+  CI. No mandatory dependency was added. Dynamic native budgets, explicit
+  algorithm objects and serializable checkpoints remain separate work.

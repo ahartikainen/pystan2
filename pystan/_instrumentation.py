@@ -35,8 +35,64 @@ _PATCHES = {
             "ret = ps_trace::evaluate(func, x1, func_val, gradx1, alpha1);",
         ),
     ),
+    "optimization/newton.hpp": (
+        ("#include <vector>", '#include <vector>\n#include "trace_hooks.hpp"'),
+        (
+            "model, params_r, params_i, gradient, hessian);",
+            "model, params_r, params_i, gradient, hessian);\n"
+            "  ps_trace::newton_record(params_r, f0, gradient, 0.0, true, 0, true);",
+        ),
+        (
+            "params_i, gradient);",
+            "params_i, gradient);\n"
+            "      ps_trace::newton_record(new_params_r, f1, gradient, step_size, !(f1 < f0), 0);",
+        ),
+        (
+            "      f1 = -1e100;",
+            "      f1 = -1e100;\n"
+            "      ps_trace::newton_record(new_params_r, f1, gradient, step_size, !(f1 < f0), 1);",
+        ),
+    ),
+    "services/pathfinder/single.hpp": (
+        (
+            'diagnostic_writer.write("pathfinder_success", true);',
+            'diagnostic_writer.write("pystan_elbo", pathfinder_res.first.elbo);\n'
+            '        diagnostic_writer.write("pystan_best_elbo", elbo_best.elbo);\n'
+            '        diagnostic_writer.write("pystan_fn_calls", pathfinder_res.first.fn_calls);\n'
+            '        diagnostic_writer.write("pystan_selected", !std::isinf(pathfinder_res.first.elbo)\n'
+            "            && pathfinder_res.first.elbo > elbo_best.elbo);\n"
+            "        const bool ps_valid_approx = pathfinder_res.second.x_center.size() == num_parameters;\n"
+            '        diagnostic_writer.write("pathfinder_success", ps_valid_approx);\n'
+            "        if (ps_valid_approx) {",
+        ),
+        (
+            'diagnostic_writer.write("full", pathfinder_res.second.use_full);',
+            'diagnostic_writer.write("full", pathfinder_res.second.use_full);\n        }',
+        ),
+    ),
     "variational/advi.hpp": (
         ("#include <stan/math.hpp>", '#include <stan/math.hpp>\n#include "trace_hooks.hpp"'),
+        (
+            "elbo_init = calc_ELBO(variational, logger);",
+            "elbo_init = calc_ELBO(variational, logger);\n"
+            "      ps_trace::eta_record(0, std::numeric_limits<double>::quiet_NaN(), elbo_init);",
+        ),
+        (
+            "// (ROBUST) Compute ELBO. It's OK if it has diverged.",
+            "// (ROBUST) Compute ELBO. It's OK if it has diverged.\n"
+            "      bool ps_eta_failed = false;",
+        ),
+        (
+            "elbo = -std::numeric_limits<double>::max();\n      }",
+            "elbo = -std::numeric_limits<double>::max();\n"
+            "        ps_eta_failed = true;\n      }\n"
+            "      ps_trace::eta_record(1, eta, elbo, ps_eta_failed);",
+        ),
+        (
+            "return eta_best;",
+            "ps_trace::eta_record(2, eta_best, std::numeric_limits<double>::quiet_NaN());\n"
+            "    return eta_best;",
+        ),
         (
             "bool do_more_iterations = true;",
             "bool do_more_iterations = true;\n    ps_trace::vi_state(0, variational, eta, false);",

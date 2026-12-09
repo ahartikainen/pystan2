@@ -94,7 +94,8 @@ class InferenceSession:
         if method not in {"mcmc", "sample", "optimize", "vi", "variational"}:
             raise ValueError("Sessions support sample, mcmc, optimize and vi")
         if any(
-            k in kwargs for k in ("cancel_token", "on_draws", "on_history", "progress", "profile")
+            k in kwargs
+            for k in ("cancel_token", "on_draws", "on_history", "on_trace", "progress", "profile")
         ):
             raise ValueError("A session owns cancellation, progress and batch callbacks")
         self._sampling = method in {"sample", "mcmc"}

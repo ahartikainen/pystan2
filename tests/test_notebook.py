@@ -370,3 +370,32 @@ def test_multipath_history_widget(widget_stub):
             dashboard.close()
 
     asyncio.run(run())
+
+
+def test_detailed_pathfinder_widget(widget_stub):
+    async def run():
+        def inference(data, *, progress, on_trace, cancel_token, **kwargs):
+            columns = ("iteration", "path", "elbo")
+            rows = np.array([[0, 2, np.nan], [0, 1, np.nan], [1, 2, -1], [1, 1, -2], [2, 2, 0]])
+            on_trace(HistoryBatch(1, "pathfinder_approximations", 0, len(rows), columns, rows))
+            progress(ProgressEvent(1, "done", 1, None, 1, method="pathfinder_multi"))
+            return 42
+
+        dashboard = NotebookInference(
+            SimpleNamespace(pathfinder=inference),
+            method="pathfinder",
+            trace="detail:elbo",
+            trace_points=2,
+        )
+        try:
+            dashboard.start()
+            assert await dashboard.wait() == 42
+            traces = dashboard.trace_snapshot()
+            assert traces[1][-1] == (1, -2.0)
+            assert traces[2] == ((1, -1.0), (2, 0.0))
+            assert "Path 1" in dashboard.trace_view.value
+            assert "Path 2" in dashboard.trace_view.value
+        finally:
+            dashboard.close()
+
+    asyncio.run(run())

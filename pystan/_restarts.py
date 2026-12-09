@@ -143,6 +143,7 @@ def run_restarts(
     progress=False,
     on_history=None,
     on_draws=None,
+    on_trace=None,
     history_directory=None,
     draws_directory=None,
     evaluation_directory=None,
@@ -164,6 +165,8 @@ def run_restarts(
     workers = _workers(parallel_runs, count, threads)
     if on_history is not None and not callable(on_history):
         raise TypeError("on_history must be callable")
+    if on_trace is not None and not callable(on_trace):
+        raise TypeError("on_trace must be callable")
     if on_draws is not None and (method != "vi" or not callable(on_draws)):
         raise TypeError("on_draws requires a callable and VI restarts")
     if draws_directory is not None and method != "vi":
@@ -217,7 +220,12 @@ def run_restarts(
         def publish_history(batch):
             mailbox.put(replace(batch, run_id=run_id))
 
+        def publish_trace(batch):
+            mailbox.put(("trace", replace(batch, run_id=run_id)))
+
         options = dict(kwargs)
+        if on_trace is not None:
+            options["on_trace"] = publish_trace
         for key, path in directories.items():
             options[key] = path / f"run_{run_id:04d}.npy"
         if on_draws is not None:
@@ -243,7 +251,9 @@ def run_restarts(
                 item = mailbox.get_nowait()
             except Empty:
                 return
-            if isinstance(item, HistoryBatch):
+            if isinstance(item, tuple) and item[0] == "trace":
+                on_trace(item[1])
+            elif isinstance(item, HistoryBatch):
                 on_history(item)
             elif isinstance(item, DrawBatch):
                 on_draws(item)

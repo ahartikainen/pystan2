@@ -56,10 +56,16 @@ int ps::pathfinder_multi(Model& model, Context& init, const ps_options& o,
       model, inits, o.seed, o.chain, o.init_radius, o.history_size,
       o.init_alpha, o.tol_obj, o.tol_rel_obj, o.tol_grad, o.tol_rel_grad,
       o.tol_param, o.iterations, o.elbo_samples, o.path_draws, o.samples,
-      o.num_paths, o.history != nullptr, 0, interrupt, logger, init_writers, path_writers,
+      o.num_paths, o.history != nullptr || o.trace != nullptr, 0, interrupt, logger, init_writers, path_writers,
       path_diagnostics, safe_writer, diagnostic_writer, o.calculate_lp != 0, o.psis_resample != 0);
   safe_writer.check();
-  if (code == 0)
-    for (const auto& diagnostic : path_diagnostics) diagnostic.finish(true);
+  if (code == 0) {
+    size_t records = 0;
+    for (const auto& diagnostic : path_diagnostics) {
+      diagnostic.finish(true);
+      records += diagnostic.trace_records;
+    }
+    if (o.trace_seen) *o.trace_seen = records;
+  }
   return code;
 }

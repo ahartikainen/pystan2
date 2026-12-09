@@ -25,6 +25,13 @@ struct FullRankFixture {
 };
 template<class Q>
 void fixture_vi(const ps_options& o, Q q) {
+  if (o.adapt) {
+    ps_trace::eta_record(0, std::numeric_limits<double>::quiet_NaN(), -12.0);
+    ps_trace::eta_record(1, 100, -1e300, true);
+    ps_trace::eta_record(1, 10, -5.0);
+    ps_trace::eta_record(1, 1, -6.0);
+    ps_trace::eta_record(2, 10, std::numeric_limits<double>::quiet_NaN());
+  }
   ps_trace::vi_state(0, q, 1, false);
   for (int i = 1; i <= o.iterations; ++i) {
     q.mean[0] += 0.125;
@@ -51,6 +58,15 @@ void fixture_trace(const ps_options& o) {
     x[0] = 0;
     ps_trace::evaluate(func, x, f, g, 1);
     ps_trace::end_search(0);
+  } else if (o.algorithm == 4) {
+    std::vector<double> x{2}, g{-2};
+    ps_trace::newton_record(x, -2, g, 0, true, 0, true);
+    x[0] = 99;
+    ps_trace::newton_record(x, -1e100, g, 1, false, 1);
+    x[0] = -3; g[0] = 3;
+    ps_trace::newton_record(x, -4.5, g, 0.5, false, 0);
+    x[0] = 0; g[0] = 0;
+    ps_trace::newton_record(x, 0, g, 0.25, true, 0);
   } else if (o.algorithm == 5) fixture_vi(o, MeanFieldFixture{});
   else if (o.algorithm == 6) fixture_vi(o, FullRankFixture{});
   scope.finish();
@@ -71,7 +87,22 @@ extern "C" int ps_run(void*, const char*, const ps_options* o, double* out, size
     }
     return false;
   };
-  if (o->trace) {
+  if (o->trace && (o->algorithm == 8 || o->algorithm == 10)) {
+    // Synthetic one-dimensional dense approximation, interleaved by path.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const int paths = o->algorithm == 10 ? o->num_paths : 1;
+    const size_t width = o->trace_matrices ? 13 : 9;
+    for (int iter = 0; iter < 2; ++iter) {
+      for (int path = paths; path >= 1; --path) {
+        double row[] = {static_cast<double>(iter), static_cast<double>(path),
+                        -2.0, -std::numeric_limits<double>::infinity(), 10, 1, 1, 1,
+                        0.125, 1.0, 0.25, 0.5, nan};
+        if (!iter) for (size_t j = 2; j < width; ++j) row[j] = nan;
+        if (o->trace(o->trace_arg, row, width)) return 1;
+      }
+    }
+    *o->trace_seen = 2 * paths;
+  } else if (o->trace || o->eta_history) {
     try { fixture_trace(*o); }
     catch (const std::exception& e) { std::snprintf(err, cap, "%s", e.what()); return 1; }
   }

@@ -60,6 +60,10 @@ def _normalize(method, options):
         raise ValueError("Live history batches are available for optimization, ADVI and Pathfinder")
     if options.get("on_history") is not None and not callable(options["on_history"]):
         raise TypeError("on_history must be callable")
+    if method not in _HISTORY_METHODS and "on_trace" in options:
+        raise ValueError("Live detailed traces are available for optimization, ADVI and Pathfinder")
+    if options.get("on_trace") is not None and not callable(options["on_trace"]):
+        raise TypeError("on_trace must be callable")
     return method, options
 
 
@@ -92,14 +96,15 @@ class _Job:
 
             options["on_draws"] = on_draws
         elif self.trace and self.method in _HISTORY_METHODS:
-            downstream = options.get("on_history")
+            stream = "on_trace" if self.trace.startswith("detail:") else "on_history"
+            downstream = options.get(stream)
 
             def on_history(batch):
                 self._history(batch)
                 if downstream is not None:
                     downstream(batch)
 
-            options["on_history"] = on_history
+            options[stream] = on_history
         self.token.check()
         return call(data, **options)
 
@@ -130,14 +135,14 @@ class _Job:
 
     def _history(self, batch):
         try:
-            column = batch.columns.index(self.trace)
+            column = batch.columns.index(self.trace.removeprefix("detail:"))
         except ValueError:
             with self._lock:
                 self._missing = True
             return
-        if self.method == "pathfinder" and "path__" in batch.columns:
+        if self.method == "pathfinder" and ("path__" in batch.columns or "path" in batch.columns):
             # Keep a bounded tail per actual path, not a single interleaved trace.
-            path_column = batch.columns.index("path__")
+            path_column = batch.columns.index("path__" if "path__" in batch.columns else "path")
             iteration_column = batch.columns.index("iteration")
             with self._lock:
                 for path in np.unique(batch.values[:, path_column]):
@@ -207,6 +212,10 @@ def _trace_html(name, tails, missing, *, method="sample"):
         else "saved posterior rows"
     )
     axis = "Iteration" if is_history else "Saved draw"
+    if is_history and name.startswith("detail:"):
+        kind = "detailed native evaluations" if method == "optimize" else "detailed native records"
+        if method == "optimize":
+            axis = "Evaluation"
     label = "Path" if method == "pathfinder" else "Run" if is_history else "Chain"
     if missing:
         return f"<p>Column {escape(name)} is not present in the saved output.</p>"

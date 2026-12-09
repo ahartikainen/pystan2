@@ -1523,10 +1523,10 @@ numerical equivalence of different compiler builds.
 `API_COMPATIBILITY.md` summarizes the supported public interfaces and remaining
 limits.
 
-BFGS/LBFGS evaluation histories and ADVI distribution-state histories are
+BFGS/LBFGS/Newton evaluation histories and ADVI distribution-state histories are
 covered in the [workflows guide](workflows.md#native-optimizer-evaluations-and-advi-distribution-states).
-Remaining work includes Newton evaluation histories, ADVI eta-adaptation
-trials, Pathfinder ELBO/internal matrices,
+ADVI eta-adaptation trials and Pathfinder ELBO/Taylor factors are covered in
+the same guide. Remaining work includes deeper temporary algorithm state,
 serializable checkpoints and extensible native budgets, complete out-of-core
 intermediate storage, complete CSV/API compatibility, and cross-platform
 numerical and performance validation.
@@ -1704,9 +1704,11 @@ log determinant of the Cholesky factor, full/sparse flag, and four vectors
 center and diagonal alpha). A `record` axis preserves native record order;
 `iteration` may repeat if a failed attempt is recorded. Fields not emitted by
 Stan are NaN. Raw positions and gradients are not necessarily the accepted
-current iterate. Variable-sized `L_approx`/`Qk` matrices, messages and the
-per-iteration ELBO are **not** captured. Stan 2.40's structured callback does not
-publish the ELBO. We do not reconstruct it from rounded console output.
+current iterate. This original history does not contain matrices or ELBO.
+The separate `save_approximation=True` trace adds observed ELBO estimates and
+native factor diagnostics using the pinned-header overlay; `save_matrices=True`
+also retains `L_approx` and `Qk` at their actual ranks. Neither mode parses
+rounded console output. See [the approximation guide](workflows.md#advi-eta-tuning-and-pathfinder-approximation-diagnostics).
 Pathfinder supports `on_history` and live scalar traces, including e.g.
 `center.1` (one-based unconstrained coordinate index).
 
@@ -1716,7 +1718,7 @@ the Hessian is of the log density using the service's Jacobian setting, not
 its negative inverse. It is a dense O(P^2) result and may be large. The
 structured capture does not add model evaluations or change inference RNG
 consumption. Histories are separate DataTree groups and are restored by
-`load_fit`. Archive schema 4 reads schemas 1 through 3 as well.
+`load_fit`. Archive schema 5 reads schemas 1 through 4 as well.
 
 ### Async calls in the PyStan 3-style adapter
 

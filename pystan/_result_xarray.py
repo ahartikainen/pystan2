@@ -95,7 +95,7 @@ def trace_dataset(fit):
     names = list(fit._trace_names)
     n = len(names)
     attrs = {"records_seen": fit.trace_seen, "truncated": int(fit.trace_truncated)}
-    if fit._trace_algorithm in {2, 3}:
+    if fit._trace_algorithm in {2, 3, 4}:
         axis = "evaluation"
         ds = xr.Dataset(
             {
@@ -114,13 +114,52 @@ def trace_dataset(fit):
             },
             attrs={
                 **attrs,
-                "description": "Actual BFGS/LBFGS objective and gradient evaluations. Failed evaluations have missing objective/gradient. Initialization attempts before the optimizer are excluded.",
+                "description": "Actual optimizer objective and gradient evaluations. Failed evaluations have missing objective/gradient. Initialization attempts before the optimizer are excluded. Newton alpha=0 marks the current point before a backtracking search.",
             },
         )
         ds["status"].attrs["description"] = (
             "0: successful evaluation, 1: domain error, 2: nonfinite objective, 3: nonfinite gradient"
         )
         return ds
+    if fit._trace_algorithm in {8, 10}:
+        from ._history import PATHFINDER_TRACE_SCALARS
+
+        axis = "approximation"
+        data = {key: (axis, raw[:, j]) for j, key in enumerate(PATHFINDER_TRACE_SCALARS) if j >= 2}
+        coords = {
+            axis: np.arange(len(raw)),
+            "iteration": (axis, raw[:, 0].astype(np.int64)),
+            "path": (axis, raw[:, 1].astype(np.int64)),
+        }
+        rank = fit._trace_rank
+        if rank:
+            start = len(PATHFINDER_TRACE_SCALARS)
+            coords.update(
+                unconstrained_parameter=names,
+                factor_row=np.arange(rank),
+                factor_column=np.arange(rank),
+            )
+            data.update(
+                center=((axis, "unconstrained_parameter"), raw[:, start : start + n]),
+                alpha=((axis, "unconstrained_parameter"), raw[:, start + n : start + 2 * n]),
+            )
+            start += 2 * n
+            data["L_approx"] = (
+                (axis, "factor_row", "factor_column"),
+                raw[:, start : start + rank * rank].reshape(-1, rank, rank),
+            )
+            data["Qk"] = (
+                (axis, "unconstrained_parameter", "factor_column"),
+                raw[:, start + rank * rank :].reshape(-1, n, rank),
+            )
+        return xr.Dataset(
+            data,
+            coords=coords,
+            attrs={
+                **attrs,
+                "description": "Native Pathfinder ELBO estimates and optional Taylor factors. Rank is the valid factor dimension, not the padded storage width. Dense factors have no Qk. Missing values are NaN; became_best records the actual upstream selection test.",
+            },
+        )
     axis = "iteration"
     data = {
         "eta": (axis, raw[:, 1]),
@@ -143,6 +182,30 @@ def trace_dataset(fit):
         attrs={
             **attrs,
             "description": "ADVI post-adaptation initial and stochastic ascent states, including final state. Eta is the scalar step-size schedule, not the elementwise effective step. Fullrank factor is packed lower triangular in row-major order.",
+        },
+    )
+
+
+def eta_dataset(fit):
+    """The tiny ADVI eta grid-search history, independent of stochastic ascent."""
+    import xarray as xr
+
+    raw = fit._eta_history
+    trials = raw[1:-1] if len(raw) else raw
+    selected = float(raw[-1, 1]) if len(raw) else np.nan
+    return xr.Dataset(
+        {
+            "eta": ("eta_trial", trials[:, 1]),
+            "elbo": ("eta_trial", trials[:, 2]),
+            "failed": ("eta_trial", trials[:, 3].astype(bool)),
+            "selected": ("eta_trial", trials[:, 1] == selected),
+            "initial_elbo": float(raw[0, 2]) if len(raw) else np.nan,
+            "selected_eta": selected,
+        },
+        coords={"eta_trial": np.arange(len(trials))},
+        attrs={
+            "adaptation_performed": int(bool(len(raw))),
+            "description": "Actual eta candidates tried by Stan. Failed ELBO evaluations are NaN. No extra ELBO evaluations.",
         },
     )
 
@@ -316,7 +379,11 @@ def draw_tree(fit, *, coords=None, dims=None, save_warmup=True, **kwargs):
     if fit.history_array is not None:
         result[fit._history_group] = history_dataset(fit, coords=coords, dims=dims)
     if fit.trace_array is not None:
-        result["variational_state"] = trace_dataset(fit)
+        from ._history import trace_group
+
+        result[trace_group(fit._trace_algorithm)] = trace_dataset(fit)
+    if hasattr(fit, "_eta_history"):
+        result["variational_eta_adaptation"] = eta_dataset(fit)
     tuning = fit.tuning
     if tuning is not None:
         axes = ("chain", "unconstrained_parameter")

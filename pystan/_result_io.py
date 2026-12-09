@@ -14,8 +14,8 @@ from uuid import uuid4
 
 import numpy as np
 
-_SCHEMA = 4
-_READABLE_SCHEMAS = {1, 2, 3, 4}
+_SCHEMA = 5
+_READABLE_SCHEMAS = {1, 2, 3, 4, 5}
 _ARCHIVE = "pystan_archive"
 _FIELDS = (
     "_coords",
@@ -37,6 +37,8 @@ _FIELDS = (
     "_trace_names",
     "_trace_algorithm",
     "_trace_seen",
+    "_trace_rank",
+    "_eta_history",
 )
 
 
@@ -293,9 +295,17 @@ def from_archive_tree(tree):
             fit._trace_names,
             fit._trace_seen,
             fit._trace_algorithm,
+            getattr(fit, "_trace_rank", 0),
         )
-    elif any(hasattr(fit, name) for name in ("_trace_names", "_trace_seen", "_trace_algorithm")):
+    elif any(
+        hasattr(fit, name)
+        for name in ("_trace_names", "_trace_seen", "_trace_algorithm", "_trace_rank")
+    ):
         raise ValueError("Missing archived native trace")
+    if hasattr(fit, "_eta_history"):
+        if schema < 5 or not hasattr(fit, "_set_eta_history"):
+            raise ValueError("Unexpected ADVI eta history")
+        fit._set_eta_history(fit._eta_history)
     return fit
 
 

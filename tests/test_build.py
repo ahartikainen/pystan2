@@ -280,6 +280,10 @@ int pathfinder_lbfgs_single(M&, C&, unsigned, unsigned, double, int,
   diagnostics.write("history_size", 5UL);
   diagnostics.write("lbfgs_success", true);
   diagnostics.write("pathfinder_success", true);
+  diagnostics.write("pystan_elbo", -1.25);
+  diagnostics.write("pystan_best_elbo", -2.0);
+  diagnostics.write("pystan_fn_calls", 10UL);
+  diagnostics.write("pystan_selected", true);
   diagnostics.write("logDetCholHk", 0.125);
   diagnostics.write("full", false);
   diagnostics.write("x_center", v);
@@ -334,6 +338,16 @@ int main() {
   assert(rows[0][0] == 0 && std::isnan(rows[0][1]) && rows[0][6] == 2);
   assert(rows[1][0] == 1 && rows[1][1] == 5 && rows[1][2] == 1 && rows[1][4] == 0.125);
   assert(rows[1][5] == 0 && std::isnan(rows[1][6]) && rows[1][10] == 2);
+  rows.clear();
+  Rows detail;
+  size_t seen = 0;
+  o.chain = 1; o.history_size = 1; o.trace_matrices = 1;
+  o.trace = append; o.trace_arg = &detail; o.trace_seen = &seen;
+  assert(ps::pathfinder(m, ctx, o, i, l, w, w) == 0);
+  assert(rows.size() == 2 && seen == 2 && detail.size() == 2);
+  assert(detail[1].size() == 21 && detail[1][2] == -1.25 && detail[1][3] == -2);
+  assert(detail[1][5] == 1 && detail[1][7] == 2 && detail[1][13] == 0 && detail[1][16] == 11);
+  o.trace = nullptr; o.trace_seen = nullptr;
   rows.clear();
   assert(ps::laplace(m, ctx, o, i, l, w) == 0);
   assert(rows.size() == 1 && rows[0] == std::vector<double>({-1.25,2,2,2,2,0,1,10,11}));

@@ -125,7 +125,7 @@ struct History {
 // optimizers reuse their final-point buffer and ADVI has a diagnostic writer.
 struct Progress {
   std::atomic<size_t> started{0}, saved{0};
-  History history;
+  History history, trace;
   static void publish(void* p, int kind, size_t value) noexcept {
     auto& self = *static_cast<Progress*>(p);
     (kind == 0 ? self.started : self.saved).store(value, std::memory_order_release);
@@ -135,6 +135,7 @@ struct Progress {
                           saved.load(std::memory_order_acquire));
   }
   py::array_t<double> history_since(size_t start, size_t limit) { return history.since(start, limit); }
+  py::array_t<double> trace_since(size_t start, size_t limit) { return trace.since(start, limit); }
 };
 
 using Model = std::unique_ptr<void, decltype(&ps_destroy)>;
@@ -553,13 +554,31 @@ class Library {
       o.history = &History::append;
       o.history_arg = &history;
     }
-    History trace;
+    History local_trace, eta_history;
+    auto& trace = progress ? progress->trace : local_trace;
+    {
+      std::lock_guard<std::mutex> lock(trace.mutex);
+      trace.disk_backed = false;
+      trace.mapped = nullptr;
+      trace.mapped_owner = py::none();
+      trace.count = trace.width = trace.max_rows = 0;
+      trace.values.clear();
+    }
+    const bool save_eta_history = settings.contains("save_eta_history") && settings["save_eta_history"].cast<bool>();
+    if (save_eta_history) {
+      if (o.algorithm != 5 && o.algorithm != 6)
+        throw py::value_error("Eta history requires ADVI");
+      eta_history.configure(4, 7);
+      o.eta_history = &History::append;
+      o.eta_history_arg = &eta_history;
+    }
     py::array trace_buffer;
     size_t trace_seen = 0;
     const bool save_trace = settings.contains("trace_limit");
     if (save_trace) {
-      if (o.algorithm != 2 && o.algorithm != 3 && o.algorithm != 5 && o.algorithm != 6)
-        throw py::value_error("Detailed tracing requires BFGS/LBFGS or ADVI");
+      if (o.algorithm < 2 || o.algorithm == 7 || o.algorithm == 9 || o.algorithm > 10)
+        throw py::value_error("Detailed tracing requires optimization, ADVI or Pathfinder");
+      if (settings.contains("trace_matrices")) o.trace_matrices = settings["trace_matrices"].cast<int32_t>();
       o.trace_limit = settings["trace_limit"].cast<size_t>();
       o.trace_stride = settings["trace_stride"].cast<int32_t>();
       if (!o.trace_limit || o.trace_stride < 1)
@@ -572,6 +591,8 @@ class Library {
             !(trace_buffer.flags() & py::array::c_style) || !trace_buffer.writeable() ||
             trace_buffer.shape(1) <= 0)
           throw py::value_error("Expected a writable C-order float64 trace array");
+        std::lock_guard<std::mutex> lock(trace.mutex);
+        trace.mapped_owner = trace_buffer;
         trace.disk_backed = true;
         trace.mapped = static_cast<double*>(trace_buffer.mutable_data());
         trace.mapped_rows = static_cast<size_t>(trace_buffer.shape(0));
@@ -606,7 +627,12 @@ class Library {
       auto start = profile ? Clock::now() : Clock::time_point{};
       auto m = model(data, o.seed);
       auto ready = profile ? Clock::now() : Clock::time_point{};
-      if (save_trace) trace.configure(ps::trace_width(num_params_(m.get()), o.algorithm), o.trace_limit);
+      if (save_trace) {
+        const auto n = num_params_(m.get());
+        const auto rank = (o.algorithm == 8 || o.algorithm == 10)
+            ? ps::pathfinder_trace_rank(n, o.history_size, o.trace_matrices != 0) : 0;
+        trace.configure(ps::trace_width(n, o.algorithm, rank), o.trace_limit);
+      }
       if (save_history && o.algorithm == 7)
         history.configure(ps::laplace_history_width(num_params_(m.get())), 1);
       if (save_history && o.algorithm == 8)
@@ -652,7 +678,9 @@ class Library {
     if (code != 0) throw std::runtime_error("Stan service failed (" + std::to_string(code) + "): " + error.data());
     if (save_trace && (!trace_seen || trace.count != std::min(trace_seen, o.trace_limit)))
       throw std::runtime_error("Missing or inconsistent native algorithm trace; check instrumented build");
-    if (profile || return_tuning || save_history || return_initial || save_trace) {
+    if (save_eta_history && o.adapt && (eta_history.count < 3 || eta_history.count > 7))
+      throw std::runtime_error("Missing or inconsistent native ADVI eta history");
+    if (profile || return_tuning || save_history || return_initial || save_trace || save_eta_history) {
       py::dict result;
       if (save_history) {
         if (history.disk_backed) {
@@ -668,6 +696,7 @@ class Library {
               py::slice(0, static_cast<py::ssize_t>(trace.count), 1));
         } else result["trace"] = trace.since(0);
       }
+      if (save_eta_history) result["eta_history"] = eta_history.since(0);
       if (return_initial && initial.seen) {
         py::array_t<double> unconstrained(initial_u.size()), constrained(initial_c.size());
         std::copy(initial_u.begin(), initial_u.end(), unconstrained.mutable_data());
@@ -706,6 +735,8 @@ PYBIND11_MODULE(_native, m) {
       .def_property_readonly("interrupted", [](const Cancel& c){ return c.observed.load(); });
   py::class_<Progress>(m, "Progress").def(py::init<>()).def("snapshot", &Progress::snapshot)
       .def("history_since", &Progress::history_since, py::arg("start"),
+           py::arg("limit") = std::numeric_limits<size_t>::max())
+      .def("trace_since", &Progress::trace_since, py::arg("start"),
            py::arg("limit") = std::numeric_limits<size_t>::max());
   py::class_<BoundModel>(m, "BoundModel")
       .def_readonly("metadata", &BoundModel::metadata)

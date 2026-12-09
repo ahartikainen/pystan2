@@ -272,7 +272,9 @@ class Result(Mapping):
         from ._history import trace_columns
 
         return (
-            trace_columns(len(self._trace_names), self._trace_algorithm)
+            trace_columns(
+                len(self._trace_names), self._trace_algorithm, getattr(self, "_trace_rank", 0)
+            )
             if hasattr(self, "_trace")
             else ()
         )
@@ -287,19 +289,21 @@ class Result(Mapping):
         """Whether the evaluation cap omitted records (does not stop inference)."""
         return self.trace_seen is not None and self.trace_seen > len(self.trace_array)
 
-    def _set_trace(self, values, names, seen, algorithm):
+    def _set_trace(self, values, names, seen, algorithm, rank=0):
         from ._history import trace_columns
 
         names = tuple(names)
         raw = np.asarray(values)
         valid_algorithm = (
             self.method == "optimize"
-            and algorithm in {2, 3}
-            and self.algorithm == {2: "LBFGS", 3: "BFGS"}[algorithm]
+            and algorithm in {2, 3, 4}
+            and self.algorithm == {2: "LBFGS", 3: "BFGS", 4: "NEWTON"}[algorithm]
             or self.method == "advi_meanfield"
             and algorithm == 5
             or self.method == "advi_fullrank"
             and algorithm == 6
+            or self.method == "pathfinder"
+            and algorithm in {8, 10}
         )
         if (
             not valid_algorithm
@@ -308,7 +312,10 @@ class Result(Mapping):
             or len(set(names)) != len(names)
             or raw.dtype != np.float64
             or raw.ndim != 2
-            or raw.shape[1] != len(trace_columns(len(names), algorithm))
+            or type(rank) is not int
+            or not 0 <= rank <= len(names)
+            or (rank and algorithm not in {8, 10})
+            or raw.shape[1] != len(trace_columns(len(names), algorithm, rank))
             or not len(raw)
             or type(seen) is not int
             or seen < len(raw)
@@ -317,16 +324,16 @@ class Result(Mapping):
         iteration = raw[:, 0]
         if (
             not np.isfinite(iteration).all()
-            or iteration[0] != 0
+            or np.any(iteration < 0)
             or np.any(iteration != np.floor(iteration))
-            or np.any(np.diff(iteration) < 0)
+            or (algorithm not in {8, 10} and (iteration[0] != 0 or np.any(np.diff(iteration) < 0)))
         ):
             raise ValueError("Invalid native trace iteration coordinates")
-        if algorithm in {2, 3}:
+        if algorithm in {2, 3, 4}:
             if (
                 not np.isin(raw[:, 2], [0, 1, 2, 3]).all()
                 or not np.isin(raw[:, 3], [0, 1]).all()
-                or np.any((raw[:, 2] != 0) & (raw[:, 3] == 1))
+                or (algorithm != 4 and np.any((raw[:, 2] != 0) & (raw[:, 3] == 1)))
                 or raw[0, 1] != 0
                 or raw[0, 3] != 1
                 or not np.isfinite(raw[:, 1]).all()
@@ -334,6 +341,30 @@ class Result(Mapping):
                 or np.any(np.diff(raw[:, 1]) < 0)
             ):
                 raise ValueError("Invalid native line-search records")
+        elif algorithm in {8, 10}:
+            paths = raw[:, 1]
+            if (
+                seen != len(raw)
+                or not np.isfinite(paths).all()
+                or np.any(paths < 1)
+                or np.any(paths != np.floor(paths))
+                or (algorithm == 8 and not np.all(paths == 1))
+            ):
+                raise ValueError("Invalid Pathfinder trace path coordinates")
+            for path in np.unique(paths):
+                seq = iteration[paths == path]
+                if seq[0] != 0 or np.any(np.diff(seq) < 0):
+                    raise ValueError("Invalid Pathfinder trace iteration coordinates")
+            ranks = raw[:, 7]
+            valid = np.isfinite(ranks)
+            if (
+                np.any(ranks[valid] < 1)
+                or np.any(ranks[valid] > (rank or len(names)))
+                or np.any(ranks[valid] != np.floor(ranks[valid]))
+                or not np.isin(raw[valid, 6], [0, 1]).all()
+            ):
+                raise ValueError("Invalid Pathfinder trace factor ranks")
+            self._trace_rank = rank
         elif seen != len(raw) or len(raw) < 2 or np.any(np.diff(iteration) <= 0):
             raise ValueError("Incomplete native variational state trace")
         raw.setflags(write=False)

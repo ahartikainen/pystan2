@@ -1186,7 +1186,10 @@ class StanModel:
         history_path=None,
         on_draws=None,
         trace_path=None,
+        on_trace=None,
     ):
+        if on_trace is not None and (not callable(on_trace) or "trace_limit" not in options):
+            raise TypeError("on_trace requires a callable and a supported detailed trace")
         if on_draws is not None and (not callable(on_draws) or algorithm <= 4):
             raise TypeError("on_draws requires a callable and an approximation service")
         if on_history is not None and not callable(on_history):
@@ -1236,7 +1239,13 @@ class StanModel:
         native = _native_module()
         cancel = native.Cancel()
         settings["threads_per_chain"] = _int(threads, "threads", 1)
-        from ._history import laplace_columns, parameter_names, pathfinder_columns, trace_columns
+        from ._history import (
+            laplace_columns,
+            parameter_names,
+            pathfinder_columns,
+            trace_columns,
+            trace_group,
+        )
 
         history_columns = (
             layout.columns
@@ -1263,10 +1272,15 @@ class StanModel:
             )
             settings["history_buffer"] = history_buffer
         trace_buffer = trace_marker = None
-        trace = None
+        trace = eta_history = None
         if "trace_limit" in settings:
             trace_names = parameter_names(metadata, nparams)
-            trace_cols = trace_columns(nparams, algorithm)
+            trace_rank = (
+                min(nparams, 2 * settings["history_size"])
+                if settings.get("trace_matrices", False)
+                else 0
+            )
+            trace_cols = trace_columns(nparams, algorithm, trace_rank)
             if trace_path is not None:
                 trace_buffer, trace_marker = allocate_history(
                     (settings["trace_limit"], len(trace_cols)), trace_path
@@ -1275,10 +1289,13 @@ class StanModel:
         reporter = ProgressReporter(progress, [1], None, method=service)
         counter = (
             native.Progress()
-            if reporter.enabled or on_history is not None or on_draws is not None
+            if reporter.enabled
+            or on_history is not None
+            or on_draws is not None
+            or on_trace is not None
             else None
         )
-        offset = 0
+        offset = trace_offset = 0
         emitted_draws = 0
         draw_method = {
             5: "advi_meanfield",
@@ -1315,6 +1332,24 @@ class StanModel:
                 if len(batch) < limit:
                     return
 
+        def publish_trace():
+            nonlocal trace_offset
+            if on_trace is None:
+                return
+            limit = batch_rows(len(trace_cols))
+            while True:
+                batch = counter.trace_since(trace_offset, limit)
+                if not len(batch):
+                    return
+                stop = trace_offset + len(batch)
+                batch.setflags(write=False)
+                on_trace(
+                    HistoryBatch(1, trace_group(algorithm), trace_offset, stop, trace_cols, batch)
+                )
+                trace_offset = stop
+                if len(batch) < limit:
+                    return
+
         def publish_draws():
             nonlocal emitted_draws
             if on_draws is None:
@@ -1344,6 +1379,7 @@ class StanModel:
                         previous = None
                         while not wait([future], timeout=0.1).done:
                             publish_history()
+                            publish_trace()
                             publish_draws()
                             if reporter.enabled:
                                 started, saved = counter.snapshot()
@@ -1365,6 +1401,7 @@ class StanModel:
                                     previous = event
                         # Drain the final published rows even for very short runs.
                         publish_history()
+                        publish_trace()
                         publish_draws()
                     native_result = future.result()
                     messages = native_result[0]
@@ -1380,7 +1417,7 @@ class StanModel:
                     if "trace_limit" in settings:
                         trace_raw = native_result[2]["trace"]
                         trace_seen = native_result[2]["trace_seen"]
-                        trace = (trace_raw, trace_names, trace_seen, algorithm)
+                        trace = (trace_raw, trace_names, trace_seen, algorithm, trace_rank)
                         if trace_buffer is not None:
                             if not np.shares_memory(trace_raw, trace_buffer) and len(trace_raw):
                                 raise RuntimeError(
@@ -1391,9 +1428,11 @@ class StanModel:
                                 trace_marker,
                                 len(trace_raw),
                                 trace_cols,
-                                "optimizer_evaluations" if algorithm <= 3 else "variational_state",
+                                trace_group(algorithm),
                                 seen_rows=trace_seen,
                             )
+                    if settings.get("save_eta_history", False):
+                        eta_history = native_result[2]["eta_history"]
                     if reporter.enabled:
                         reporter.update(
                             ProgressEvent(
@@ -1405,7 +1444,18 @@ class StanModel:
                     raise
         finally:
             reporter.close()
-        return output, layout, metadata, input_data, seed, messages, history, marker, trace
+        return (
+            output,
+            layout,
+            metadata,
+            input_data,
+            seed,
+            messages,
+            history,
+            marker,
+            trace,
+            eta_history,
+        )
 
     def optimize(
         self,
@@ -1435,10 +1485,11 @@ class StanModel:
         save_evaluations=False,
         evaluation_path=None,
         max_evaluations=100000,
+        on_trace=None,
     ):
         """CmdStanPy-style point optimization with LBFGS, BFGS or Newton.
 
-        ``save_evaluations`` captures actual BFGS/LBFGS trial evaluations.
+        ``save_evaluations`` captures actual BFGS/LBFGS/Newton evaluations.
         ``max_evaluations`` limits retained rows without limiting inference;
         ``evaluation_path`` enables direct disk-backed capture.
         """
@@ -1449,15 +1500,13 @@ class StanModel:
         options = _optimizer_options(
             history_size, init_alpha, tol_obj, tol_rel_obj, tol_grad, tol_rel_grad, tol_param
         )
-        capture = bool(save_evaluations or evaluation_path is not None)
-        if capture and algorithm == "NEWTON":
-            raise ValueError("Evaluation tracing currently supports LBFGS and BFGS only")
+        capture = bool(save_evaluations or evaluation_path is not None or on_trace is not None)
         trace_options = (
             {"trace_limit": _int(max_evaluations, "max_evaluations", 1), "trace_stride": 1}
             if capture
             else {}
         )
-        raw, layout, meta, data, seed, messages, history, _, trace = self._single_service(
+        raw, layout, meta, data, seed, messages, history, _, trace, _ = self._single_service(
             data,
             seed,
             inits,
@@ -1478,6 +1527,7 @@ class StanModel:
             on_history=on_history,
             history_path=history_path,
             trace_path=evaluation_path,
+            on_trace=on_trace,
         )
         params, _ = _Layout.from_metadata(meta, (), parameters_only=True)
         fit = StanOptimization(
@@ -1554,7 +1604,7 @@ class StanModel:
         )
 
     def _service_fit(self, result, method, *, drop_first=False, history_multi=False):
-        raw, layout, metadata, data, seed, messages, history, marker, trace = result
+        raw, layout, metadata, data, seed, messages, history, marker, trace, eta_history = result
         result_type = (
             StanVariational
             if method.startswith("advi_")
@@ -1588,6 +1638,8 @@ class StanModel:
             fit._set_history(history)
         if trace is not None:
             fit._set_trace(*trace)
+        if eta_history is not None:
+            fit._set_eta_history(eta_history)
         from ._stream import complete_draws
 
         complete_draws(raw, marker)
@@ -1623,19 +1675,23 @@ class StanModel:
         save_state=False,
         state_stride=1,
         state_path=None,
+        save_eta_history=False,
+        on_trace=None,
     ):
         """Native meanfield/fullrank ADVI. Return approximate draws and variational_mean.
 
         ``save_state`` captures the unconstrained distribution after adaptation,
         at each ``state_stride`` iteration and at termination. ``state_path``
         enables disk-backed capture; ELBO history remains a separate stream.
+        ``save_eta_history`` captures the initial ELBO, tested eta candidates
+        and the actual selected eta separately from the ascent history.
         """
         algorithm = algorithm.lower()
         if algorithm not in {"meanfield", "fullrank"}:
             raise ValueError("algorithm must be meanfield or fullrank")
         draws = _int(output_samples, "output_samples", 1, 2**31 - 2)
         iterations = _int(iter, "iter", 1)
-        capture = bool(save_state or state_path is not None)
+        capture = bool(save_state or state_path is not None or on_trace is not None)
         stride = _int(state_stride, "state_stride", 1)
         trace_options = (
             {"trace_limit": iterations // stride + 2, "trace_stride": stride} if capture else {}
@@ -1656,6 +1712,7 @@ class StanModel:
                 "eta": _real(eta, "eta", strict=True),
                 "adapt": int(bool(adapt_engaged)),
                 "adapt_iterations": _int(adapt_iter, "adapt_iter", 1),
+                "save_eta_history": bool(save_eta_history),
                 "tol_rel_obj": _real(tol_rel_obj, "tol_rel_obj", strict=True),
                 "eval_elbo": _int(eval_elbo, "eval_elbo", 1),
             },
@@ -1669,6 +1726,7 @@ class StanModel:
             draws_path=draws_path,
             on_history=on_history,
             trace_path=state_path,
+            on_trace=on_trace,
         )
         fit = self._service_fit(result, "advi_" + algorithm, drop_first=True)
         fit._inference_settings = {
@@ -1685,6 +1743,7 @@ class StanModel:
             "eval_elbo": eval_elbo,
             "save_state": capture,
             "state_stride": stride if capture else None,
+            "save_eta_history": bool(save_eta_history),
         }
         fit._inference_settings["threads"] = _int(threads, "threads", 1)
         return self._record_result_provenance(fit.set_labels(coords=coords, dims=dims))
@@ -1847,6 +1906,10 @@ class StanModel:
         on_draws=None,
         save_history=False,
         on_history=None,
+        save_approximation=False,
+        save_matrices=False,
+        approximation_path=None,
+        on_trace=None,
     ):
         """Native Pathfinder; multiple paths use Stan's own PSIS resampling.
 
@@ -1855,6 +1918,9 @@ class StanModel:
         ``psis_resample=False`` for raw proposals, not posterior samples.
         All paths must succeed in raw mode. Histories have a path coordinate
         in multipath runs. A common initialization context is used.
+        ``save_approximation`` records actual per-iteration ELBO estimates.
+        ``save_matrices`` additionally retains native Taylor factors; use
+        ``approximation_path`` for disk-backed capture of either form.
         """
         num_paths = _int(num_paths, "num_paths", 1)
         multi = num_paths > 1
@@ -1875,6 +1941,22 @@ class StanModel:
             raise ValueError("Total Pathfinder proposals exceed the supported int range")
         if multi and not psis_resample:
             returned = num_paths * draws
+        iterations = _int(max_lbfgs_iters, "max_lbfgs_iters", 1)
+        capture = bool(
+            save_approximation
+            or save_matrices
+            or approximation_path is not None
+            or on_trace is not None
+        )
+        trace_options = (
+            {
+                "trace_limit": (iterations + 2) * num_paths,
+                "trace_stride": 1,
+                "trace_matrices": int(bool(save_matrices)),
+            }
+            if capture
+            else {}
+        )
         result = self._single_service(
             data,
             seed,
@@ -1884,7 +1966,8 @@ class StanModel:
             returned,
             {
                 **options,
-                "iterations": _int(max_lbfgs_iters, "max_lbfgs_iters", 1),
+                "iterations": iterations,
+                **trace_options,
                 "elbo_samples": _int(num_elbo_draws, "num_elbo_draws", 1, draws),
                 "calculate_lp": int(bool(calculate_lp)),
                 **(
@@ -1906,6 +1989,8 @@ class StanModel:
             on_draws=on_draws,
             draws_path=draws_path,
             on_history=on_history,
+            trace_path=approximation_path,
+            on_trace=on_trace,
         )
         if multi and not psis_resample:
             from ._history import complete_path_counts
@@ -1921,6 +2006,8 @@ class StanModel:
             "psis_resample": bool(multi and psis_resample),
             "num_elbo_draws": num_elbo_draws,
             "max_lbfgs_iters": max_lbfgs_iters,
+            "save_approximation": capture,
+            "save_matrices": bool(save_matrices),
             "calculate_lp": bool(calculate_lp),
             "save_history": fit.history_array is not None,
         }

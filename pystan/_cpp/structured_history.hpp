@@ -13,32 +13,54 @@
 namespace ps {
 // Single-path records contain the previous position/gradient and, when the
 // approximation succeeds, its center and diagonal alpha. Missing fields are
-// NaN, not zero or false. We deliberately omit variable-size matrices and
-// free-form strings; the upstream callback does not publish an ELBO value.
+// NaN, not zero or false. The optional detailed trace retains ELBO values
+// published by our observational overlay, and native Taylor factors at their
+// actual dimensions within a bounded maximum rank. Old history rows are unchanged.
 struct PathfinderDiagnostics : stan::callbacks::structured_writer {
   using stan::callbacks::structured_writer::write;
   const ps_options& options;
   size_t n;
   uint32_t path_id; // zero denotes the original single-path row schema
-  std::vector<double> row;
+  std::vector<double> row, detail;
+  size_t rank = 0;
   bool active = false, rejected = false;
-  size_t records = 0;
+  size_t records = 0, trace_records = 0;
   PathfinderDiagnostics(const ps_options& o, size_t count, uint32_t path = 0)
       : options(o), n(count), path_id(path) {
-    if (o.history) row.resize(path_id ? multipath_history_width(n) : pathfinder_history_width(n));
+    if (o.history || o.trace)
+      row.resize(path_id ? multipath_history_width(n) : pathfinder_history_width(n));
+    if (o.trace) {
+      rank = pathfinder_trace_rank(n, o.history_size, o.trace_matrices != 0);
+      detail.resize(pathfinder_trace_width(n, rank));
+    }
   }
   void begin_record() override {} // outer JSON object
   void begin_record(const std::string&) override {
-    if (!options.history) return;
+    if (!options.history && !options.trace) return;
     if (active) rejected = true;
     active = true;
     std::fill(row.begin(), row.end(), std::numeric_limits<double>::quiet_NaN());
     if (path_id) row.back() = static_cast<double>(path_id);
+    if (options.trace) {
+      std::fill(detail.begin(), detail.end(), std::numeric_limits<double>::quiet_NaN());
+      detail[1] = static_cast<double>(path_id ? path_id : options.chain);
+    }
   }
   void end_record() override {
     if (!active) return;
     active = false;
-    if (!rejected && options.history(options.history_arg, row.data(), row.size())) rejected = true;
+    if (!rejected && options.history && options.history(options.history_arg, row.data(), row.size())) rejected = true;
+    if (!rejected && options.trace) {
+      detail[0] = row[0];
+      detail[6] = row[5];
+      detail[8] = row[4];
+      if (rank) {
+        std::copy_n(row.data()+pathfinder_scalars+2*n, 2*n,
+                    detail.data()+pathfinder_trace_scalars);
+      }
+      if (options.trace(options.trace_arg, detail.data(), detail.size())) rejected = true;
+      else ++trace_records;
+    }
     ++records;
   }
   void scalar(const std::string& key, double value) {
@@ -49,6 +71,12 @@ struct PathfinderDiagnostics : stan::callbacks::structured_writer {
     else if (key == "pathfinder_success") row[3] = value;
     else if (key == "logDetCholHk") row[4] = value;
     else if (key == "full") row[5] = value;
+    else if (options.trace) {
+      if (key == "pystan_elbo") detail[2] = value;
+      else if (key == "pystan_best_elbo") detail[3] = value;
+      else if (key == "pystan_fn_calls") detail[4] = value;
+      else if (key == "pystan_selected") detail[5] = value;
+    }
   }
   void write(const std::string& k, double v) override { scalar(k, v); }
   void write(const std::string& k, bool v) override { scalar(k, v); }
@@ -70,10 +98,32 @@ struct PathfinderDiagnostics : stan::callbacks::structured_writer {
     if (static_cast<size_t>(value.size()) != n) { rejected = true; return; }
     std::copy_n(value.data(), n, row.data()+pathfinder_scalars+block*n);
   }
+  void write(const std::string& key, const Eigen::MatrixXd& value) override {
+    if (!active || !options.trace) return;
+    const size_t nr = static_cast<size_t>(value.rows());
+    const size_t nc = static_cast<size_t>(value.cols());
+    if (key == "L_approx") {
+      if (nr != nc || nr > n || (rank && nr > rank)) { rejected = true; return; }
+      detail[7] = static_cast<double>(nr);
+      if (rank)
+        for (size_t i = 0; i < nr; ++i)
+          for (size_t j = 0; j < nc; ++j)
+            detail[pathfinder_trace_scalars+2*n+i*rank+j] = value(i,j);
+    } else if (key == "Qk" && rank) {
+      // Dense mode uses a native empty Q matrix. Leave its storage missing.
+      if (nr == 0 && nc == 0) return;
+      if (nr != n || nc > rank) { rejected = true; return; }
+      const size_t start = pathfinder_trace_scalars + 2*n + rank*rank;
+      for (size_t i = 0; i < nr; ++i)
+        for (size_t j = 0; j < nc; ++j)
+          detail[start+i*rank+j] = value(i,j);
+    }
+  }
   void finish(bool allow_missing_path = false) const {
     // In a successful multipath run Stan may skip failed paths. Only complete
     // records were published; never manufacture records for a missing path.
-    if (options.history && (rejected || (!allow_missing_path && (active || records == 0))))
+    if ((options.history || options.trace) &&
+        (rejected || (!allow_missing_path && (active || records == 0))))
       throw std::runtime_error("Incomplete or rejected Pathfinder history");
   }
 };
