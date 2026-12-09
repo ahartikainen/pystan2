@@ -67,7 +67,9 @@ class PartialStream:
                 np.where(
                     np.arange(self.num_rows) < self.warmup_rows,
                     "warmup",
-                    "approximation"
+                    "proposal"
+                    if self.method == "pathfinder_proposals"
+                    else "approximation"
                     if self.method in {"advi_meanfield", "advi_fullrank", "laplace", "pathfinder"}
                     else "sampling",
                 ),
@@ -106,6 +108,7 @@ class PartialInference:
                     "advi_fullrank",
                     "laplace",
                     "pathfinder",
+                    "pathfinder_proposals",
                 }:
                     raise ValueError("Invalid draw method")
                 if type(warmup) is not int or warmup < 0:
@@ -181,6 +184,11 @@ class PartialInference:
         }
 
     @property
+    def proposals(self):
+        """Raw Pathfinder proposal streams, not posterior approximations."""
+        return {i: s for i, s in self.draws.items() if s.method == "pathfinder_proposals"}
+
+    @property
     def histories(self):
         """Mapping of (method, run ID) to published diagnostic streams."""
         return {(s.method, s.run_id): s for s in self.streams if s.kind == "history"}
@@ -192,7 +200,13 @@ class PartialInference:
         tree = xr.DataTree(xr.Dataset(attrs={"partial_inference": 1, "state": self.state}))
         for i, stream in enumerate(self.streams, 1):
             if stream.kind == "draws":
-                prefix = "chain" if stream.run_id in self.chains else "approximation"
+                prefix = (
+                    "chain"
+                    if stream.run_id in self.chains
+                    else "proposals"
+                    if stream.method == "pathfinder_proposals"
+                    else "approximation"
+                )
                 name = f"{prefix}_{stream.run_id}"
             else:
                 name = f"history_{i}"

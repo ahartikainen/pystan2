@@ -28,7 +28,11 @@ def _dataset(values, coords, dims, sample_coords=None, aliases=None):
         if isinstance(named, str):
             named = (named,)
         axes = tuple(named if named is not None else (f"{name}_dim_{i}" for i in range(ndim)))
-        if len(axes) != ndim or len(set(axes)) != len(axes) or set(axes) & _RESERVED:
+        if (
+            len(axes) != ndim
+            or len(set(axes)) != len(axes)
+            or set(axes) & (_RESERVED | sample_coords.keys())
+        ):
             raise ValueError(f"Invalid parameter dimensions for {name}: {axes}")
         for axis, length in zip(axes, value.shape[len(sample_coords) :], strict=True):
             coordinate = np.asarray(coords.get(axis, np.arange(length)))
@@ -142,6 +146,8 @@ def history_dataset(fit, *, coords=None, dims=None):
                 "description": "Native Pathfinder records; missing fields are NaN. Gradients and positions are as emitted by Stan, not necessarily the accepted current state."
             },
         )
+        if getattr(fit, "_history_multi", False):
+            ds = ds.assign_coords(path=("record", raw[:, -1].astype(np.int64)))
     elif fit.method == "laplace":
         names = list(fit.history_parameter_names)
         n = len(names)
@@ -177,6 +183,13 @@ def draw_tree(fit, *, coords=None, dims=None, save_warmup=True, **kwargs):
     pred_coords = kwargs.pop("pred_coords", None) or {}
     pred_dims = kwargs.pop("pred_dims", None) or {}
     options = {"log_likelihood": False, **getattr(fit, "_group_options", {}), **kwargs}
+    raw_proposals = getattr(fit, "is_raw_proposals", False)
+    if raw_proposals and any(
+        options.get(k) for k in ("posterior_predictive", "predictions", "log_likelihood")
+    ):
+        raise ValueError(
+            "Raw Pathfinder proposals are not posterior samples; resample with PSIS for inference groups"
+        )
     groups = fit._groups(save_warmup=save_warmup, **options)
     ll = options.get("log_likelihood")
     aliases = ll if isinstance(ll, dict) else {}
@@ -196,7 +209,9 @@ def draw_tree(fit, *, coords=None, dims=None, save_warmup=True, **kwargs):
                 values = {k: v[0, 0] for k, v in values.items()}
             elif approximate:
                 values = {k: v.reshape((chains * draws, *v.shape[2:])) for k, v in values.items()}
-                sample_coords = {"sample": np.arange(chains * draws)}
+                sample_coords = {
+                    "proposal" if raw_proposals else "sample": np.arange(chains * draws)
+                }
             else:
                 sample_coords = {
                     "chain": np.asarray(fit.chain_ids),
@@ -207,6 +222,8 @@ def draw_tree(fit, *, coords=None, dims=None, save_warmup=True, **kwargs):
             key = fit._primary_group
         if name == "sample_stats" and fit._primary_group == "fixed_param":
             key = "sample_stats_fixed_param"
+        elif name == "sample_stats" and raw_proposals:
+            key = "pathfinder_proposal_stats"
         is_prediction = name in {"predictions", "predictions_constant_data", "warmup_predictions"}
         result[key] = _dataset(
             values,
@@ -220,7 +237,11 @@ def draw_tree(fit, *, coords=None, dims=None, save_warmup=True, **kwargs):
         if point:
             sc = {}
         elif approximate:
-            sc = {"sample": np.arange(fit.chains * fit.num_draws_sampling)}
+            sc = {
+                "proposal" if raw_proposals else "sample": np.arange(
+                    fit.chains * fit.num_draws_sampling
+                )
+            }
         else:
             sc = {
                 "chain": np.asarray(fit.chain_ids),
@@ -261,7 +282,12 @@ def draw_tree(fit, *, coords=None, dims=None, save_warmup=True, **kwargs):
         result["profiling"] = profile
     for ds in result.values():
         ds.attrs.update(_attrs(fit))
-    if fit.method == "sample" or fit.method in _APPROXIMATE:
+    if raw_proposals:
+        for group in (fit._primary_group, "pathfinder_proposal_stats"):
+            ds = result[group]
+            ds.attrs.pop("sample_dims", None)
+            ds.attrs["description"] = "Unresampled Pathfinder proposals; not posterior samples"
+    if not raw_proposals and (fit.method == "sample" or fit.method in _APPROXIMATE):
         sampled = [
             name
             for name in getattr(fit, "_parameter_names", ())

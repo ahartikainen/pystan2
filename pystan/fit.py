@@ -524,6 +524,8 @@ class StanFit(Result):
 
     def get_posterior_mean(self):
         """Per-chain means in flatnames order (including lp__ when present)."""
+        if getattr(self, "is_raw_proposals", False):
+            raise ValueError("Raw Pathfinder proposals do not define a posterior mean")
         columns = [self._layout.lookup[name] for name in self._legacy_cols]
         return self.draws()[:, :, columns].mean(axis=0).T
 
@@ -1045,9 +1047,44 @@ class StanLaplace(StanFit):
 
 
 class StanPathfinder(StanFit):
-    """Approximate draws from one path or native multi-path PSIS resampling."""
+    """Single-path draws, native multi-path PSIS, or raw multipath proposals."""
 
     _history_group = "pathfinder_history"
+
+    @property
+    def is_raw_proposals(self):
+        """Whether these are unresampled proposals from multiple paths."""
+        settings = getattr(self, "_inference_settings", {})
+        return settings.get("num_paths", 1) > 1 and not settings.get("psis_resample", False)
+
+    @property
+    def _primary_group(self):
+        return "pathfinder_proposals" if self.is_raw_proposals else "posterior"
+
+    @property
+    def draw_path_ids(self):
+        """Path ID for every returned row (including PSIS duplicates)."""
+        return self.method_variables()["path__"][:, 0].astype(np.int64)
+
+    def history_for_path(self, path):
+        """Return the captured history for one path, in its original order."""
+        history = self.history
+        if history is None:
+            raise ValueError("No Pathfinder history was captured")
+        if "path" not in history.coords:
+            if path != 1:
+                raise KeyError(path)
+            return history
+        indices = np.flatnonzero(history.path.values == path)
+        if not len(indices):
+            raise KeyError(path)
+        return history.isel(record=indices)
+
+    @property
+    def log_importance_ratio(self):
+        """Per-row target minus path-specific proposal log density (not normalized weights)."""
+        columns = self.method_variables()
+        return (columns["lp__"] - columns["lp_approx__"])[:, 0]
 
     @property
     def history_parameter_names(self):
@@ -1058,7 +1095,9 @@ class StanPathfinder(StanFit):
         from ._history import pathfinder_columns
 
         return (
-            pathfinder_columns(len(self.history_parameter_names))
+            pathfinder_columns(
+                len(self.history_parameter_names), multi=getattr(self, "_history_multi", False)
+            )
             if self.history_parameter_names
             else ()
         )

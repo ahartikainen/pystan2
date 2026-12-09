@@ -60,6 +60,10 @@ def summarize(fit, pars=None, probs=None, *, diagnostics="auto"):
     backend is available; these need not equal historical PyStan 2 estimates.
     No MCMC convergence statistics are computed for non-MCMC results.
     """
+    if getattr(fit, "is_raw_proposals", False):
+        raise ValueError(
+            "Raw Pathfinder proposals are not posterior samples; inspect them with to_xarray()"
+        )
     probs = np.asarray(_DEFAULT_PROBS if probs is None else probs, dtype=float)
     if probs.ndim != 1 or not np.isfinite(probs).all() or np.any((probs < 0) | (probs > 1)):
         raise ValueError("probs must be a one-dimensional sequence in [0, 1]")

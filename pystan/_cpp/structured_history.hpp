@@ -19,11 +19,13 @@ struct PathfinderDiagnostics : stan::callbacks::structured_writer {
   using stan::callbacks::structured_writer::write;
   const ps_options& options;
   size_t n;
+  uint32_t path_id; // zero denotes the original single-path row schema
   std::vector<double> row;
   bool active = false, rejected = false;
   size_t records = 0;
-  PathfinderDiagnostics(const ps_options& o, size_t count) : options(o), n(count) {
-    if (o.history) row.resize(pathfinder_history_width(n));
+  PathfinderDiagnostics(const ps_options& o, size_t count, uint32_t path = 0)
+      : options(o), n(count), path_id(path) {
+    if (o.history) row.resize(path_id ? multipath_history_width(n) : pathfinder_history_width(n));
   }
   void begin_record() override {} // outer JSON object
   void begin_record(const std::string&) override {
@@ -31,6 +33,7 @@ struct PathfinderDiagnostics : stan::callbacks::structured_writer {
     if (active) rejected = true;
     active = true;
     std::fill(row.begin(), row.end(), std::numeric_limits<double>::quiet_NaN());
+    if (path_id) row.back() = static_cast<double>(path_id);
   }
   void end_record() override {
     if (!active) return;
@@ -67,8 +70,10 @@ struct PathfinderDiagnostics : stan::callbacks::structured_writer {
     if (static_cast<size_t>(value.size()) != n) { rejected = true; return; }
     std::copy_n(value.data(), n, row.data()+pathfinder_scalars+block*n);
   }
-  void finish() const {
-    if (options.history && (rejected || active || records == 0))
+  void finish(bool allow_missing_path = false) const {
+    // In a successful multipath run Stan may skip failed paths. Only complete
+    // records were published; never manufacture records for a missing path.
+    if (options.history && (rejected || (!allow_missing_path && (active || records == 0))))
       throw std::runtime_error("Incomplete or rejected Pathfinder history");
   }
 };

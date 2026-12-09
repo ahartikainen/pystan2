@@ -154,3 +154,19 @@ def test_partial_variable_shapes():
     np.testing.assert_array_equal(actual[:, 1, 0], batch.values[:, 3])
     np.testing.assert_array_equal(actual[:, 0, 1], batch.values[:, 4])
     assert not actual.flags.writeable
+
+
+def test_complete_path_counts_chunked(monkeypatch):
+    from pystan import _progress
+    from pystan._history import complete_path_counts
+
+    monkeypatch.setattr(_progress, "batch_rows", lambda width: 3)
+    assert complete_path_counts(np.array([2.0, 1.0, 3.0, 1.0, 3.0, 2.0]), 3, 2)
+    for invalid in (
+        [2.0, 1.0, 3.0, 1.0, 3.0, 3.0],
+        [2.0, 1.0, 3.0, 1.0, 3.0, np.nan],
+        [2.0, 1.0, 3.0, 1.0, 3.0, 2.5],
+        [2.0, 1.0, 3.0, 1.0, 3.0, 4.0],
+    ):
+        assert not complete_path_counts(np.array(invalid), 3, 2)
+    assert not complete_path_counts(np.ones(3), 3, 2)

@@ -11,6 +11,12 @@ inline size_t pathfinder_history_width(size_t n) {
     throw std::overflow_error("Pathfinder history width overflow");
   return pathfinder_scalars + 4*n;
 }
+inline size_t multipath_history_width(size_t n) {
+  const auto width = pathfinder_history_width(n);
+  if (width == std::numeric_limits<size_t>::max())
+    throw std::overflow_error("Multipath history width overflow");
+  return width + 1;
+}
 inline size_t laplace_history_width(size_t n) {
   const auto max = std::numeric_limits<size_t>::max();
   if (n == max || n+1 > max / (n+1))

@@ -45,6 +45,15 @@ extern "C" int ps_run(void*, const char*, const ps_options* o, double* out, size
     } else if (o->algorithm == 7) {
       double row[] = {-1.25, 2.0, -0.5, -4.0};
       if (o->history(o->history_arg, row, 4)) return 1;
+    } else if (o->algorithm == 10) {
+      const double nan = std::numeric_limits<double>::quiet_NaN();
+      for (int iter = 0; iter < 2; ++iter) {
+        for (int path = o->num_paths; path >= 1; --path) {
+          double row[] = {static_cast<double>(iter), 1, 1, 1, 0.125, 1, 2.0, -0.5, 1.0, 0.25, static_cast<double>(path)};
+          if (!iter) for (int j = 1; j < 6; ++j) row[j] = nan;
+          if (o->history(o->history_arg, row, 11)) return 1;
+        }
+      }
     } else if (o->algorithm == 8) {
       const double nan = std::numeric_limits<double>::quiet_NaN();
       double initial[] = {0, nan, nan, nan, nan, nan, 2.0, -0.5, nan, nan};
@@ -74,7 +83,13 @@ extern "C" int ps_run(void*, const char*, const ps_options* o, double* out, size
     if (progress) progress(progress_arg, 0, r+1);
     for (size_t c = 0; c < cols; ++c)
       out[c * stride + r] = 10000 * o->chain + 100 * (selected ? selected[c] : c) + r;
-    if (o->algorithm == 10 && !selected) out[2 * stride + r] = 1 + r % o->num_paths;
+    if (o->algorithm == 10 && !selected) {
+      out[2 * stride + r] = 1 + r % o->num_paths;
+      if (!o->calculate_lp && r / o->num_paths >= static_cast<size_t>(o->elbo_samples))
+        out[stride + r] = std::numeric_limits<double>::quiet_NaN();
+      // Deliberately corrupt one path ID to test rejection of incomplete allocations.
+      if (o->seed == 992 && !o->psis_resample) out[2 * stride + r] = 1;
+    }
     if (o->algorithm == 9 && !selected) out[3 * stride + r] = o->int_time;
     if (progress) progress(progress_arg, 1, r+1);
     if (o->seed == 991) std::this_thread::sleep_for(std::chrono::milliseconds(35));

@@ -394,6 +394,8 @@ def _load_other(tables, *, data, model_code, parameter_names):
                 psis_resample=resampled,
                 num_multi_draws=expected if resampled else None,
             )
+            if "calculate_lp" in config:
+                settings["calculate_lp"] = _flag(config, "calculate_lp")
         else:
             cls, internal = StanGeneratedQuantities, "generate_quantities"
         if method == "generate_quantities":
@@ -572,6 +574,8 @@ def _write_other(fit, stream, c):
             resampled = bool(settings.get("psis_resample", False))
             proposals = settings.get("num_draws", len(rows))
             config.update(num_paths=paths, psis_resample=int(resampled), num_draws=proposals)
+            if "calculate_lp" in settings:
+                config["calculate_lp"] = int(settings["calculate_lp"])
             if resampled:
                 config["num_psis_draws"] = len(rows)
             elif paths * proposals != len(rows):

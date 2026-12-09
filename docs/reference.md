@@ -459,10 +459,11 @@ separates the initial variational-mean row from approximate posterior draws.
 and the placeholder is omitted from ArviZ sample statistics. Laplace uses
 Stan's native approximation around an unconstrained mode (matching Jacobian
 settings); the mode must be a suitable maximum with negative-definite Hessian.
-Pathfinder supports single-path draws or native multi-path PSIS resampling. These
-approximate fits use `StanFit` with an `inference_method` attribute in the
-DataTree posterior group. They are not independent MCMC chains; do not apply
-MCMC convergence diagnostics to them as if they were.
+Pathfinder supports single-path draws, native multi-path PSIS resampling, or
+raw multipath proposals. Resampled approximate fits use a DataTree posterior
+group with an `inference_method` attribute. Raw proposals instead use
+`pathfinder_proposals` and `pathfinder_proposal_stats`. They are not posterior
+samples. Neither representation consists of independent MCMC chains.
 
 Generated quantities can be recalculated from existing in-memory fit or mode
 objects, including with another model having matching parameter names/shapes.
@@ -552,7 +553,7 @@ compiler and Stan version, and is not included in default Windows CI. No
 MinGW integration is enabled in the main build. The nutpie helper has not
 been tested with real nutpie in this environment.
 
-Other current limitations: per-path histories and unresampled multi-path Pathfinder, direct native
+Other current limitations: direct native
 CmdStan diagnostic file output, full reverse-AD/NUTS internal profiling, complex
 and tuple output, model-level standalone function export, and unsupported
 legacy options. Sampling uses current Stan algorithms, so results need not
@@ -1255,7 +1256,7 @@ in this numerical history. Laplace stores the already computed unconstrained mod
 log density, gradient and dense Hessian without recomputing derivatives; capture
 is opt-in and costs O(d^2) additional storage. Neither history is a checkpoint.
 
-Pass `on_history=callback` to optimize, vi, single-path pathfinder or laplace_sample
+Pass `on_history=callback` to optimize, vi, pathfinder or laplace_sample
 to receive complete, immutable numerical batches on the calling thread. This automatically enables
 capture; `start` and `stop` are row offsets, not iteration numbers. The final
 batch is delivered before returning the fit. Do not retain every copied batch
@@ -1457,13 +1458,13 @@ the parameter block, supply `parameter_names=[...]` explicitly before using
 it as an initialization source.
 
 The supported numerical CSV schemas also cover optimization (including saved
-iterations), ADVI (center row and draws), Laplace, single-path and PSIS-resampled multi-path
-Pathfinder and generated quantities. An optimizer CSV with no termination
+iterations), ADVI (center row and draws), Laplace, single-path and multipath
+Pathfinder (resampled or raw) and generated quantities. An optimizer CSV with no termination
 code has `converged is None`. Independent approximation runs are imported
 separately, not combined as MCMC chains. Legacy `sample_file` writes after
 inference, with `_CHAIN_ID` inserted before the extension for multiple chains;
-existing files are never overwritten. Raw diagnostic files, appending, unresampled multipath
-output and arbitrary CmdStan CSV variants are not supported. CSV is not
+existing files are never overwritten. Raw diagnostic files, appending and arbitrary
+CmdStan CSV variants are not supported. CSV is not
 a lossless fit archive: use NetCDF/Zarr for full histories, labels, tuning and
 provenance. Actual CmdStanPy NUTS interchange is covered by the opt-in independent CI tests; other method-specific interchange remains unverified.
 
@@ -1523,7 +1524,7 @@ numerical equivalence of different compiler builds.
 limits.
 
 Remaining work includes complete optimizer gradient/line-search histories,
-ADVI variational states, Pathfinder ELBO/internal matrices and per-path histories,
+ADVI variational states, Pathfinder ELBO/internal matrices,
 serializable checkpoints and extensible native budgets, complete out-of-core
 intermediate storage, complete CSV/API compatibility, and cross-platform
 numerical and performance validation.
@@ -1775,7 +1776,47 @@ resampled row count. The latter defaults to `num_draws`. Stan handles the PSIS
 calculation; no optional Python statistical package is needed. The output is a
 sample-dimensional approximation, not independent MCMC chains. Resampling
 can duplicate proposals; the row count is not an effective sample size.
-Multi-path currently uses one shared initialization specification, requires
-`calculate_lp=True`, and does not expose per-path numerical histories or
-unresampled output. Native tests are provided; do not infer numerical correctness
-from the synthetic bridge tests alone.
+Multi-path currently uses one shared initialization specification. PSIS requires
+`calculate_lp=True`. Set `save_history=True` or `history_path` to capture a
+separate diagnostic sequence per path. History rows have the `path__` scalar
+column and a `path` coordinate on `record`; independent paths may interleave.
+`history_for_path(2)` selects only path 2, and the notebook trace uses a separate
+line per path. History storage reserves `(max_lbfgs_iters + 2) * num_paths` rows
+when memory mapped. Missing native diagnostic fields remain NaN. A path that
+fails before publishing a record has no history rows; a path need not occur in
+the resampled output merely because it has history.
+
+```python
+raw = model.pathfinder(
+    data,
+    num_paths=4,
+    num_draws=500,
+    num_elbo_draws=25,
+    psis_resample=False,
+    history_path="path-history.npy",
+    draws_path="proposals.npy",
+    threads=4,
+    seed=42,
+)
+raw.is_raw_proposals  # True
+raw.draw_path_ids  # one ID per returned proposal
+raw.log_importance_ratio  # log p - log q_path; not normalized PSIS weights
+raw.history_for_path(2)
+raw.to_datatree().pathfinder_proposals
+raw.to_datatree().pathfinder_proposal_stats["path"]
+```
+
+Without PSIS, the output has `num_paths * num_draws` rows, grouped by the
+`proposal` dimension rather than `sample`. The order may depend on parallel
+scheduling. Do not pool these proposals as posterior draws. ArviZ conversion,
+posterior summaries, predictive/likelihood group routing and generation of
+posterior quantities from raw proposals are rejected. Numerical access, CSV
+exchange and lossless fit archives remain available. `calculate_lp=False` is
+allowed for raw output; some target log densities will be NaN. `num_multi_draws`
+is only applicable to PSIS. Raw mode currently requires **all paths** to return
+exactly the configured number of draws; if a path fails, a disk allocation
+remains marked incomplete and a `BatchJournal` can recover the published prefix.
+These are alternative native modes, not a simultaneous raw and resampled export
+of the identical proposals. The Stan implementations can use different draw
+streams. Native integration tests are provided; synthetic bridge tests do not
+establish numerical correctness.

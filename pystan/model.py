@@ -1240,23 +1240,21 @@ class StanModel:
         history_columns = (
             layout.columns
             if algorithm <= 4
-            else pathfinder_columns(nparams)
-            if algorithm == 8
+            else pathfinder_columns(nparams, multi=algorithm == 10)
+            if algorithm in {8, 10}
             else laplace_columns(nparams)
             if algorithm == 7
             else ("iteration", "elapsed_seconds", "elbo")
         )
         history_buffer = history_marker = None
         if history_path is not None:
-            if algorithm == 10:
-                raise NotImplementedError("Multipath Pathfinder history is not yet exposed")
             capacity = (
                 settings["samples"] + 1
                 if algorithm <= 4
                 else settings["iterations"] // settings["eval_elbo"]
                 if algorithm in {5, 6}
-                else settings["iterations"] + 2
-                if algorithm == 8
+                else (settings["iterations"] + 2) * settings.get("num_paths", 1)
+                if algorithm in {8, 10}
                 else 1
             )
             history_buffer, history_marker = allocate_history(
@@ -1276,7 +1274,7 @@ class StanModel:
             6: "advi_fullrank",
             7: "laplace",
             8: "pathfinder",
-            10: "pathfinder",
+            10: "pathfinder" if settings.get("psis_resample", True) else "pathfinder_proposals",
         }.get(algorithm)
         center_rows = int(algorithm in {5, 6})
         last_metrics = {}
@@ -1295,8 +1293,10 @@ class StanModel:
                     last_metrics = {"history_rows": stop, "lp": float(batch[-1, 0])}
                 elif algorithm in {5, 6}:
                     last_metrics = {"iteration": int(batch[-1, 0]), "elbo": float(batch[-1, 2])}
-                elif algorithm == 8:
+                elif algorithm in {8, 10}:
                     last_metrics = {"iteration": int(batch[-1, 0]), "history_rows": stop}
+                    if algorithm == 10:
+                        last_metrics["path"] = int(batch[-1, -1])
                 if on_history is not None:
                     batch.setflags(write=False)
                     on_history(HistoryBatch(1, service, offset, stop, history_columns, batch))
@@ -1498,7 +1498,7 @@ class StanModel:
             else OrderedDict(par=result.stan_variables(), value=result.lp)
         )
 
-    def _service_fit(self, result, method, *, drop_first=False):
+    def _service_fit(self, result, method, *, drop_first=False, history_multi=False):
         raw, layout, metadata, data, seed, messages, history, marker = result
         result_type = (
             StanVariational
@@ -1528,6 +1528,8 @@ class StanModel:
                 from ._history import parameter_names
 
                 fit._history_param_names = parameter_names(metadata, nparams)
+            if history_multi:
+                fit._history_multi = True
             fit._set_history(history)
         from ._stream import complete_draws
 
@@ -1774,23 +1776,19 @@ class StanModel:
         """Native Pathfinder; multiple paths use Stan's own PSIS resampling.
 
         ``num_draws`` counts proposals per path. ``num_multi_draws`` counts
-        returned resampled draws (defaults to num_draws). Multi-path runs
-        currently support a common initialization and no per-path histories.
+        returned resampled draws (defaults to num_draws). Set
+        ``psis_resample=False`` for raw proposals, not posterior samples.
+        All paths must succeed in raw mode. Histories have a path coordinate
+        in multipath runs. A common initialization context is used.
         """
         num_paths = _int(num_paths, "num_paths", 1)
         multi = num_paths > 1
         if not isinstance(psis_resample, (bool, np.bool_)):
             raise ValueError("psis_resample must be boolean")
-        if multi and (not calculate_lp or not psis_resample):
-            raise NotImplementedError(
-                "Multi-path currently requires calculate_lp and PSIS resampling"
-            )
-        if multi and (save_history or on_history is not None or history_path is not None):
-            raise NotImplementedError(
-                "Per-path histories are not yet exposed for multi-path Pathfinder"
-            )
-        if not multi and num_multi_draws is not None:
-            raise ValueError("num_multi_draws requires multiple paths")
+        if multi and psis_resample and not calculate_lp:
+            raise ValueError("PSIS resampling requires calculate_lp=True")
+        if num_multi_draws is not None and (not multi or not psis_resample):
+            raise ValueError("num_multi_draws requires multiple paths with PSIS resampling")
         options = _optimizer_options(
             history_size, init_alpha, tol_obj, tol_rel_obj, tol_grad, tol_rel_grad, tol_param
         )
@@ -1800,6 +1798,8 @@ class StanModel:
         )
         if multi and num_paths * draws > 2**31 - 1:
             raise ValueError("Total Pathfinder proposals exceed the supported int range")
+        if multi and not psis_resample:
+            returned = num_paths * draws
         result = self._single_service(
             data,
             seed,
@@ -1812,7 +1812,15 @@ class StanModel:
                 "iterations": _int(max_lbfgs_iters, "max_lbfgs_iters", 1),
                 "elbo_samples": _int(num_elbo_draws, "num_elbo_draws", 1, draws),
                 "calculate_lp": int(bool(calculate_lp)),
-                **({"num_paths": num_paths, "path_draws": draws} if multi else {}),
+                **(
+                    {
+                        "num_paths": num_paths,
+                        "path_draws": draws,
+                        "psis_resample": int(psis_resample),
+                    }
+                    if multi
+                    else {}
+                ),
             },
             threads=threads,
             init_radius=init_radius,
@@ -1824,13 +1832,18 @@ class StanModel:
             draws_path=draws_path,
             on_history=on_history,
         )
-        fit = self._service_fit(result, "pathfinder")
+        if multi and not psis_resample:
+            from ._history import complete_path_counts
+
+            if not complete_path_counts(result[0][:, 0, 2], num_paths, draws):
+                raise RuntimeError("Incomplete or invalid raw Pathfinder path counts")
+        fit = self._service_fit(result, "pathfinder", history_multi=multi)
         fit._inference_settings = {
             **options,
             "num_paths": num_paths,
             "num_draws": draws,
-            "num_multi_draws": returned if multi else None,
-            "psis_resample": multi,
+            "num_multi_draws": returned if multi and psis_resample else None,
+            "psis_resample": bool(multi and psis_resample),
             "num_elbo_draws": num_elbo_draws,
             "max_lbfgs_iters": max_lbfgs_iters,
             "calculate_lp": bool(calculate_lp),
@@ -1845,6 +1858,10 @@ class StanModel:
             from ._csv import load_csv
 
             previous_fit = load_csv(previous_fit, data=data)
+        if getattr(previous_fit, "is_raw_proposals", False):
+            raise ValueError(
+                "Generated quantities require a posterior approximation, not raw Pathfinder proposals"
+            )
         input_data = _json_mapping(previous_fit.data if data is None else data)
         seed = _seed(seed)
         bound = self.bind(input_data, seed=seed)

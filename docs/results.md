@@ -18,7 +18,8 @@ explicitly requested; thinning reduces `D`.
 | NUTS | `StanMCMC` | `posterior` | `(chain, draw, P...)` |
 | Optimize | `StanOptimization` | `optimum` | `(P...)` |
 | ADVI | `StanVariational` | `posterior` | `(sample, P...)` |
-| Pathfinder | `StanPathfinder` | `posterior` | `(sample, P...)` |
+| Pathfinder (single or PSIS) | `StanPathfinder` | `posterior` | `(sample, P...)` |
+| Pathfinder (raw multipath) | `StanPathfinder` | `pathfinder_proposals` | `(proposal, P...)` |
 | Laplace | `StanLaplace` | `posterior` | `(sample, P...)` |
 | Fixed parameter | `StanFixedParam` | `fixed_param` | `(chain, draw, P...)` |
 | Standalone GQ | `StanGeneratedQuantities` | `generated_quantities` | Inherits the source sampling axes, or point shape |

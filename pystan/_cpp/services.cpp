@@ -347,7 +347,11 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
       if (optimizer_history) {
         if (!writer.count) throw std::runtime_error("Missing optimizer history and final point");
         if (progress) progress(progress_arg, 1, 1);
-      } else if (writer.count != rows) throw std::runtime_error("Unexpected number of saved draws");
+      } else if (writer.count != rows) {
+        if (o->algorithm == 10 && !o->psis_resample)
+          throw std::runtime_error("Incomplete raw Pathfinder proposals; at least one path failed. Recover published rows from the batch journal.");
+        throw std::runtime_error("Unexpected number of saved draws");
+      }
       if (o->initial && o->initial->seen) {
         // Transform only declared parameters after the service has finished;
         // use an independent RNG and never touch the service's RNG state.

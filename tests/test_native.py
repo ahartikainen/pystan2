@@ -968,3 +968,62 @@ def test_native_partial_session_cancel(models, tmp_path):
     for stream in recovered.chains.values():
         assert stream.num_warmup == 40
         assert stream.num_rows == 45
+
+
+@pytest.mark.parametrize("resample", [True, False])
+def test_native_multipath_histories_and_proposals(models, tmp_path, resample):
+    model, _ = models
+    data = {"N": 3, "y": [1.0, 1.0, 1.0]}
+    kwargs = dict(
+        num_paths=3,
+        num_draws=80,
+        num_elbo_draws=10,
+        max_lbfgs_iters=100,
+        psis_resample=resample,
+        num_multi_draws=100 if resample else None,
+        seed=765,
+        threads=1,
+    )
+    plain = model.pathfinder(data, **kwargs)
+    fit = model.pathfinder(data, history_path=tmp_path / "history.npy", **kwargs)
+
+    # Serial native work should generate identical numerical rows, but allow
+    # the asynchronous writer to vary row order across independent paths.
+    def sorted_rows(values):
+        matrix = values[:, 0, :]
+        return matrix[np.lexsort(matrix.T)]
+
+    np.testing.assert_array_equal(sorted_rows(fit.draws()), sorted_rows(plain.draws()))
+    assert set(fit.history.path.values) == {1, 2, 3}
+    for path in range(1, 4):
+        assert fit.history_for_path(path).iteration.values[0] == 0
+    assert fit.is_raw_proposals is (not resample)
+    if not resample:
+        np.testing.assert_array_equal(np.unique(fit.draw_path_ids, return_counts=True)[1], [80] * 3)
+        assert np.isfinite(fit.log_importance_ratio).all()
+        assert "posterior" not in fit.to_datatree().children
+    from pystan import open_history
+
+    np.testing.assert_array_equal(open_history(tmp_path / "history.npy").values, fit.history_array)
+
+
+def test_native_parallel_raw_pathfinder_without_target_density(models):
+    model, _ = models
+    data = {"N": 3, "y": [1.0, 1.0, 1.0]}
+    fit = model.pathfinder(
+        data,
+        num_paths=3,
+        num_draws=40,
+        num_elbo_draws=10,
+        max_lbfgs_iters=100,
+        psis_resample=False,
+        calculate_lp=False,
+        save_history=True,
+        seed=765,
+        threads=2,
+    )
+    assert fit.draws().shape == (120, 1, 7)
+    np.testing.assert_array_equal(np.unique(fit.draw_path_ids, return_counts=True)[1], [40] * 3)
+    assert set(fit.history.path.values) == {1, 2, 3}
+    assert np.isnan(fit.log_importance_ratio).any()
+    assert np.isfinite(fit.stan_variable("mu")).all()

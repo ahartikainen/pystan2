@@ -12,7 +12,7 @@
 #endif
 
 // No C++ ownership, STL objects, exceptions, or Python objects cross this ABI.
-#define PS_ABI_VERSION 15
+#define PS_ABI_VERSION 16
 // Optional per-chain profiling; owned by the caller for the duration of ps_run.
 struct ps_profile {
   double construction_seconds, service_seconds, initialization_seconds, warmup_seconds,
@@ -54,11 +54,12 @@ struct ps_options {
   void* boundary_arg;
   ps_initial* initial; // optional actual accepted initialization
   double int_time; // static HMC nominal integration time
-  int32_t num_paths, path_draws; // multi-path Pathfinder; samples is resampled row count
+  int32_t num_paths, path_draws; // multi-path Pathfinder; samples is output capacity
+  int32_t psis_resample; // 0 raw proposals, 1 native PSIS
 };
 // 0 = NUTS, 1 = fixed parameter, 2 = LBFGS, 3 = BFGS, 4 = Newton,
 // 5 = meanfield, 6 = fullrank, 7 = Laplace, 8 = single-path Pathfinder,
-// 9 = static HMC, 10 = multi-path Pathfinder with PSIS.
+// 9 = static HMC, 10 = multi-path Pathfinder (optional PSIS).
 using ps_cancel_fn = int (*)(void*);
 // kind 0: iteration started; kind 1: complete draw row published.
 using ps_progress_fn = void (*)(void*, int, size_t);

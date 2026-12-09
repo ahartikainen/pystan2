@@ -135,6 +135,17 @@ class _Job:
             with self._lock:
                 self._missing = True
             return
+        if self.method == "pathfinder" and "path__" in batch.columns:
+            # Keep a bounded tail per actual path, not a single interleaved trace.
+            path_column = batch.columns.index("path__")
+            iteration_column = batch.columns.index("iteration")
+            with self._lock:
+                for path in np.unique(batch.values[:, path_column]):
+                    rows = batch.values[batch.values[:, path_column] == path][-self.trace_points :]
+                    self._tails[int(path)].extend(
+                        (int(row[iteration_column]), float(row[column])) for row in rows
+                    )
+            return
         rows = batch.values[-self.trace_points :]
         if self.method in {"variational", "pathfinder"}:
             indices = rows[:, batch.columns.index("iteration")].astype(np.int64)
@@ -196,7 +207,7 @@ def _trace_html(name, tails, missing, *, method="sample"):
         else "saved posterior rows"
     )
     axis = "Iteration" if is_history else "Saved draw"
-    label = "Run" if is_history else "Chain"
+    label = "Path" if method == "pathfinder" else "Run" if is_history else "Chain"
     if missing:
         return f"<p>Column {escape(name)} is not present in the saved output.</p>"
     finite = [(i, v) for points in tails.values() for i, v in points if np.isfinite(v)]

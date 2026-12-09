@@ -33,6 +33,7 @@ _FIELDS = (
     "variational_mean",
     "_source_method",
     "_history_param_names",
+    "_history_multi",
 )
 
 

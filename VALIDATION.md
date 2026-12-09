@@ -779,3 +779,40 @@ CMake/Ninja still build the Python extension.
   dynamically extensible iteration budgets, rejected optimizer line searches,
   ADVI distribution state trajectories, unresampled multipath proposals and
   multipath per-path histories remain separate native development work.
+
+## Multipath Pathfinder proposals and histories (2026-12-09)
+
+- Private native model-library ABI is now **16**. Rebuild the pybind11 bridge
+  and model libraries; the common source hashes invalidate old cache entries.
+  The archive schema remains 3, with optional multipath history metadata;
+  older archives still load in the new reader.
+- Stan 2.40's multipath service supports both native PSIS resampling and a
+  non-resampling branch, and accepts independent structured diagnostic writers
+  for the paths. The implementation uses these callbacks, not a second run of
+  Pathfinder. The single-path numerical history schema is unchanged. Multi-path
+  histories append a path ID; incomplete records are not published. Interleaved
+  history batches share the existing locked history sink.
+- Raw proposals are not posterior samples. The raw mode requires exactly the
+  configured draw count from every path. Allocation markers remain incomplete
+  on failures, and journals permit recovery of committed batches. Raw and PSIS
+  are alternative upstream execution modes, not simultaneous exports from a
+  single run. Target log densities may be NaN when calculate_lp is disabled.
+- The C++ pybind11 bridge compiled with GCC and locally available pybind11
+  3.0.1 headers, rather than the pinned 3.1.0. Synthetic plugin tests cover
+  interleaved path histories, disk mappings, proposal counts, missing densities,
+  separate notebook traces, partial journals, numerical CSV and DataTree
+  archive round trips, and rejection of raw proposals by posterior summaries.
+- Full non-native regression before final refinements: **236 passed, 39 skipped,
+  75 native tests deselected** (59.73 s). Final focused storage, bridge,
+  notebook and documentation regression: **106 passed, 10 skipped** (8.44 s).
+  Ruff 0.17.6 lint and formatting passed.
+- The pinned Stan and Stan Math toolchain is unavailable locally. Three new
+  real-Stan cases verify capture/no-capture equivalence, per-path history and
+  disk reopening, raw proposal counts, and parallel raw output without full
+  target density evaluation. These have not yet been executed. Native service
+  compilation, real numerical results, Windows execution and optional disk
+  archive backend testing remain CI requirements.
+- Optimizer rejected line-search instrumentation, ADVI distribution-state
+  trajectories, Pathfinder ELBO and variable-size matrix histories, mutable
+  native algorithm state, dynamic budgets and exact serializable checkpoints
+  remain separate development work.

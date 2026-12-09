@@ -54,10 +54,18 @@ def inference_tree(
         posterior = _unwrap(posterior)
         if not isinstance(posterior, Result):
             raise TypeError("Supply an individual inference result, not a collection")
+        if getattr(posterior, "is_raw_proposals", False):
+            raise ValueError(
+                "Raw Pathfinder proposals are not posterior samples; use to_datatree() for inspection"
+            )
         tree = posterior.to_datatree(**kwargs)
     if prior is not None:
         prior = _unwrap(prior)
-        if not isinstance(prior, StanFit) or prior.method == "generate_quantities":
+        if (
+            not isinstance(prior, StanFit)
+            or prior.method == "generate_quantities"
+            or getattr(prior, "is_raw_proposals", False)
+        ):
             raise TypeError(
                 "Prior must be an explicit draw-producing inference or simulation result"
             )

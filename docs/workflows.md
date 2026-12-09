@@ -211,8 +211,8 @@ print(trace.columns, trace.values.shape)
 ```
 
 `history_path` enables capture even if `save_history=False`. It works with
-LBFGS, BFGS, Newton, meanfield/fullrank ADVI, single-path Pathfinder and
-Laplace. Native callbacks write directly to a C-contiguous float64 memory map;
+LBFGS, BFGS, Newton, meanfield/fullrank ADVI, single- and multi-path
+Pathfinder and Laplace. Native callbacks write directly to a C-contiguous float64 memory map;
 `fit.history_array` is a read-only view over the committed prefix. A history
 allocation reserves the maximum number of rows for the configured iteration
 budget. The adjacent `.json` file records the valid row count and scalar
@@ -235,7 +235,19 @@ calling Python thread. Publication uses copies of committed rows, split into
 batches of approximately 8 MiB or less (an indivisible wider row is the
 exception). Python analysis and serialization may still allocate memory;
 this feature moves native history storage, not every intermediate, to disk.
-Multipath per-path histories and unresampled proposals are not exposed yet.
+Multipath history records include `path__`. Plot or inspect each path separately:
+
+```python
+pf = model.pathfinder(data, num_paths=4, save_history=True, threads=4)
+pf.history_for_path(1).log_det_chol_hk.plot(x="iteration")
+```
+
+Set `psis_resample=False` to return raw proposals instead of a posterior
+approximation. Raw output may also be memory mapped or journaled; use
+`read_partial(path).proposals`, not `.approximations`, to inspect its committed
+rows. All paths must succeed to finalize the raw allocation. See the
+[technical reference](reference.md#static-hmc-and-multi-path-pathfinder) for
+output groups and interpretation.
 
 For independent restarts, use fresh directories, rather than a shared file:
 

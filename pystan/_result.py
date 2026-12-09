@@ -224,14 +224,29 @@ class Result(Mapping):
                 raise ValueError("Invalid ADVI diagnostic iteration coordinates")
         if self.method == "pathfinder":
             iteration = raw[:, 0]
-            if (
-                not len(iteration)
-                or iteration[0] != 0
-                or not np.isfinite(iteration).all()
-                or np.any(iteration != np.floor(iteration))
-                or np.any(np.diff(iteration) < 0)
-            ):
-                raise ValueError("Invalid Pathfinder diagnostic iteration coordinates")
+            if not len(iteration):
+                raise ValueError("Missing Pathfinder diagnostic records")
+            if getattr(self, "_history_multi", False):
+                paths = raw[:, -1]
+                if (
+                    not np.isfinite(paths).all()
+                    or np.any(paths < 1)
+                    or np.any(paths != np.floor(paths))
+                    or np.any(paths > 2**32 - 1)
+                ):
+                    raise ValueError("Invalid Pathfinder history path coordinates")
+                sequences = (iteration[paths == path] for path in np.unique(paths))
+            else:
+                sequences = (iteration,)
+            for sequence in sequences:
+                if (
+                    not len(sequence)
+                    or sequence[0] != 0
+                    or not np.isfinite(sequence).all()
+                    or np.any(sequence != np.floor(sequence))
+                    or np.any(np.diff(sequence) < 0)
+                ):
+                    raise ValueError("Invalid Pathfinder diagnostic iteration coordinates")
         if self.method == "laplace" and len(raw) != 1:
             raise ValueError("Laplace diagnostics require exactly one record")
         raw.setflags(write=False)

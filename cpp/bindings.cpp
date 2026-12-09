@@ -481,6 +481,7 @@ class Library {
     PS_OPTION(tol_obj); PS_OPTION(tol_rel_obj); PS_OPTION(tol_grad);
     PS_OPTION(tol_rel_grad); PS_OPTION(tol_param); PS_OPTION(eta);
     PS_OPTION(int_time); PS_OPTION(num_paths); PS_OPTION(path_draws);
+    o.psis_resample = 1; PS_OPTION(psis_resample);
     o.threads_per_chain = 1; PS_OPTION(threads_per_chain);
     o.save_transformed = 1; PS_OPTION(save_transformed);
     o.save_generated = 1; PS_OPTION(save_generated);
@@ -542,8 +543,8 @@ class Library {
         if (o.iterations < 1 || o.eval_elbo < 1)
           throw py::value_error("ADVI history requires positive iteration and ELBO evaluation limits");
         history.configure(3, static_cast<size_t>(o.iterations / o.eval_elbo));
-      } else if (o.algorithm == 7 || o.algorithm == 8) {
-        if (o.algorithm == 8 && o.iterations < 1)
+      } else if (o.algorithm == 7 || o.algorithm == 8 || o.algorithm == 10) {
+        if ((o.algorithm == 8 || o.algorithm == 10) && o.iterations < 1)
           throw py::value_error("Pathfinder history requires a positive iteration limit");
         // Width is derived from the constructed native model below.
       } else {
@@ -580,6 +581,14 @@ class Library {
       if (save_history && o.algorithm == 8)
         history.configure(ps::pathfinder_history_width(num_params_(m.get())),
                           static_cast<size_t>(o.iterations) + 2);
+      if (save_history && o.algorithm == 10) {
+        const auto limit = static_cast<size_t>(o.iterations) + 2;
+        if (o.num_paths < 2 || static_cast<size_t>(o.num_paths) >
+            std::numeric_limits<size_t>::max() / limit)
+          throw std::invalid_argument("Invalid multipath history capacity");
+        history.configure(ps::multipath_history_width(num_params_(m.get())),
+                          limit * static_cast<size_t>(o.num_paths));
+      }
       if (return_initial) {
         initial_u.resize(num_params_(m.get()));
         initial_c.resize(num_constrained_(m.get(), 0, 0));

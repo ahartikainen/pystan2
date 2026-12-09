@@ -16,7 +16,7 @@ macOS build and benchmark jobs are temporarily disabled.
 | Warmup | Explicit, off by default in `sample` | Legacy `sampling` retains by default | Included in adapter arrays if saved |
 | Optimize | `optimize`, `optimizing` | Same, legacy mapping available | Native result via `optimize` extension |
 | ADVI | `vi`, `variational`, `vb` | Same, legacy `vb` mapping | Native result via `vi` / `variational` extension |
-| Pathfinder / Laplace | Single or multi-path PSIS / native Laplace | Same | Native result extensions |
+| Pathfinder / Laplace | Single path, multi-path PSIS or raw proposals / native Laplace | Same | Native result extensions |
 | Generated quantities | Fit or supported CSV source | Same | Extension accepts adapter or native result |
 | Density / transforms | `bind`, fit operations | Same | Bound-model operations |
 | Model persistence | Source bundle | Source bundle | Source bundle; re-supply data |
@@ -50,7 +50,8 @@ compile, infer, extract or save results.
   inference calls and request cooperative cancellation when cancelled. Native
   compilation cannot be interrupted.
 - Raw diagnostic CSV and CSV append are not implemented. Multi-path Pathfinder
-  supports PSIS-resampled output, not per-path histories or unresampled runs.
+  supports PSIS or unresampled proposals, with optional per-path histories. Raw
+  mode requires all paths to succeed and does not expose an ArviZ posterior.
   Static HMC has native integration-time/energy diagnostics, not NUTS tree depth
   or divergence flags. Legacy `check_hmc_diagnostics` and `verbose` are functional;
   logging is not an exact reproduction of the historical console output.

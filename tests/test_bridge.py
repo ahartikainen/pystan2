@@ -165,8 +165,7 @@ def test_approximation_interfaces(fake_model):
     gq = fake_model.generate_quantities(previous_fit=pathfinder, seed=3)
     assert gq.column_names == ("x",)
     np.testing.assert_array_equal(gq.stan_variable("x"), pathfinder.stan_variable("x"))
-    with pytest.raises(NotImplementedError):
-        fake_model.pathfinder(num_paths=2, save_history=True)
+    assert fake_model.pathfinder(num_paths=2, save_history=True).history.path.size == 4
     with pytest.raises(ValueError, match="Jacobian"):
         fake_model.laplace_sample(mode=result, jacobian=False)
 
@@ -1078,10 +1077,10 @@ def test_multi_pathfinder_bridge(fake_model, tmp_path):
     np.testing.assert_array_equal(restored.draws(), fit.draws())
     assert restored.metadata["settings"]["num_paths"] == 3
     assert restored.metadata["settings"]["num_multi_draws"] == 12
-    with pytest.raises(NotImplementedError, match="requires calculate_lp"):
+    with pytest.raises(ValueError, match="requires calculate_lp"):
         fake_model.pathfinder(num_paths=2, calculate_lp=False)
-    with pytest.raises(NotImplementedError, match="Per-path histories"):
-        fake_model.pathfinder(num_paths=2, save_history=True)
+    with pytest.raises(ValueError, match="requires multiple paths with PSIS"):
+        fake_model.pathfinder(num_paths=2, psis_resample=False, num_multi_draws=10)
 
 
 @pytest.mark.bridge
@@ -1353,3 +1352,96 @@ def test_restart_disk_history_and_draw_directories(fake_model, tmp_path):
         fake_model.vi_restarts(runs=2, history_path=tmp_path / "shared.npy")
     with pytest.raises(ValueError, match="only available"):
         fake_model.optimize_restarts(draws_directory=tmp_path / "not-created")
+
+
+@pytest.mark.bridge
+@pytest.mark.parametrize("resample", [True, False])
+def test_multipath_history_and_proposals(fake_model, tmp_path, resample):
+    from pystan import BatchJournal, load_csv, open_history, read_partial
+    from pystan._result_io import archive_tree, from_archive_tree
+
+    history_path = tmp_path / "history.npy"
+    draw_path = tmp_path / "draws.npy"
+    journal = BatchJournal(tmp_path / "batches")
+    fit = fake_model.pathfinder(
+        num_paths=3,
+        num_draws=4,
+        num_elbo_draws=2,
+        max_lbfgs_iters=10,
+        psis_resample=resample,
+        num_multi_draws=8 if resample else None,
+        history_path=history_path,
+        draws_path=draw_path,
+        on_draws=journal,
+        on_history=journal,
+        seed=23,
+    )
+    assert fit.draws().shape == ((8 if resample else 12), 1, 4)
+    assert fit.is_raw_proposals is (not resample)
+    assert fit.history_columns[-1] == "path__"
+    np.testing.assert_array_equal(fit.history.path, [3, 2, 1, 3, 2, 1])
+    np.testing.assert_array_equal(fit.history.iteration, [0, 0, 0, 1, 1, 1])
+    for path in (1, 2, 3):
+        np.testing.assert_array_equal(fit.history_for_path(path).iteration, [0, 1])
+        np.testing.assert_array_equal(fit.history_for_path(path).path, [path, path])
+    with pytest.raises(KeyError):
+        fit.history_for_path(9)
+    np.testing.assert_array_equal(open_history(history_path).values, fit.history_array)
+    np.testing.assert_array_equal(fit.log_importance_ratio, np.full(fit.num_draws_sampling, 100))
+    np.testing.assert_array_equal(fit.draw_path_ids, fit.method_variables()["path__"][:, 0])
+    tree = fit.to_datatree()
+    snapshot = read_partial(journal.path)
+    if resample:
+        assert "posterior" in tree.children
+        assert snapshot.approximations[1].num_rows == 8
+    else:
+        assert "posterior" not in tree.children
+        assert "sample_stats" not in tree.children
+        assert tree.pathfinder_proposals.x.dims == ("proposal",)
+        assert tree.pathfinder_proposal_stats["path"].dims == ("proposal",)
+        assert snapshot.proposals[1].num_rows == 12
+        assert not snapshot.approximations
+        with pytest.raises(ValueError, match="not posterior"):
+            fit.summary()
+        with pytest.raises(ValueError, match="posterior mean"):
+            fit.get_posterior_mean()
+        with pytest.raises(ValueError, match="not posterior"):
+            fit.to_datatree(log_likelihood=True)
+        from pystan import inference_tree
+
+        with pytest.raises(ValueError, match="not posterior"):
+            inference_tree(fit)
+        with pytest.raises(ValueError, match="raw Pathfinder proposals"):
+            fake_model.generate_quantities(previous_fit=fit)
+    restored = from_archive_tree(archive_tree(fit))
+    assert restored.is_raw_proposals == fit.is_raw_proposals
+    np.testing.assert_array_equal(restored.history_array, fit.history_array)
+    np.testing.assert_array_equal(restored.draws(), fit.draws())
+    csv_fit = load_csv(fit.to_csv(tmp_path / "csv"))
+    assert csv_fit.is_raw_proposals == fit.is_raw_proposals
+    np.testing.assert_array_equal(csv_fit.draws(), fit.draws())
+    assert not draw_path.with_name(draw_path.name + ".incomplete").exists()
+
+
+@pytest.mark.bridge
+def test_raw_pathfinder_without_target_density_and_invalid_paths(fake_model, tmp_path):
+    fit = fake_model.pathfinder(
+        num_paths=2,
+        num_draws=4,
+        num_elbo_draws=2,
+        psis_resample=False,
+        calculate_lp=False,
+        seed=3,
+    )
+    assert np.isnan(fit.log_importance_ratio).sum() == 4
+    path = tmp_path / "invalid.npy"
+    with pytest.raises(RuntimeError, match="invalid raw Pathfinder path counts"):
+        fake_model.pathfinder(
+            num_paths=2,
+            num_draws=4,
+            num_elbo_draws=2,
+            psis_resample=False,
+            draws_path=path,
+            seed=992,
+        )
+    assert path.with_name(path.name + ".incomplete").exists()
