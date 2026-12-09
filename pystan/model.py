@@ -1486,6 +1486,18 @@ class StanModel:
 
         return SamplerCollection(self, data, **kwargs)
 
+    def pathfinder_session(self, data=None, **kwargs):
+        """Create an explicit single-path Pathfinder search."""
+        from ._pathfinder_state import PathfinderSession
+
+        return PathfinderSession(self, data, **kwargs)
+
+    def pathfinders(self, data=None, **kwargs):
+        """Create independently checkpointable Pathfinder searches."""
+        from ._pathfinder_state import PathfinderCollection
+
+        return PathfinderCollection(self, data, **kwargs)
+
     def load_checkpoint(self, path):
         """Restore a trusted native checkpoint for this exact compiled model."""
         from ._optimizer_state import load_checkpoint

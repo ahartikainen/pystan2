@@ -91,3 +91,77 @@ def test_advi_invalid_options(fake_model):  # noqa: F811
     ):
         with pytest.raises(ValueError):
             fake_model.variational_session(**kwargs)
+
+
+@pytest.mark.bridge
+@pytest.mark.parametrize("algorithm", ["meanfield", "fullrank"])
+@pytest.mark.parametrize("split", [0, 1, 5, 6, 10, 14])
+def test_deferred_eta_checkpoint(fake_model, tmp_path, algorithm, split):  # noqa: F811
+    kw = dict(
+        algorithm=algorithm,
+        seed=92,
+        initial=[2.5],
+        eval_elbo=3,
+        defer_adaptation=True,
+        adapt_iter=5,
+    )
+    with fake_model.variational_session(**kw) as baseline:
+        state = baseline.adapt(100)
+        assert not state.adapting and state.iteration == 0
+        assert state.eta == 10
+        assert state.adaptation.candidate_elbos == (None, -5.0, -6.0)
+        assert state.adaptation.updates_completed == 15
+        assert state.adaptation.to_xarray().failed.values.tolist() == [True, False, False]
+        baseline.advance(20)
+        expected = baseline._native.checkpoint()
+        fit = baseline.result(draws=12, seed=123)
+    with fake_model.variational_session(**kw) as session:
+        with pytest.raises(ValueError, match="adaptation"):
+            session.advance(1)
+        with pytest.raises(ValueError, match="adaptation"):
+            session.result()
+        if split:
+            session.adapt(split)
+        assert session.state.adaptation.updates_completed == split
+        assert session.state.iteration == 0
+        path = session.save(tmp_path / "vi-eta.zip")
+        saved = session._native.checkpoint()
+    with load_checkpoint(path, model=fake_model) as restored:
+        assert restored._native.checkpoint() == saved
+        restored.adapt()
+        assert restored.state.iteration == 0
+        with pytest.raises(ValueError, match="No deferred"):
+            restored.adapt()
+        restored.advance(20)
+        assert restored._native.checkpoint() == expected
+        np.testing.assert_array_equal(restored.result(draws=12, seed=123).draws(), fit.draws())
+
+
+@pytest.mark.bridge
+def test_deferred_eta_new_process(fake_model, tmp_path):  # noqa: F811
+    path, output = tmp_path / "eta.zip", tmp_path / "output.zip"
+    with fake_model.variational_session(
+        algorithm="fullrank", seed=4, adapt_iter=7, defer_adaptation=True
+    ) as session:
+        session.adapt(9)
+        session.save(path)
+        session.adapt()
+        session.advance(7)
+        expected = session._native.checkpoint()
+    script = """
+import sys
+from pystan import StanModel, _native
+model = object.__new__(StanModel)
+model.model_code = model.model_name = 'fixture'
+model._library = _native.Library(sys.argv[1])
+with model.load_checkpoint(sys.argv[2]) as session:
+    session.adapt()
+    session.advance(7)
+    session.save(sys.argv[3])
+"""
+    subprocess.run(
+        [sys.executable, "-c", script, fake_model._library.path, str(path), str(output)],
+        cwd=Path(__file__).resolve().parents[1],
+        check=True,
+    )
+    assert read_checkpoint(output)[1] == expected

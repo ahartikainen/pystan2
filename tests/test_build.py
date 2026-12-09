@@ -365,6 +365,7 @@ int main() {
         [
             compiler,
             "-std=c++17",
+            "-DPS_TEST_DIAGNOSTIC_ADAPTER_ONLY",
             "-I",
             str(tmp_path),
             "-I",

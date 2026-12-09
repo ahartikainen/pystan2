@@ -205,6 +205,7 @@ extern "C" int ps_hvp(void*, const double* x, const double* v, size_t, int, int,
 // it checks native object ownership, checkpoint transport and exact continuation
 // of nontrivial hidden state, without requiring the Stan toolchain.
 #include "state_codec.hpp"
+#include "eta_state.hpp"
 #include <random>
 namespace {
 struct FixtureState {
@@ -213,6 +214,14 @@ struct FixtureState {
   int algorithm;
   uint64_t rng = 1;
   double eta = 0.1, scale = 0.0;
+  ps::EtaState adaptation;
+  size_t adapt_iterations = 1;
+  int adapt_mode = 0;
+  uint32_t path_id = 1;
+  double initial_x = 0;
+  size_t best_iteration = 0;
+  double best_center = 0, best_elbo = 0, last_elbo = 0;
+  bool is_pf() const { return algorithm == 8; }
   // Synthetic adaptation for testing the transport only, not Stan math.
   size_t warmup = 0;
   int metric_kind = 0;
@@ -231,6 +240,12 @@ struct FixtureState {
     e.real(x); e.real(memory); e.u64(rng); e.real(eta); e.real(scale);
     e.u64(warmup); e.u64(metric_kind); e.real(stepsize); e.real(metric);
     if (algorithm == 9) { e.real(int_time); e.u64(leapfrogs); }
+    if (is_vi()) {
+      e.u64(adapt_mode); e.u64(adapt_iterations); e.real(initial_x); adaptation.save(e);
+    }
+    if (is_pf()) {
+      e.u64(path_id); e.u64(best_iteration); e.real(best_center); e.real(best_elbo); e.real(last_elbo);
+    }
     return std::move(e.bytes);
   }
   void load(const uint8_t* bytes, size_t n) {
@@ -247,6 +262,15 @@ struct FixtureState {
       if (d.real() != int_time) throw std::invalid_argument("Fixture integration time mismatch");
       leapfrogs = static_cast<int>(d.count(2147483647));
     }
+    if (is_vi()) {
+      if (d.u64() != static_cast<uint64_t>(adapt_mode) || d.u64() != adapt_iterations)
+        throw std::invalid_argument("Fixture eta settings mismatch");
+      initial_x = d.real(); adaptation.restore(d, adapt_iterations, adapt_mode == 2);
+    }
+    if (is_pf()) {
+      if (d.u64() != path_id) throw std::invalid_argument("Fixture path ID mismatch");
+      best_iteration = d.count(iteration); best_center = d.real(); best_elbo = d.real(); last_elbo = d.real();
+    }
     d.done();
   }
 };
@@ -254,7 +278,7 @@ struct FixtureState {
 extern "C" void* ps_state_create(void*, const ps_options* o, const double* initial,
     size_t n, const uint8_t* bytes, size_t length, char* err, size_t cap) noexcept {
   try {
-    if (n != 1 || (o->algorithm != 0 && o->algorithm != 2 && o->algorithm != 3 && o->algorithm != 4 && o->algorithm != 5 && o->algorithm != 6 && o->algorithm != 9))
+    if (n != 1 || (o->algorithm != 0 && o->algorithm != 2 && o->algorithm != 3 && o->algorithm != 4 && o->algorithm != 5 && o->algorithm != 6 && o->algorithm != 8 && o->algorithm != 9))
       throw std::invalid_argument("Fixture optimizer settings");
     auto state = std::make_unique<FixtureState>(o->algorithm);
     if (state->is_sampler()) {
@@ -271,14 +295,21 @@ extern "C" void* ps_state_create(void*, const ps_options* o, const double* initi
         if (first != std::string::npos) state->metric = std::stod(json.substr(first));
       }
     }
+    if (state->is_vi()) {
+      state->adapt_mode = o->adapt;
+      state->adapt_iterations = o->adapt_iterations;
+    }
+    if (state->is_pf()) state->path_id = o->chain;
     if (bytes) state->load(bytes, length);
     else {
       state->x = initial[0];
-      state->rng = o->seed + (state->is_sampler() ? static_cast<uint64_t>(o->chain-1)*100003 : 0);
+      state->rng = o->seed + ((state->is_sampler() || state->is_pf()) ? static_cast<uint64_t>(o->chain-1)*100003 : 0);
       if (state->is_vi()) {
         state->eta = o->eta;
         state->scale = o->algorithm == 5 ? 0.0 : 1.0;
         state->evaluations = 0;
+        state->initial_x = initial[0];
+        if (state->adapt_mode == 2) state->adaptation.start(-10);
       }
     }
     return state.release();
@@ -287,6 +318,22 @@ extern "C" void* ps_state_create(void*, const ps_options* o, const double* initi
 extern "C" void ps_state_destroy(void* p) noexcept { delete static_cast<FixtureState*>(p); }
 extern "C" int ps_state_step(void* p, size_t n, char*, size_t) noexcept {
   auto& s = *static_cast<FixtureState*>(p);
+  if (s.adaptation.active) {
+    try {
+      for (size_t i = 0; i < n && s.adaptation.active; ++i) {
+        s.x += s.random() * s.adaptation.candidate();
+        s.scale += s.random() * 0.01;
+        if (++s.adaptation.within == s.adapt_iterations) {
+          double score = s.adaptation.trials == 0 ? ps::EtaState::failed_elbo :
+                         s.adaptation.trials == 1 ? -5.0 : -6.0;
+          s.adaptation.finish_trial(score);
+          s.x = s.initial_x; s.scale = s.algorithm == 5 ? 0.0 : 1.0;
+          if (!s.adaptation.active) s.eta = s.adaptation.selected;
+        }
+      }
+      return 0;
+    } catch (...) { return -1; }
+  }
   for (size_t i = 0; i < n; ++i) {
     ++s.iteration; ++s.evaluations;
     s.memory = 0.25*s.memory + 0.1*s.x;
@@ -294,6 +341,11 @@ extern "C" int ps_state_step(void* p, size_t n, char*, size_t) noexcept {
     if (s.is_vi()) {
       s.x += s.random() * s.eta;
       s.scale += s.random() * 0.01;
+    } else if (s.is_pf()) {
+      s.last_elbo = -s.x*s.x + s.random()*0.1;
+      if (!s.best_iteration || s.last_elbo > s.best_elbo) {
+        s.best_iteration = s.iteration; s.best_center = s.x; s.best_elbo = s.last_elbo;
+      }
     }
   }
   return 0;
@@ -302,7 +354,7 @@ extern "C" int ps_state_inspect(void* p, ps_state_info* info, double* x, double*
     size_t n, char*, size_t) noexcept {
   if (n != 1) return -1;
   const auto& s = *static_cast<FixtureState*>(p);
-  *info = {s.iteration, s.evaluations, 0, -s.x*s.x/2};
+  *info = {s.iteration, s.evaluations, s.adaptation.active ? 1 : 0, -s.x*s.x/2};
   x[0] = s.x; g[0] = -s.x;
   return 0;
 }
@@ -322,16 +374,27 @@ extern "C" int ps_state_export(void* p, uint8_t* out, size_t n, size_t* needed,
 extern "C" int ps_state_details(void* p, double* out, size_t n, size_t* needed,
     char*, size_t) noexcept {
   auto& s = *static_cast<FixtureState*>(p);
-  *needed = s.is_vi() ? 5 : s.algorithm == 9 ? 4 : s.algorithm == 0 ? 3 : 0;
+  *needed = s.is_vi() ? 14 : s.is_pf() ? (s.best_iteration ? 9 : 6) : s.algorithm == 9 ? 4 : s.algorithm == 0 ? 3 : 0;
   if (out) {
     if (n != *needed) return -1;
     if (s.is_sampler()) {
       out[0] = 0.9; out[1] = s.stepsize; out[2] = s.metric;
       if (s.algorithm == 9) out[3] = s.leapfrogs;
     }
-    else if (n) {
+    else if (s.is_pf()) {
+      out[0] = s.best_iteration;
+      out[1] = s.best_iteration ? s.best_elbo : std::numeric_limits<double>::quiet_NaN();
+      out[2] = s.iteration ? s.last_elbo : std::numeric_limits<double>::quiet_NaN();
+      out[3] = 25*s.iteration; out[4] = s.best_iteration ? 1 : 0;
+      out[5] = s.best_iteration ? 1 : 0;
+      if (s.best_iteration) { out[6] = s.best_center; out[7] = 1; out[8] = 0.5; }
+    }
+    else if (s.is_vi()) {
       out[0] = s.eta; out[1] = s.scale; out[2] = s.x;
       out[3] = std::abs(s.memory); out[4] = s.scale*s.scale;
+      out[5] = s.adaptation.trials; out[6] = s.adaptation.within;
+      out[7] = s.adaptation.initial_elbo; out[8] = s.adaptation.selected;
+      std::copy(s.adaptation.scores.begin(), s.adaptation.scores.end(), out+9);
     }
   }
   return 0;
@@ -371,7 +434,17 @@ extern "C" int ps_state_draw(void* p, uint32_t seed, double* out, size_t rows, s
     return 0;
   }
   auto s = session;  // separate snapshot stream
-  if (!s.is_vi() || cols != 4 || rows < 2) return -1;
+  if (s.is_pf()) {
+    if (!s.best_iteration || cols != 4) return -1;
+    s.rng = seed + static_cast<uint64_t>(s.path_id-1)*100003;
+    for (size_t r=0; r<rows; ++r) {
+      double x = s.best_center + s.random();
+      out[r] = -0.5*(x-s.best_center)*(x-s.best_center);
+      out[stride+r] = -0.5*x*x; out[2*stride+r] = s.path_id; out[3*stride+r] = x;
+    }
+    return 0;
+  }
+  if (!s.is_vi() || s.adaptation.active || cols != 4 || rows < 2) return -1;
   s.rng = seed;
   for (size_t r=0; r<rows; ++r) {
     double x = s.x + (r ? s.random() : 0);
@@ -379,4 +452,22 @@ extern "C" int ps_state_draw(void* p, uint32_t seed, double* out, size_t rows, s
     out[2*stride+r] = r ? -x*x/2 : 0; out[3*stride+r] = x;
   }
   return 0;
+}
+
+// Synthetic resampling transport only; the real plugin uses Stan PSIS.
+extern "C" int ps_pathfinder_resample(const double* ratios, size_t count, uint32_t seed,
+    uint64_t* indices, size_t draws, char* logs, size_t log_cap, char* err, size_t cap) noexcept {
+  try {
+    if (!count || !draws) throw std::invalid_argument("Empty fixture proposals");
+    const auto maximum = *std::max_element(ratios, ratios+count);
+    if (!std::isfinite(maximum)) throw std::domain_error("Invalid fixture proposals");
+    std::vector<double> weights(count);
+    for (size_t i = 0; i < count; ++i) weights[i] = std::exp(ratios[i]-maximum);
+    std::mt19937 rng(seed);
+    std::discrete_distribution<size_t> dist(weights.begin(), weights.end());
+    for (size_t i = 0; i < draws; ++i) indices[i] = dist(rng);
+    std::sort(indices, indices+draws);
+    if (logs && log_cap) std::snprintf(logs, log_cap, "Fixture resampling transport");
+    return 0;
+  } catch (const std::exception& e) { std::snprintf(err, cap, "%s", e.what()); return -1; }
 }

@@ -122,8 +122,9 @@ PyStan 3 API and not a checkpoint of `model.session()`. Existing inference
 method signatures and result archive schemas are unchanged.
 
 `StanModel.variational_session()` extends this lifecycle to meanfield/fullrank
-ADVI after eta adaptation, with caller-controlled stochastic-ascent budgets and
-independent snapshot draws. `StanModel.sampler()` provides single-chain NUTS
+ADVI with caller-controlled stochastic-ascent budgets and
+independent snapshot draws. `defer_adaptation=True` additionally exposes
+checkpointable eta-search updates through `adapt(n)`. `StanModel.sampler()` provides single-chain NUTS
 and static HMC with fixed or adaptive unit, diagonal or dense metrics and
 transition-boundary checkpoints. `StanModel.samplers()` owns synchronized
 collections of independent chains, with atomic checkpoints and serial or parallel
@@ -139,3 +140,10 @@ checkpoints and extension of the warmup schedule are not supported. Actual
 native equality is checked separately in the real-Stan CI tests.
 The explicit APIs produce existing result classes; no new fit archive schema
 or mandatory Python dependency is needed.
+
+`StanModel.pathfinder_session()` and `StanModel.pathfinders()` provide
+explicit L-BFGS iteration-boundary checkpoints, independent snapshots and
+atomic collections with optional native PSIS resampling. The explicit
+Pathfinder search is not a bitwise recreation of the blocking service.
+Raw multipath proposals are not treated as posterior draws. Native ABI 22
+requires rebuilding extensions and model libraries. No new required dependency.

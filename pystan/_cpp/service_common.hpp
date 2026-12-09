@@ -44,10 +44,13 @@ std::unique_ptr<AlgorithmState> make_sampler_dense(Model&, const ps_options&,
     const double*, size_t, const uint8_t*, size_t);
 std::unique_ptr<AlgorithmState> make_optimizer(Model&, const ps_options&,
     const double*, size_t, const uint8_t*, size_t);
+std::unique_ptr<AlgorithmState> make_pathfinder(Model&, const ps_options&,
+    const double*, size_t, const uint8_t*, size_t);
 std::unique_ptr<AlgorithmState> make_variational(Model&, const ps_options&,
     const double*, size_t, const uint8_t*, size_t);
 int optimize(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&);
 int variational(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&);
 int laplace(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&);
+void pathfinder_resample(const double*, size_t, uint32_t, uint64_t*, size_t, Logger&);
 int pathfinder(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&);
 }

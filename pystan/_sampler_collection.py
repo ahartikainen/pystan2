@@ -17,8 +17,8 @@ _MAX_CHAINS = 1024
 _MAGIC = b"PSCHAIN1"
 
 
-def _pack(sessions):
-    data = bytearray(_MAGIC + struct.pack("<Q", len(sessions)))
+def _pack(sessions, *, magic=_MAGIC):
+    data = bytearray(magic + struct.pack("<Q", len(sessions)))
     for session in sessions:
         raw = session._native.checkpoint()
         if not raw or len(data) + 8 + len(raw) > _checkpoint._MAX_STATE:
@@ -28,8 +28,8 @@ def _pack(sessions):
     return bytes(data)
 
 
-def _unpack(raw, count):
-    if len(raw) < 16 or raw[:8] != _MAGIC or struct.unpack_from("<Q", raw, 8)[0] != count:
+def _unpack(raw, count, *, magic=_MAGIC):
+    if len(raw) < 16 or raw[:8] != magic or struct.unpack_from("<Q", raw, 8)[0] != count:
         raise ValueError("Invalid sampler collection checkpoint header")
     start = 16
     for _ in range(count):

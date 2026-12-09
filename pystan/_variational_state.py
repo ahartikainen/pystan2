@@ -14,20 +14,83 @@ from .model import _int, _real, _seed
 _ALGORITHMS = {"meanfield": 5, "fullrank": 6}
 
 
-def _settings(algorithm, eta, adapt_engaged, adapt_iter, grad_samples, elbo_samples, eval_elbo):
+def _settings(
+    algorithm,
+    eta,
+    adapt_engaged,
+    adapt_iter,
+    grad_samples,
+    elbo_samples,
+    eval_elbo,
+    defer_adaptation=False,
+):
     if not isinstance(algorithm, str) or algorithm.lower() not in _ALGORITHMS:
         raise ValueError("Explicit ADVI supports meanfield and fullrank")
     if not isinstance(adapt_engaged, (bool, np.bool_)):
         raise ValueError("adapt_engaged must be boolean")
+    if not isinstance(defer_adaptation, (bool, np.bool_)) or (
+        defer_adaptation and not adapt_engaged
+    ):
+        raise ValueError("defer_adaptation requires adapt_engaged=True")
     return {
         "algorithm": _ALGORITHMS[algorithm.lower()],
         "eta": _real(eta, "eta", strict=True),
-        "adapt": int(adapt_engaged),
+        "adapt": 2 if defer_adaptation else int(adapt_engaged),
         "adapt_iterations": _int(adapt_iter, "adapt_iter", 1, (2**31 - 1) // 5),
         "grad_samples": _int(grad_samples, "grad_samples", 1, (2**31 - 1) // 10),
         "elbo_samples": _int(elbo_samples, "elbo_samples", 1),
         "eval_elbo": _int(eval_elbo, "eval_elbo", 1),
     }
+
+
+_ETA_GRID = (100.0, 10.0, 1.0, 0.1, 0.01)
+
+
+@dataclass(frozen=True)
+class EtaAdaptationState:
+    """Progress of the deferred Stan eta grid search, not posterior training."""
+
+    active: bool
+    trials_completed: int
+    candidate_iteration: int
+    iterations_per_candidate: int
+    initial_elbo: float
+    candidate_elbos: tuple[float | None, ...]
+    selected_eta: float | None
+
+    @property
+    def candidate_eta(self):
+        return _ETA_GRID[self.trials_completed] if self.active else None
+
+    @property
+    def updates_completed(self):
+        return self.trials_completed * self.iterations_per_candidate + self.candidate_iteration
+
+    @property
+    def remaining_upper_bound(self):
+        return 5 * self.iterations_per_candidate - self.updates_completed if self.active else 0
+
+    def to_xarray(self):
+        """Completed grid evaluations, with failed candidates indicated separately."""
+        import xarray as xr
+
+        return xr.Dataset(
+            {
+                "elbo": ("candidate", [np.nan if v is None else v for v in self.candidate_elbos]),
+                "failed": ("candidate", [v is None for v in self.candidate_elbos]),
+            },
+            coords={
+                "candidate": np.arange(self.trials_completed),
+                "eta": ("candidate", list(_ETA_GRID[: self.trials_completed])),
+            },
+            attrs={
+                "initial_elbo": self.initial_elbo,
+                "active": int(self.active),
+                "candidate_iteration": self.candidate_iteration,
+                "iterations_per_candidate": self.iterations_per_candidate,
+                "selected_eta": np.nan if self.selected_eta is None else self.selected_eta,
+            },
+        )
 
 
 @dataclass(frozen=True, eq=False)
@@ -46,6 +109,11 @@ class VariationalState:
     mean_squared_gradient: np.ndarray
     scale_squared_gradient: np.ndarray
     parameter_names: tuple[str, ...]
+    adaptation: EtaAdaptationState | None = None
+
+    @property
+    def adapting(self):
+        return self.adaptation is not None and self.adaptation.active
 
     def covariance(self):
         """Reconstruct the unconstrained Gaussian covariance on demand."""
@@ -79,6 +147,7 @@ class VariationalState:
             coords=coords,
             attrs={
                 "algorithm": self.algorithm,
+                "adapting": int(self.adapting),
                 "scale_kind": "log_std" if self.algorithm == "meanfield" else "lower_factor",
             },
         )
@@ -87,8 +156,10 @@ class VariationalState:
 class VariationalSession(_ExplicitSession):
     """Own Stan's ADVI distribution, squared-gradient accumulator and RNG.
 
-    The native eta adaptation, if requested, finishes during creation. Each
-    subsequent advance(n) runs exactly n stochastic-gradient updates, using
+    By default, native eta adaptation finishes during creation. Set
+    defer_adaptation=True to advance the adaptation with adapt(n) and save
+    its state between stochastic updates. Each subsequent
+    advance(n) runs exactly n stochastic-gradient updates, using
     the Stan update schedule and ELBO cadence. Unlike vi(), there is no
     automatic convergence rule tied to a predetermined maximum iteration count.
     Use the ELBO and state snapshots to decide when to stop. result() samples a
@@ -106,13 +177,21 @@ class VariationalSession(_ExplicitSession):
         eta=1.0,
         adapt_engaged=True,
         adapt_iter=50,
+        defer_adaptation=False,
         grad_samples=1,
         elbo_samples=100,
         eval_elbo=100,
     ):
         _check_model(model)
         settings = _settings(
-            algorithm, eta, adapt_engaged, adapt_iter, grad_samples, elbo_samples, eval_elbo
+            algorithm,
+            eta,
+            adapt_engaged,
+            adapt_iter,
+            grad_samples,
+            elbo_samples,
+            eval_elbo,
+            defer_adaptation,
         )
         library, bound, encoded, initial, metadata = self._initial_context(
             "variational", "variational", model, data, seed, settings, initial
@@ -142,7 +221,7 @@ class VariationalSession(_ExplicitSession):
         }:
             raise ValueError("Invalid checkpoint ADVI settings")
         algorithms = {code: name for name, code in _ALGORITHMS.items()}
-        if settings["algorithm"] not in algorithms or settings["adapt"] not in (0, 1):
+        if settings["algorithm"] not in algorithms or settings["adapt"] not in (0, 1, 2):
             raise ValueError("Invalid checkpoint ADVI family or adaptation")
         normalized = _settings(
             algorithms[settings["algorithm"]],
@@ -152,6 +231,7 @@ class VariationalSession(_ExplicitSession):
             settings["grad_samples"],
             settings["elbo_samples"],
             settings["eval_elbo"],
+            settings["adapt"] == 2,
         )
         if normalized != settings:
             raise ValueError("Invalid checkpoint ADVI settings")
@@ -165,17 +245,18 @@ class VariationalSession(_ExplicitSession):
         """Copy the distribution, gradient, accumulator and most recent ELBO."""
         with self._lock:
             self._require_open()
-            iteration, _, _, elbo, mean, gradient = self._native.inspect()
+            iteration, _, code, elbo, mean, gradient = self._native.inspect()
             details = self._native.details()
             settings = self._metadata_value["settings"]
             algorithm = "meanfield" if settings["algorithm"] == 5 else "fullrank"
             n = len(self._names)
             width = n if algorithm == "meanfield" else n * n
-            if len(details) != 1 + 3 * width + n:
+            size = 1 + 3 * width + n
+            if len(details) != size + 9 or code not in (0, 1):
                 raise RuntimeError("Wrong native ADVI details shape")
             eta = float(details[0])
             scale, scale_grad, mean_acc, scale_acc = np.split(
-                details[1:], [width, 2 * width, 2 * width + n]
+                details[1:size], [width, 2 * width, 2 * width + n]
             )
             if algorithm == "fullrank":
                 scale, scale_grad, scale_acc = (
@@ -183,6 +264,26 @@ class VariationalSession(_ExplicitSession):
                 )
             for values in (details, mean, gradient, scale, scale_grad, mean_acc, scale_acc):
                 values.setflags(write=False)
+            adaptation = None
+            if settings["adapt"] == 2:
+                trials, within = (int(v) for v in details[size : size + 2])
+                limit = settings["adapt_iterations"]
+                if not 0 <= trials <= 5 or not 0 <= within < limit or (code and trials == 5):
+                    raise RuntimeError("Invalid native adaptation counters")
+                adaptation = EtaAdaptationState(
+                    bool(code),
+                    trials,
+                    within,
+                    limit,
+                    float(details[size + 2]),
+                    tuple(
+                        None if v == -np.finfo(np.float64).max else float(v)
+                        for v in details[size + 4 : size + 4 + trials]
+                    ),
+                    None if code else float(details[size + 3]),
+                )
+            elif code:
+                raise RuntimeError("Unexpected native ADVI adaptation phase")
             last = (iteration // settings["eval_elbo"]) * settings["eval_elbo"]
             return VariationalState(
                 iteration,
@@ -197,13 +298,30 @@ class VariationalSession(_ExplicitSession):
                 mean_acc,
                 scale_acc,
                 self._names,
+                adaptation,
             )
+
+    def adapt(self, n=None):
+        """Advance up to n eta-search updates, or finish the remaining search.
+
+        Stops at selection even when the requested budget exceeds the number
+        of remaining updates. No posterior ascent iterations are consumed.
+        """
+        with self._lock:
+            state = self.state
+            if not state.adapting:
+                raise ValueError("No deferred eta adaptation remains")
+            budget = state.adaptation.remaining_upper_bound
+            n = budget if n is None else min(budget, _int(n, "n", 1))
+            self._native.step(n)
+            return self.state
 
     def advance(self, n=1):
         """Run n more native updates, with the original eta and RNG trajectory."""
         n = _int(n, "n", 1)
         with self._lock:
-            self._require_open()
+            if self.state.adapting:
+                raise ValueError("Finish eta adaptation with adapt() before advance()")
             self._native.step(n)
             return self.state
 
@@ -221,6 +339,8 @@ class VariationalSession(_ExplicitSession):
         draws = _int(draws, "draws", 1, 2**31 - 2)
         with self._lock:
             snapshot = self.state
+            if snapshot.adapting:
+                raise ValueError("Finish eta adaptation before producing draws")
             meta = self._metadata_value
             seed = _seed(seed)
             layout, _ = _Layout.from_metadata(self._bound.metadata, VI_COLUMNS)

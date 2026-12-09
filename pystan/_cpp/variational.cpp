@@ -29,7 +29,7 @@ std::unique_ptr<ps::AlgorithmState> ps::make_variational(Model& model, const ps_
       o.grad_samples < 1 || o.grad_samples > std::numeric_limits<int>::max()/10 ||
       o.elbo_samples < 1 || o.eval_elbo < 1 || o.adapt_iterations < 1 ||
       o.adapt_iterations > std::numeric_limits<int>::max()/5 ||
-      (o.adapt != 0 && o.adapt != 1) || !(o.eta > 0) || !std::isfinite(o.eta))
+      (o.adapt < 0 || o.adapt > 2) || !(o.eta > 0) || !std::isfinite(o.eta))
     throw std::invalid_argument("Invalid explicit ADVI settings");
   // Check before allocating any Eigen state, including all three families.
   const size_t max_elements = ps_state::max_bytes/8/8;

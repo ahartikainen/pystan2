@@ -75,6 +75,13 @@ int laplace(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&) {
 }
 #endif
 #ifndef PS_HAVE_PATHFINDER
+void pathfinder_resample(const double*, size_t, uint32_t, uint64_t*, size_t, Logger&) {
+  throw std::runtime_error("Pathfinder PSIS is not compiled into this library");
+}
+std::unique_ptr<AlgorithmState> make_pathfinder(Model&, const ps_options&,
+    const double*, size_t, const uint8_t*, size_t) {
+  throw std::runtime_error("Explicit Pathfinder state is not compiled into this library");
+}
 int pathfinder(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&) {
   throw std::runtime_error("Pathfinder service is not compiled into this library");
 }

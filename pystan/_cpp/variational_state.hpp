@@ -3,6 +3,7 @@
 #include "service_common.hpp"
 #include "state_codec.hpp"
 #include "rng_state.hpp"
+#include "eta_state.hpp"
 #include <stan/variational/advi.hpp>
 #include <stan/services/util/create_rng.hpp>
 #include <type_traits>
@@ -48,14 +49,33 @@ template<class Q> class Variational final : public AlgorithmState {
   stan::variational::advi<Model, Q, stan::rng_t> advi_;
   Logger logger_;
   size_t iteration_ = 0;
+  EtaState adaptation_;
   double eta_, elbo_ = 0;
   bool poisoned_ = false;
   bool has_elbo() const { return iteration_ >= static_cast<size_t>(config_.eval_elbo); }
   void require_valid() const {
     if (poisoned_) throw std::runtime_error("ADVI state failed during a step");
   }
+  void adapt_step() {
+    // Same update and domain-error behavior as Stan 2.40 adapt_eta.
+    try { advi_.calc_ELBO_grad(q_, grad_, logger_); }
+    catch (const std::domain_error&) { grad_.set_to_zero(); }
+    ++adaptation_.within;
+    if (adaptation_.within == 1) accumulator_ += grad_.square();
+    else accumulator_ = 0.9 * accumulator_ + 0.1 * grad_.square();
+    double scaled = adaptation_.candidate() / std::sqrt(static_cast<double>(adaptation_.within));
+    q_ += scaled * grad_ / (1.0 + accumulator_.sqrt());
+    if (adaptation_.within == static_cast<size_t>(config_.adapt_iterations)) {
+      double score = EtaState::failed_elbo;
+      try { score = advi_.calc_ELBO(q_, logger_); } catch (const std::domain_error&) {}
+      adaptation_.finish_trial(score);
+      q_ = Q(initial_); grad_.set_to_zero(); accumulator_.set_to_zero();
+      if (!adaptation_.active) eta_ = adaptation_.selected;
+    }
+    check_values();
+  }
   void settings(Encoder& e) const {
-    e.u64(magic); e.u64(1); e.u64(n_); e.u64(config_.algorithm);
+    e.u64(magic); e.u64(2); e.u64(n_); e.u64(config_.algorithm);
     e.u64(config_.seed); e.u64(config_.chain); e.u64(config_.adapt);
     e.u64(config_.adapt_iterations); e.u64(config_.grad_samples);
     e.u64(config_.elbo_samples); e.u64(config_.eval_elbo); e.real(config_.eta);
@@ -81,6 +101,10 @@ template<class Q> class Variational final : public AlgorithmState {
     restore_family(d, q_, n_); restore_family(d, grad_, n_);
     restore_family(d, accumulator_, n_);
     ps_state::restore_rng(d, rng_);
+    adaptation_.restore(d, config_.adapt_iterations, config_.adapt == 2);
+    if ((adaptation_.active && iteration_) ||
+        (config_.adapt == 2 && !adaptation_.active && eta_ != adaptation_.selected))
+      throw std::invalid_argument("Invalid ADVI adaptation phase");
     d.done(); check_values();
   }
  public:
@@ -95,12 +119,19 @@ template<class Q> class Variational final : public AlgorithmState {
       initial_ = Eigen::Map<const Eigen::VectorXd>(initial, n);
       if (!initial_.allFinite()) throw std::invalid_argument("Nonfinite initial ADVI position");
       q_ = Q(initial_);
-      if (o.adapt) eta_ = advi_.adapt_eta(q_, o.adapt_iterations, logger_);
+      if (o.adapt == 1) eta_ = advi_.adapt_eta(q_, o.adapt_iterations, logger_);
+      if (o.adapt == 2) adaptation_.start(advi_.calc_ELBO(q_, logger_));
       check_values();
     }
   }
   void step(size_t count) override {
     require_valid();
+    if (adaptation_.active) {
+      try {
+        for (size_t i = 0; i < count && adaptation_.active; ++i) adapt_step();
+      } catch (...) { poisoned_ = true; throw; }
+      return;  // never spend the unused budget on stochastic ascent
+    }
     if (count > static_cast<size_t>(std::numeric_limits<int>::max()) - iteration_)
       throw std::overflow_error("ADVI iteration overflow");
     try {
@@ -121,7 +152,7 @@ template<class Q> class Variational final : public AlgorithmState {
   void inspect(ps_state_info& info, double* x, double* g, size_t n) const override {
     require_valid();
     if (!x || !g || n != n_) throw std::invalid_argument("Wrong ADVI inspection shape");
-    info = {iteration_, iteration_ / config_.eval_elbo, 0,
+    info = {iteration_, iteration_ / config_.eval_elbo, adaptation_.active ? 1 : 0,
             has_elbo() ? elbo_ : std::numeric_limits<double>::quiet_NaN()};
     std::copy_n(q_.mu().data(), n_, x); std::copy_n(grad_.mu().data(), n_, g);
   }
@@ -132,6 +163,11 @@ template<class Q> class Variational final : public AlgorithmState {
       result.insert(result.end(), value.data(), value.data()+value.size());
     };
     add(scale(q_)); add(scale(grad_)); add(accumulator_.mu()); add(scale(accumulator_));
+    // Append phase metadata without changing the existing family layout.
+    result.insert(result.end(), {static_cast<double>(adaptation_.trials),
+        static_cast<double>(adaptation_.within), adaptation_.initial_elbo,
+        adaptation_.selected});
+    result.insert(result.end(), adaptation_.scores.begin(), adaptation_.scores.end());
     return result;
   }
   std::vector<uint8_t> checkpoint() const override {
@@ -141,10 +177,12 @@ template<class Q> class Variational final : public AlgorithmState {
     e.u64(iteration_); e.real(eta_); e.real(elbo_); e.vector(initial_);
     save_family(e, q_); save_family(e, grad_); save_family(e, accumulator_);
     ps_state::save_rng(e, rng_);
+    adaptation_.save(e);
     return std::move(e.bytes);
   }
   void draw(uint32_t seed, double* out, size_t rows, size_t cols, size_t stride) override {
     require_valid();
+    if (adaptation_.active) throw std::runtime_error("Finish ADVI eta adaptation before drawing");
     std::vector<std::string> names;
     model_.constrained_param_names(names, true, true);
     if (cols != names.size() + 3 || rows < 2) throw std::invalid_argument("Wrong ADVI output shape");

@@ -1005,3 +1005,47 @@ CMake/Ninja still build the Python extension.
   live explicit-session notebook controls and recovery of valid sub-blocks
   after a failure remain outside this update. A failed sampler block requires
   restoring a prior checkpoint.
+
+## Deferred ADVI adaptation and explicit Pathfinder checkpoints
+
+- Native ABI 22. Deferred meanfield/fullrank eta adaptation preserves the
+  candidate counter, candidate update count, initial and candidate ELBO,
+  variational state, gradient accumulator and RNG. Adaptation is opt-in and
+  phase-separated from training. The explicit driver rejects nonfinite states;
+  its checkpoint boundary is a completed stochastic update, not an in-flight
+  model evaluation. The existing eager adaptation path remains available.
+- Explicit single-path and independent multipath Pathfinder retain native
+  L-BFGS memory, curvature history, current and best Gaussian factors, ELBO
+  information and search RNG. Snapshot draws use an independent seed. Raw
+  multipath proposals are the default, with optional native PSIS resampling.
+  This explicit search is not a bitwise reproduction of the batch service:
+  it uses a consistent initial gradient-curvature convention and fresh
+  snapshot proposals. Initialization is zero by default; supply distinct
+  initial positions for deliberately dispersed paths. A collection snapshot
+  requires all paths to have a valid best approximation. PSIS weights and
+  resampling indices remain in memory even with disk-backed proposal arrays.
+- Compiled the Python bridge with available pybind11 3.0.1 headers, rather
+  than pinned 3.1.0. Focused eta/Pathfinder/variational checkpoint tests:
+  **28 passed**. The C++ eta controller was exercised with GCC and Clang
+  fixtures. Python tests use a synthetic native plugin, including synthetic
+  PSIS transport; they do not establish numerical equivalence with Stan.
+- Reduced non-native regression completed in two cleanly exited groups:
+  **87 passed, 4 skipped, 134 deselected** (9.52 s) for test_build.py,
+  test_bridge.py and test_native.py, using `-m 'not native' -k 'not
+  test_single_model_make_graph'`; **268 passed, 35 skipped, 4 deselected**
+  (26.69 s) for the other modules, excluding test_linux_build.py.
+  Combined: **355 passed, 39 skipped, 138 deselected** (130 native cases
+  and eight slow Make cases; Linux build module excluded). Initial combined
+  execution timed out; two diagnostic-writer stand-in tests were isolated
+  from the additional native Pathfinder driver dependencies and then passed.
+- Nine real-Stan CI parametrizations were added for deferred adaptation
+  versus eager adaptation, candidate-boundary checkpoints, explicit dense
+  and low-rank Pathfinder approximations, multipath proposals and native
+  PSIS resampling. The pinned upstream source APIs were inspected, but the
+  full Stan/Math build tree was unavailable locally. Real native service
+  compilation, numerical equivalence, Windows and storage integration
+  remain pending. No new required dependencies; fit archive schema 5 and
+  checkpoint envelope schema 1 are unchanged. ADVI native payload version 2,
+  explicit Pathfinder payload version 1. Earlier checkpoints require their
+  original compatible binary. Mid-step checkpoints, live explicit-session
+  notebook controls and recovery of valid sub-blocks remain out of scope.

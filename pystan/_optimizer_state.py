@@ -425,4 +425,9 @@ def load_checkpoint(path, *, model):
         from ._sampler_collection import SamplerCollection
 
         return SamplerCollection._restore(model, metadata, state)
+    if metadata.get("kind") in {"pathfinder", "pathfinder_collection"}:
+        from ._pathfinder_state import PathfinderCollection, PathfinderSession
+
+        cls = PathfinderSession if metadata["kind"] == "pathfinder" else PathfinderCollection
+        return cls._restore(model, metadata, state)
     raise ValueError("Unknown checkpoint algorithm kind")

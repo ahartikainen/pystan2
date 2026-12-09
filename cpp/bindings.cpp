@@ -569,6 +569,26 @@ class Library {
 
   const std::string& path() const { return path_; }
 
+  py::tuple pathfinder_resample(const Vector& ratios, uint32_t seed, size_t draws) {
+    if (ratios.ndim() != 1 || ratios.size() == 0 || !draws ||
+        draws > static_cast<size_t>((std::numeric_limits<int>::max)()))
+      throw py::value_error("Invalid Pathfinder resampling shape");
+    auto resample = symbol<decltype(&ps_pathfinder_resample)>("ps_pathfinder_resample");
+    py::array_t<uint64_t> indices(draws);
+    std::array<char, 65536> logs{}, error{};
+    auto* out = indices.mutable_data();
+    auto* values = ratios.data();
+    const auto count = ratios.size();
+    int code;
+    {
+      py::gil_scoped_release release;
+      code = resample(values, count, seed, out, draws,
+                      logs.data(), logs.size(), error.data(), error.size());
+    }
+    if (code) throw std::runtime_error(error.data());
+    return py::make_tuple(indices, std::string(logs.data()));
+  }
+
   std::unique_ptr<NativeAlgorithm> algorithm_state(const std::string& data, uint32_t seed,
       const py::dict& settings, const py::object& initial, const py::object& checkpoint) {
     ps_options o{};
@@ -589,6 +609,10 @@ class Library {
       }
     } else if (o.algorithm == 2 || o.algorithm == 3 || o.algorithm == 4) {
       PS_STATE_FIELD(jacobian); PS_STATE_FIELD(history_size);
+      PS_STATE_FIELD(init_alpha); PS_STATE_FIELD(tol_obj); PS_STATE_FIELD(tol_rel_obj);
+      PS_STATE_FIELD(tol_grad); PS_STATE_FIELD(tol_rel_grad); PS_STATE_FIELD(tol_param);
+    } else if (o.algorithm == 8) {
+      PS_STATE_FIELD(chain); PS_STATE_FIELD(history_size); PS_STATE_FIELD(elbo_samples);
       PS_STATE_FIELD(init_alpha); PS_STATE_FIELD(tol_obj); PS_STATE_FIELD(tol_rel_obj);
       PS_STATE_FIELD(tol_grad); PS_STATE_FIELD(tol_rel_grad); PS_STATE_FIELD(tol_param);
     } else if (o.algorithm == 5 || o.algorithm == 6) {
@@ -945,6 +969,7 @@ PYBIND11_MODULE(_native, m) {
       .def(py::init<const py::str&>()).def_property_readonly("path", &Library::path)
       .def("optimizer", &Library::algorithm_state, py::keep_alive<0,1>())
       .def("algorithm_state", &Library::algorithm_state, py::keep_alive<0,1>())
+      .def("pathfinder_resample", &Library::pathfinder_resample)
       .def("describe", &Library::describe).def("run", &Library::run, py::arg("data"), py::arg("init"), py::arg("settings"),
            py::arg("output"), py::arg("chain_index"), py::arg("cancel"),
            py::arg("progress") = nullptr, py::arg("selection") = py::none()).def("bind", &Library::bind);

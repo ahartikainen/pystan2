@@ -1482,3 +1482,105 @@ def test_native_explicit_sampler_collection(tmp_path, algorithm):
         )
         assert [s._native.checkpoint() for s in restored._sessions] == state
         assert tuple(restored.chain_ids) == (3, 5)
+
+
+@pytest.mark.parametrize("algorithm", ["meanfield", "fullrank"])
+@pytest.mark.parametrize("split", [1, 50, 51])
+def test_native_deferred_eta_checkpoint(models, tmp_path, algorithm, split):
+    """Deferred adaptation should follow eager Stan adaptation on a finite model."""
+    model = models[0]
+    data = {"N": 3, "y": [0.2, 0.4, -0.3]}
+    options = dict(
+        initial={"mu": 0.0},
+        seed=42,
+        algorithm=algorithm,
+        eta=0.1,
+        adapt_iter=50,
+        eval_elbo=5,
+        grad_samples=2,
+        elbo_samples=20,
+    )
+    with model.variational_session(data, **options) as eager:
+        eager_eta = eager.state.eta
+        eager.advance(20)
+        eager_fit = eager.result(draws=12, seed=3)
+    with model.variational_session(data, **options, defer_adaptation=True) as baseline:
+        baseline.adapt()
+        assert baseline.state.eta == eager_eta
+        baseline.advance(20)
+        expected = baseline._native.checkpoint()
+        fit = baseline.result(draws=12, seed=3)
+        np.testing.assert_array_equal(fit.draws(), eager_fit.draws())
+    with model.variational_session(data, **options, defer_adaptation=True) as session:
+        session.adapt(split)
+        assert session.state.adapting and session.state.iteration == 0
+        saved = session._native.checkpoint()
+        path = session.save(tmp_path / "vi-eta.zip")
+    with model.load_checkpoint(path) as restored:
+        assert restored._native.checkpoint() == saved
+        restored.adapt()
+        restored.advance(20)
+        assert restored._native.checkpoint() == expected
+        np.testing.assert_array_equal(restored.result(draws=12, seed=3).draws(), fit.draws())
+
+
+@pytest.mark.parametrize("dimension", [1, 8])
+def test_native_explicit_pathfinder_checkpoint(tmp_path, dimension):
+    # Non-quadratic density, and both dense and low-rank Taylor factors.
+    code = """data { int<lower=1> K; } parameters { vector[K] x; }
+    model { x ~ normal(0, 1); target += -0.05 * dot_self(square(x)); }
+    generated quantities { real y = normal_rng(x[1], 1); }"""
+    model = StanModel(model_code=code, build_jobs=2, services="all")
+    data = {"K": dimension}
+    opts = dict(
+        initial=np.linspace(-2, 2, dimension), seed=42, history_size=2, num_elbo_draws=25, path_id=3
+    )
+    with model.pathfinder_session(data, **opts) as baseline:
+        state = baseline.advance(6)
+        assert state.has_approximation
+        assert state.full == (dimension == 1)
+        assert np.all(np.linalg.eigvalsh(state.covariance()) > 0)
+        expected = baseline._native.checkpoint()
+        fit = baseline.result(draws=40, seed=123)
+        assert baseline._native.checkpoint() == expected
+    with model.pathfinder_session(data, **opts) as session:
+        session.advance(1)
+        saved = session._native.checkpoint()
+        path = session.save(tmp_path / "pathfinder.zip")
+    with model.load_checkpoint(path) as restored:
+        assert restored._native.checkpoint() == saved
+        restored.advance(5)
+        assert restored._native.checkpoint() == expected
+        np.testing.assert_array_equal(restored.result(draws=40, seed=123).draws(), fit.draws())
+
+
+def test_native_explicit_pathfinder_collection(models, tmp_path):
+    model = models[0]
+    data = {"N": 3, "y": [0.2, 0.4, -0.3]}
+    opts = dict(
+        num_paths=3, path_ids=[3, 5, 7], initials=[[2.0], [-1.0], [1.0]], seed=42, num_elbo_draws=25
+    )
+    with model.pathfinders(data, **opts, parallel_paths=1) as baseline:
+        baseline.advance(5)
+        expected = [s._native.checkpoint() for s in baseline._sessions]
+        proposals = baseline.result(draws=80, seed=123)
+        fit = baseline.result(draws=80, seed=123, psis_resample=True, num_multi_draws=100)
+        assert [s._native.checkpoint() for s in baseline._sessions] == expected
+        assert proposals.is_raw_proposals and not fit.is_raw_proposals
+        assert len(fit.draw_path_ids) == 100
+        assert np.isin(fit["mu"], proposals["mu"]).all()
+    with model.pathfinders(data, **opts, parallel_paths=3) as session:
+        session.advance(1)
+        path = session.save(tmp_path / "paths.zip")
+    with model.load_checkpoint(path) as restored:
+        restored.advance(4)
+        assert [s._native.checkpoint() for s in restored._sessions] == expected
+        actual = restored.result(
+            draws=80,
+            seed=123,
+            psis_resample=True,
+            num_multi_draws=100,
+            draws_path=tmp_path / "psis.npy",
+            proposal_path=tmp_path / "proposals.npy",
+        )
+        np.testing.assert_array_equal(actual.draws(), fit.draws())

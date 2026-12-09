@@ -605,6 +605,8 @@ extern "C" void* ps_state_create(void* ptr, const ps_options* o,
         if (o->metric == 2) return ps::make_sampler_dense(model, *o, x, n, bytes, length).release();
         throw std::invalid_argument("Invalid explicit NUTS metric");
       }
+      if (o->algorithm == 8)
+        return ps::make_pathfinder(model, *o, x, n, bytes, length).release();
       if (o->algorithm == 5 || o->algorithm == 6)
         return ps::make_variational(model, *o, x, n, bytes, length).release();
       return ps::make_optimizer(model, *o, x, n, bytes, length).release();
@@ -668,6 +670,20 @@ extern "C" int ps_state_details(void* ptr, double* out, size_t length, size_t* n
     return 0;
   } catch (const std::exception& e) { message(err, cap, e.what()); }
   catch (...) { message(err, cap, "Unknown native state details error"); }
+  return -1;
+}
+extern "C" int ps_pathfinder_resample(const double* ratios, size_t count, uint32_t seed,
+    uint64_t* indices, size_t draws, char* logs, size_t log_cap, char* err, size_t cap) noexcept {
+  try {
+    if (!ratios || !indices || !count || !draws || count > std::numeric_limits<int>::max())
+      throw std::invalid_argument("Invalid Pathfinder resampling size");
+    Log logger;
+    tbb::task_arena arena(1);
+    arena.execute([&]() { ps::pathfinder_resample(ratios, count, seed, indices, draws, logger); });
+    message(logs, log_cap, logger.text.c_str());
+    return 0;
+  } catch (const std::exception& e) { message(err, cap, e.what()); }
+  catch (...) { message(err, cap, "Unknown native Pathfinder resampling error"); }
   return -1;
 }
 extern "C" int ps_state_draw(void* ptr, uint32_t seed, double* out, size_t rows, size_t cols,

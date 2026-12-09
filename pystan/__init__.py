@@ -8,6 +8,7 @@ from ._external import ExternalFunction
 from ._notebook import NotebookInference
 from ._optimizer_state import OptimizerSession, OptimizerState, load_checkpoint
 from ._partial import PartialInference, PartialStream, read_partial
+from ._pathfinder_state import PathfinderCollection, PathfinderSession, PathfinderState
 from ._progress import HistoryBatch
 from ._restarts import InferenceRuns
 from ._result_io import FitArchive, load_fit, open_fit
@@ -16,7 +17,7 @@ from ._sampler_state import SamplerSession, SamplerState
 from ._session import InferenceSession, SessionStatus
 from ._stream import BatchJournal, open_history, read_batches
 from ._tuning import SamplingTuning
-from ._variational_state import VariationalSession, VariationalState
+from ._variational_state import EtaAdaptationState, VariationalSession, VariationalState
 from .diagnostics import check_hmc_diagnostics
 from .fit import (
     StanFit,
@@ -54,6 +55,10 @@ __all__ = [
     "OptimizerState",
     "VariationalSession",
     "VariationalState",
+    "EtaAdaptationState",
+    "PathfinderSession",
+    "PathfinderCollection",
+    "PathfinderState",
     "load_checkpoint",
     "SessionStatus",
     "BatchJournal",

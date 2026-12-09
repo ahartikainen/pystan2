@@ -478,8 +478,9 @@ with model.load_checkpoint("vi-checkpoint.zip") as vi:
     fit = vi.result(draws=1000, seed=123)
 ```
 
-Snapshot draws and generated quantities use an independent RNG. A checkpoint
-is supported after eta adaptation, not partway through it. The meanfield scale
+Snapshot draws and generated quantities use an independent RNG. Checkpoints
+are supported during eta adaptation when `defer_adaptation=True` is selected,
+and after adaptation in either mode. The meanfield scale
 is log standard deviation; fullrank scale is the lower covariance factor.
 `state.covariance()` constructs the covariance on demand.
 
@@ -564,11 +565,12 @@ binary, compatible runtime, original settings and trusted input, as described
 above. Cross-process continuation has been tested with a synthetic native
 plugin; real Stan numerical equivalence is a separate CI requirement. Each explicit chain is single-threaded. Independent chains can run in parallel
 through `samplers()`. In-flight cancellation, ordinary service history callbacks,
-and checkpoints inside a line search, eta adaptation or a Hamiltonian transition
+and checkpoints inside a line search or a Hamiltonian transition
 are not supported. Use ordinary inference services for those existing features
-that do not require explicit checkpoints. Native ABI 21 changes the state draw
-interface to support strided output. NUTS uses native payload version 2, static
-HMC version 3 and Newton version 1. Earlier checkpoints require their exact older
+that do not require explicit checkpoints. Native ABI 22 includes checkpointable deferred ADVI adaptation and explicit
+Pathfinder. The state draw interface supports strided output. NUTS uses native
+payload version 2, static HMC version 3, Newton version 1, ADVI version 2 and
+Pathfinder version 1. Earlier checkpoints require their exact older
 compiled model and compatible extension; do not expect to restore them after a
 rebuild.
 
@@ -636,3 +638,104 @@ snapshot draws directly into a disk-backed buffer. Its returned fit excludes the
 center row, and drawing does not mutate the training RNG. These synchronous
 iterators are building blocks for live displays, not the existing notebook
 service dashboard. Do not expect callbacks within a native step.
+
+
+### Checkpointable ADVI eta adaptation
+
+The default `variational_session()` still runs the native eta search eagerly.
+Opt in to deferred adaptation to inspect it or checkpoint between stochastic
+updates, including inside a candidate's update schedule:
+
+```python
+with model.variational_session(
+    data, algorithm="fullrank", defer_adaptation=True, adapt_iter=50, seed=42
+) as vi:
+    vi.adapt(25)
+    print(vi.state.adaptation.to_xarray())
+    vi.save("eta.zip")
+
+with model.load_checkpoint("eta.zip") as vi:
+    vi.adapt()  # Finish the remaining eta search; does not train afterwards.
+    vi.advance(1000)
+    fit = vi.result(draws=2000, seed=123, draws_path="vi.npy")
+```
+
+The native candidate grid is 100, 10, 1, 0.1 and 0.01. The controller
+retains the initial ELBO, candidate ELBOs, selection comparison, iteration
+counter, distribution, gradient accumulators and MIXMAX RNG state. Failed
+candidate ELBOs appear as missing values rather than successful scores.
+`state.adaptation` is `None` when the deferred interface was not requested.
+`state.iteration` counts training updates only. While adaptation is active,
+`advance()` and `result()` are refused. `adapt(n)` stops at selection even
+if the requested budget remains. Checkpointing cannot interrupt a gradient
+calculation or an ELBO evaluation. Deferred mode rejects nonfinite intermediate
+numerical states; the eager Stan service retains its own divergence handling.
+Real-Stan equality with eager adaptation is tested separately in CI.
+
+### Explicit Pathfinder searches and path collections
+
+The explicit search owns Stan's L-BFGS minimizer and calls its Taylor and
+ELBO routines at complete optimization iterations. The best successful
+Gaussian approximation, curvature pairs, diagonal curvature and RNG are
+checkpointed along with the minimizer. The displayed search `lp` and gradient
+are the proportional log density and its gradient in unconstrained coordinates.
+The Taylor approximation consistently uses differences of minimized negative
+log-density gradients from the first iteration. It is not a byte-for-byte
+reproduction of the ordinary Pathfinder service: snapshots use fresh proposal
+and generated-quantity draws, not the ELBO evaluation draws. Failed native
+steps may poison the session; restore a prior checkpoint in that case.
+
+```python
+with model.pathfinder_session(data, seed=42, history_size=5) as path:
+    path.advance(5)
+    print(path.state.to_xarray())
+    path.save("path.zip")
+
+with model.load_checkpoint("path.zip") as path:
+    path.advance(20)
+    fit = path.result(draws=1000, seed=123)
+    covariance = path.state.covariance()
+```
+
+Check `state.has_approximation` before requesting draws or covariance.
+Dense and low-rank factor layouts are retained. The covariance is of the
+selected Gaussian approximation, not the covariance of posterior draws.
+`iter_states()` yields completed state snapshots. Convergence or a failed
+line search ends a path; its last valid approximation may still be inspected.
+Explicit initial positions default to zero, as for the other explicit APIs.
+For diverse paths, supply `initials` explicitly. Distinct IDs select different
+search and snapshot RNG streams; the path's initialization need not depend on
+its ID.
+
+```python
+with model.pathfinders(data, num_paths=4, parallel_paths=2, seed=42) as paths:
+    paths.advance(5)
+    paths.save("paths.zip")
+
+with model.load_checkpoint("paths.zip") as paths:
+    paths.advance(20)
+    proposals = paths.result(draws=1000, seed=123)
+    fit = paths.result(
+        draws=1000,
+        seed=123,
+        psis_resample=True,
+        num_multi_draws=2000,
+        proposal_path="proposals.npy",
+        draws_path="resampled.npy",
+    )
+```
+
+Collections can contain paths at different iteration counts. Advancement
+allocates the requested budget to every active path; snapshots require a
+successful approximation from every path. Raw output has the
+`pathfinder_proposals` group, not `posterior`. Optional PSIS uses Stan's own
+weights over the path-specific log importance ratios, excluding zero-density
+proposals and rejecting undefined ratios. The resampling RNG has a separate
+seed derived from the snapshot seed (or specify `resample_seed`); warnings
+from Stan are retained in `fit.messages`. `draws` is per path; the final
+resampled count is `num_multi_draws`. Disk-backed proposal and result arrays
+are supported, but importance ratios, weights and index arrays still occupy
+memory. Neither drawing nor resampling advances the search. These APIs
+checkpoint between complete iterations, not inside line searches or proposal
+ELBO evaluations. Live explicit-session notebook controls and recovery of
+valid sub-blocks after a failed native operation remain outside this update.
