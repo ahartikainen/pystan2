@@ -9,9 +9,17 @@ on:
         type: boolean
         default: false
       macos_only:
-        description: Run only macOS validation (Intel and Apple Silicon)
+        description: Run only macOS validation (use macos_arch to select runners)
         type: boolean
         default: false
+      macos_arch:
+        description: macOS architecture (only used when macos_only is checked)
+        type: choice
+        options:
+          - both
+          - intel
+          - arm64
+        default: both
 
 permissions:
   contents: read
@@ -35,11 +43,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Keep automatic CI on Linux; the manual switch runs both macOS architectures.
+        # Keep automatic CI on Linux; manual runs can isolate either macOS architecture.
         include: >-
           ${{ fromJSON(
             (github.event_name == 'workflow_dispatch' && inputs.macos_only)
-            && '[{"os":"macos-15-intel","python":"3.13","compiler":"clang++","cold":false},{"os":"macos-15","python":"3.13","compiler":"clang++","cold":false}]'
+            && (
+              (inputs.macos_arch == 'intel' && '[{"os":"macos-15-intel","python":"3.13","compiler":"clang++","cold":false}]')
+              || (inputs.macos_arch == 'arm64' && '[{"os":"macos-15","python":"3.13","compiler":"clang++","cold":false}]')
+              || '[{"os":"macos-15-intel","python":"3.13","compiler":"clang++","cold":false},{"os":"macos-15","python":"3.13","compiler":"clang++","cold":false}]'
+            )
             || '[{"os":"ubuntu-latest","python":"3.12","compiler":"g++","cold":true},{"os":"ubuntu-latest","python":"3.14","compiler":"clang++","cold":false}]'
           ) }}
     runs-on: ${{ matrix.os }}
@@ -52,6 +64,14 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
+      - name: Report macOS architecture and compiler
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          uname -m
+          python -c "import platform, sys; print(sys.version); print(platform.machine()); assert platform.machine() == '${{ matrix.os == 'macos-15-intel' && 'x86_64' || 'arm64' }}'"
+          clang++ --version
+          sysctl -n hw.memsize
       - name: Install matching LLD for Clang ThinLTO
         if: matrix.os == 'ubuntu-latest' && matrix.compiler == 'clang++'
         shell: bash

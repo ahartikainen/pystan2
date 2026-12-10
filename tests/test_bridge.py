@@ -597,10 +597,20 @@ def test_advi_history(fake_model, algorithm):
 
 @pytest.mark.bridge
 @pytest.mark.parametrize("method", ["optimize", "vi"])
-def test_history_batches(fake_model, method):
+@pytest.mark.parametrize("delivery", ["poll", "coalesced", "split"])
+def test_history_batches(fake_model, method, delivery, monkeypatch):
     import threading
+    from concurrent.futures import wait
 
-    from pystan import HistoryBatch
+    from pystan import HistoryBatch, _progress
+    from pystan import model as model_module
+
+    if delivery != "poll":
+        # Force the final drain to receive all published rows at once, regardless
+        # of runner speed or scheduling. Then exercise both valid batch layouts.
+        monkeypatch.setattr(model_module, "wait", lambda futures, **_: wait(futures))
+        if delivery == "split":
+            monkeypatch.setattr(_progress, "batch_rows", lambda width: 1)
 
     caller = threading.get_ident()
     batches = []
@@ -618,7 +628,15 @@ def test_history_batches(fake_model, method):
     fit = getattr(fake_model, method)(
         seed=991, save_history=False, on_history=collect, progress=events.append, **options
     )
-    assert len(batches) >= 2
+    expected_rows = 2 if method == "vi" else 3
+    assert len(fit.history_array) == expected_rows
+    assert batches
+    assert all(len(batch.values) > 0 for batch in batches)
+    assert batches[-1].stop == expected_rows
+    if delivery == "coalesced":
+        assert len(batches) == 1
+    elif delivery == "split":
+        assert len(batches) == expected_rows
     np.testing.assert_array_equal(np.concatenate([b.values for b in batches]), fit.history_array)
     assert all(b.columns == fit.history_columns for b in batches)
     assert fit.metadata["settings"]["save_history"] is True

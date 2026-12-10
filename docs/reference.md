@@ -1767,7 +1767,9 @@ model.notebook(data, method="vi", trace="elbo", eval_elbo=10)
 read-only copied `float64` rows, scalar `columns`, zero-based `start`/`stop`
 offsets and the service name. It implies retained history even if
 `save_history=False`. Every published row is delivered once, including rows
-written before the first polling interval and the final rows. ADVI's actual
+written before the first polling interval and the final rows. Batch sizes and
+callback counts depend on polling and scheduling; a short run may deliver all
+history in a single batch. ADVI's actual
 iteration coordinate is the first column; optimizer coordinates are state-row
 indices. No callback executes on the Stan service thread. Callbacks that
 raise request cooperative cancellation and propagate the original error.
