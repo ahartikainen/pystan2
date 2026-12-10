@@ -1907,3 +1907,44 @@ patch base is `ee0d593`; the supplied CI run checked out `0fa7b68f`.
   includes an ordinary nonempty scalar parameter alongside empty parameters;
   complete zero-parameter inference algorithms are not claimed validated.
   Full inference suite, Windows/macOS and clean-wheel installation not rerun.
+
+### Parallel standalone batches, memory-aware chunks and Jacobian products
+
+- Add opt-in native TBB parallel row evaluation to both batch framing paths,
+  retaining serial defaults, ordered results/messages, row-local AD scopes,
+  and indexed failures. Parallel rows require `threads=1` to avoid nested
+  independent thread budgets. Existing serial ABI entry points remain intact.
+- JVP uses a single forward-mode pass; VJP accumulates output adjoints and
+  performs a single reverse sweep. Both retain real/imaginary complex and
+  nested tuple coordinate conventions, including empty derivative axes.
+- Automatic chunks target combined encoded input/output bytes and row count;
+  dynamic result shape is obtained from the first actual row. Preallocated
+  output and shared argument encoding preserve order and avoid retaining
+  all intermediate results. Fixed the ctypes cast/from_buffer ownership
+  cycle that retained entire payloads until cyclic GC. The regression test
+  confirms immediate release of the buffer export with cyclic GC disabled.
+- Native Stan 2.40.0 / Math 5.4.0, stanc3 2.40.0, Clang 17, Python 3.13.5,
+  Linux -O1: **43 passed**, 68 deselected in the targeted native suite, and
+  **92 passed, 3 skipped**, 43 deselected in the targeted non-native suite.
+  Includes all seven evaluation modes, 12,000-coordinate products, nested
+  reduce_sum, malformed wire frames, concurrent callers, zero axes, ordered
+  error recovery and batches spanning default chunk boundaries. Ruff 0.17.6
+  lint and format checks passed (164 files).
+- Reproducible benchmark: `python -m benchmarks.standalone_parallel --repeats 5`.
+  Seven cases passed numerical equivalence checks. Warm-call paired median
+  timings: for an elementwise nonlinear vector function at 1,024 coordinates,
+  dense Jacobian + direction took 30.882 ms versus JVP 0.353 ms (87.45x),
+  dense Jacobian + cotangent took 31.268 ms versus VJP 0.313 ms (99.76x).
+  For 256 gradients of a nonlinear 1,024-coordinate function with 12 loop
+  steps, 1/2/4 batch workers took 116.353/75.193/41.720 ms (2.79x at four).
+  At 512 rows of 2,048 coordinates, 64 MiB vs 512 KiB chunk budgets yielded
+  peak traced Python allocations of 9,464,752 vs 599,611 bytes (15.78x lower),
+  excluding the preallocated input and native memory; median batch times
+  were 10.749 vs 9.838 ms. Five alternating warm repetitions, no compilation
+  timed, BLAS restricted to one thread. Synthetic measurements are not general
+  speedup guarantees.
+- The chunk budget is a wire-size target, not a hard memory cap for the
+  process, individual row, native AD arena or materialized output. Final
+  results remain subject to the 1 GiB limit. Parallel RNG/void batches,
+  streaming outputs, and zero-copy output are not included. Windows/macOS,
+  the full inference suite and a clean-wheel install were not rerun.

@@ -55,7 +55,12 @@ def test_batch_contract_and_lazy_build(monkeypatch, tmp_path):
             calls.append((sig, args, threads))
             return np.array([4.0, 3.0, 2.0, 1.0, 0.0])
 
-        def evaluate_batch(self, sig, rows, threads, *, secondary_result=None):
+        def _batch_entry(self, rows, workers):
+            return None, bool(rows.shared)
+
+        def evaluate_batch(
+            self, sig, rows, threads, *, secondary_result=None, workers=1, message_sink=None
+        ):
             calls.append((sig, rows, threads))
             if sig.result.base == "int":
                 return [int(row[0]) for row in rows]

@@ -4,6 +4,8 @@
 #include <stan/services/util/create_rng.hpp>
 #include <stan/math/rev/core/chainablestack.hpp>
 #include <tbb/task_arena.h>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
 #include <algorithm>
 #include <cstring>
 #include <complex>
@@ -168,7 +170,7 @@ extern "C" PS_FUNCTION_EXPORT int ps_functions_call(uint32_t index, const uint8_
 
 // Additive ABI-1 entry point. Each frame has its own decoder and AD scope;
 // errors discard the whole response, with the failing row identified.
-static int ps_functions_batch_impl(bool shared_layout, uint32_t index, const uint8_t* input,
+static int ps_functions_batch_impl(bool shared_layout, bool parallel_rows, uint32_t index, const uint8_t* input,
     size_t input_size, uint32_t seed, uint32_t chain, int32_t threads, uint8_t** result,
     size_t* result_size, char* error, size_t error_size) noexcept {
   if (result) *result = nullptr;
@@ -217,7 +219,108 @@ static int ps_functions_batch_impl(bool shared_layout, uint32_t index, const uin
     response.u64(count);
     std::ostringstream messages;
     tbb::task_arena arena(threads);
-    arena.execute([&] {
+    if (parallel_rows) {
+      // A parallel chunk keeps one encoded result per row until ordered merge.
+      // Bound descriptor overhead even for callers bypassing Python chunking.
+      require(count <= 65536, "Too many rows in standalone parallel batch chunk");
+      require(threads <= 256, "Too many standalone batch workers");
+#ifndef STAN_THREADS
+      throw std::runtime_error("Parallel standalone batches require STAN_THREADS");
+#else
+      std::vector<Frame> rows;
+      rows.reserve(count);
+      for (size_t row = 0; row < count; ++row) {
+        try {
+          if (shared_layout) {
+            const auto* start = batch.p;
+            for (const auto& common : shared) {
+              if (!common.data) {
+                const auto f = frame();
+                require(f.size >= 8 && f.size % 8 == 0, "Invalid standalone argument frame");
+              }
+            }
+            rows.push_back({start, size_t(batch.p - start)});
+          } else rows.push_back(frame());
+        } catch (const std::exception& e) {
+          throw std::runtime_error("Standalone batch row " + std::to_string(row) + ": " + e.what());
+        }
+      }
+      batch.done();
+      struct RowResult { std::vector<uint8_t> bytes; std::string text, error; };
+      std::vector<RowResult> results(count);
+      std::mutex budget_mutex;
+      size_t retained = 16;  // batch count and final message length
+      arena.execute([&] {
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, count), [&](const auto& range) {
+          stan::math::ChainableStack stack;
+          std::vector<uint8_t> scratch;
+          for (size_t row = range.begin(); row < range.end(); ++row) {
+            // Do not let a nested Stan TBB operation steal another outer row
+            // on this thread while its reverse-mode tape is active.
+            tbb::this_task_arena::isolate([&] {
+              auto& dst = results[row];
+              try {
+                auto f = rows[row];
+                if (shared_layout) {
+                  Decoder varying(f.data, f.size);
+                  scratch.clear();
+                  for (const auto& common : shared) {
+                    Frame part = common;
+                    if (!part.data) {
+                      const size_t size = varying.count(varying.remaining);
+                      require(size <= varying.remaining, "Truncated standalone argument frame");
+                      part = {varying.p, size};
+                      varying.p += size;
+                      varying.remaining -= size;
+                    }
+                    require(part.size <= ps_state::max_bytes - scratch.size(), "Standalone batch row too large");
+                    scratch.insert(scratch.end(), part.data, part.data + part.size);
+                  }
+                  varying.done();
+                  f = {scratch.data(), scratch.size()};
+                }
+                Decoder args(f.data, f.size);
+                Encoder output;
+                std::ostringstream stream;
+                stan::math::nested_rev_autodiff nested;
+                // The Python API only permits deterministic functions here.
+                auto rng = stan::services::util::create_rng(seed, chain);
+                dispatch(index, args, rng, stream, output);
+                args.done();
+                auto text = stream.str();
+                {
+                  std::lock_guard<std::mutex> lock(budget_mutex);
+                  require(output.bytes.size() <= ps_state::max_bytes - retained &&
+                          text.size() <= ps_state::max_bytes - retained - output.bytes.size(),
+                          "Stan function batch output too large");
+                  retained += output.bytes.size() + text.size();
+                }
+                dst.bytes = std::move(output.bytes);
+                dst.text = std::move(text);
+              } catch (const std::exception& e) {
+                dst.error = e.what();
+                if (dst.error.empty()) dst.error = "Unknown standalone exception";
+              } catch (...) {
+                dst.error = "Unknown standalone exception";
+              }
+            });
+          }
+        });
+      });
+      // Prefer the lowest failing row, independently of scheduling. Do not
+      // publish any result or message if a row failed.
+      for (size_t row = 0; row < count; ++row)
+        if (!results[row].error.empty())
+          throw std::runtime_error("Standalone batch row " + std::to_string(row) + ": " + results[row].error);
+      response.bytes.reserve(retained);
+      for (auto& row : results) {
+        response.bytes.insert(response.bytes.end(), row.bytes.begin(), row.bytes.end());
+        messages << row.text;
+        std::vector<uint8_t>().swap(row.bytes);
+        std::string().swap(row.text);
+      }
+#endif
+    } else arena.execute([&] {
       stan::math::ChainableStack stack;
       auto rng = stan::services::util::create_rng(seed, chain);
       for (size_t row = 0; row < count; ++row) {
@@ -270,13 +373,28 @@ static int ps_functions_batch_impl(bool shared_layout, uint32_t index, const uin
 extern "C" PS_FUNCTION_EXPORT int ps_functions_batch(uint32_t index, const uint8_t* input,
     size_t input_size, uint32_t seed, uint32_t chain, int32_t threads, uint8_t** result,
     size_t* result_size, char* error, size_t error_size) noexcept {
-  return ps_functions_batch_impl(false, index, input, input_size, seed, chain, threads,
+  return ps_functions_batch_impl(false, false, index, input, input_size, seed, chain, threads,
                                  result, result_size, error, error_size);
 }
 // Additive ABI-1 compact layout: shared argument frames are stored once.
 extern "C" PS_FUNCTION_EXPORT int ps_functions_batch_shared(uint32_t index, const uint8_t* input,
     size_t input_size, uint32_t seed, uint32_t chain, int32_t threads, uint8_t** result,
     size_t* result_size, char* error, size_t error_size) noexcept {
-  return ps_functions_batch_impl(true, index, input, input_size, seed, chain, threads,
+  return ps_functions_batch_impl(true, false, index, input, input_size, seed, chain, threads,
+                                 result, result_size, error, error_size);
+}
+
+// Additive ABI-1 parallel symbols; the threads parameter is the total TBB
+// arena concurrency, rather than a separate inner-thread multiplier.
+extern "C" PS_FUNCTION_EXPORT int ps_functions_batch_parallel(uint32_t index, const uint8_t* input,
+    size_t input_size, uint32_t seed, uint32_t chain, int32_t workers, uint8_t** result,
+    size_t* result_size, char* error, size_t error_size) noexcept {
+  return ps_functions_batch_impl(false, true, index, input, input_size, seed, chain, workers,
+                                 result, result_size, error, error_size);
+}
+extern "C" PS_FUNCTION_EXPORT int ps_functions_batch_shared_parallel(uint32_t index, const uint8_t* input,
+    size_t input_size, uint32_t seed, uint32_t chain, int32_t workers, uint8_t** result,
+    size_t* result_size, char* error, size_t error_size) noexcept {
+  return ps_functions_batch_impl(true, true, index, input, input_size, seed, chain, workers,
                                  result, result_size, error, error_size);
 }

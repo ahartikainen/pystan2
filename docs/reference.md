@@ -628,15 +628,19 @@ Current scope: functions with implicit model target/Jacobian accumulators
 names and reasons are available in `functions.unsupported`; if no supported
 wrapper remains, compilation raises an error. The [standalone derivative API](function-gradients.md)
 provides `gradient`, mixed-mode `hessian` and matrix-free `hvp` for scalar-real
-results, and `jacobian` for differentiable real, complex or tuple results. All use
+results, and `jacobian`, matrix-free `jvp` and `vjp` for differentiable real,
+complex or tuple results. All use
 ordered active argument selection, C-order array flattening, tuple field order,
 and real/imaginary coordinate pairs for complex elements. Integer tuple fields
 are passive and omitted from derivative axes. This is real-coordinate AD,
 not a holomorphic derivative or a Wirtinger convention.
 `StanFunction.batch` adds a leading batch dimension for deterministic numeric
-values and all four derivative methods, using one native call. Tuple arguments
+values and all six derivative methods, using memory-aware native chunks.
+`batch_workers` opts into parallel rows in one TBB arena (`threads=1`);
+`chunk_bytes` and `chunk_rows` tune temporary encoded data sizes and rows per
+call. Tuple arguments
 are sequences of rows and scalar tuple outputs stack fieldwise. Arrays of tuples
-remain nested lists per row. Shared argument wire values are transmitted once.
+remain nested lists per row. Shared argument wire values are transmitted once per chunk.
 Zero-row batches return correctly typed empty outputs without native evaluation;
 container-valued outputs need an explicit `result_shape` when no rows exist to
 establish their dimensions (see the [batch API](function-gradients.md#native-batches)).

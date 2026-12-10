@@ -70,45 +70,64 @@ template <class T> struct Active<std::vector<T>> {
 # Keep the original result shape on the wire, and collect output scalars in
 # the very same C order. Sweep each output separately, resetting adjoints even
 # when output elements alias the same var or a selected input.
-_JACOBIAN_OUTPUT = r"""
+# Shared result traversal for reverse and forward products. Writer controls
+# scalar serialization and collection; container ordering is defined once.
+_COORDINATE_OUTPUT = r"""
 namespace ps_functions {
-template <class T> struct ReverseOutput;
-template <> struct ReverseOutput<ADScalar> {
+template <class T, class Writer> struct CoordinateOutput;
+template <class Writer> struct CoordinateOutput<typename Writer::Scalar, Writer> {
+  static void write(Encoder& out, const typename Writer::Scalar& x,
+                    typename Writer::Coordinates& outputs) {
+    Writer::write(out, x, outputs);
+  }
+};
+template <class Writer> struct CoordinateOutput<int, Writer> {
+  static void write(Encoder& out, int x, typename Writer::Coordinates&) { Codec<int>::write(out, x); }
+};
+template <class Writer> struct CoordinateOutput<std::complex<typename Writer::Scalar>, Writer> {
+  using Scalar = typename Writer::Scalar;
+  static void write(Encoder& out, const std::complex<Scalar>& x, typename Writer::Coordinates& outputs) {
+    CoordinateOutput<Scalar, Writer>::write(out, x.real(), outputs);
+    CoordinateOutput<Scalar, Writer>::write(out, x.imag(), outputs);
+  }
+};
+template <class Writer, class... T> struct CoordinateOutput<std::tuple<T...>, Writer> {
+  static void write(Encoder& out, const std::tuple<T...>& x, typename Writer::Coordinates& outputs) {
+    std::apply([&](const auto&... items) { (CoordinateOutput<T, Writer>::write(out, items, outputs), ...); }, x);
+  }
+};
+template <class T, int R, int C, class Writer> struct CoordinateOutput<Eigen::Matrix<T, R, C>, Writer> {
+  static void write(Encoder& out, const Eigen::Matrix<T, R, C>& x,
+                    typename Writer::Coordinates& outputs) {
+    if constexpr (R == 1 || C == 1) out.u64(x.size());
+    else { out.u64(x.rows()); out.u64(x.cols()); }
+    for (Eigen::Index r = 0; r < x.rows(); ++r)
+      for (Eigen::Index c = 0; c < x.cols(); ++c)
+        CoordinateOutput<T, Writer>::write(out, x(r, c), outputs);
+  }
+};
+template <class T, class Writer> struct CoordinateOutput<std::vector<T>, Writer> {
+  static void write(Encoder& out, const std::vector<T>& x, typename Writer::Coordinates& outputs) {
+    out.u64(x.size());
+    for (const auto& item : x) CoordinateOutput<T, Writer>::write(out, item, outputs);
+  }
+};
+} // namespace ps_functions
+"""
+
+_JACOBIAN_OUTPUT = (
+    _COORDINATE_OUTPUT
+    + r"""
+namespace ps_functions {
+struct ReverseWriter {
+  using Scalar = ADScalar;
+  using Coordinates = ADInputs;
   static void write(Encoder& out, const ADScalar& x, ADInputs& outputs) {
     out.ieee(x.val());
     outputs.push_back(x);
   }
 };
-template <> struct ReverseOutput<int> {
-  static void write(Encoder& out, int x, ADInputs&) { Codec<int>::write(out, x); }
-};
-template <> struct ReverseOutput<std::complex<ADScalar>> {
-  static void write(Encoder& out, const std::complex<ADScalar>& x, ADInputs& outputs) {
-    ReverseOutput<ADScalar>::write(out, x.real(), outputs);
-    ReverseOutput<ADScalar>::write(out, x.imag(), outputs);
-  }
-};
-template <class... T> struct ReverseOutput<std::tuple<T...>> {
-  static void write(Encoder& out, const std::tuple<T...>& x, ADInputs& outputs) {
-    std::apply([&](const auto&... items) { (ReverseOutput<T>::write(out, items, outputs), ...); }, x);
-  }
-};
-template <class T, int R, int C> struct ReverseOutput<Eigen::Matrix<T, R, C>> {
-  static void write(Encoder& out, const Eigen::Matrix<T, R, C>& x,
-                    ADInputs& outputs) {
-    if constexpr (R == 1 || C == 1) out.u64(x.size());
-    else { out.u64(x.rows()); out.u64(x.cols()); }
-    for (Eigen::Index r = 0; r < x.rows(); ++r)
-      for (Eigen::Index c = 0; c < x.cols(); ++c)
-        ReverseOutput<T>::write(out, x(r, c), outputs);
-  }
-};
-template <class T> struct ReverseOutput<std::vector<T>> {
-  static void write(Encoder& out, const std::vector<T>& x, ADInputs& outputs) {
-    out.u64(x.size());
-    for (const auto& item : x) ReverseOutput<T>::write(out, item, outputs);
-  }
-};
+template <class T> using ReverseOutput = CoordinateOutput<T, ReverseWriter>;
 inline void write_jacobian(Encoder& out, const ADInputs& inputs,
                            const ADInputs& outputs) {
   // Include matrix dimensions and the trailing message length in the budget.
@@ -125,8 +144,42 @@ inline void write_jacobian(Encoder& out, const ADInputs& inputs,
     for (const auto& x : inputs) out.ieee(x.adj());
   }
 }
+inline void write_vjp(Encoder& out, const ADInputs& inputs, const ADInputs& outputs,
+                      const Eigen::VectorXd& cotangent) {
+  require(size_t(cotangent.size()) == outputs.size(), "Wrong standalone VJP cotangent length");
+  out.u64(inputs.size());
+  if (inputs.empty()) return;
+  if (outputs.empty()) {
+    for (size_t i = 0; i < inputs.size(); ++i) out.ieee(0.0);
+    return;
+  }
+  stan::math::set_zero_all_adjoints_nested();
+  // Repeated or aliased outputs accumulate their cotangent seeds.
+  for (size_t i = 0; i < outputs.size(); ++i) outputs[i].adj() += cotangent(i);
+  stan::math::grad();
+  for (const auto& x : inputs) out.ieee(x.adj());
+}
 } // namespace ps_functions
 """
+)
+
+_FORWARD_OUTPUT = (
+    _COORDINATE_OUTPUT
+    + r"""
+namespace ps_functions {
+struct ForwardWriter {
+  using Scalar = stan::math::fvar<double>;
+  using Coordinates = std::vector<double>;
+  static void write(Encoder& out, const Scalar& x, Coordinates& outputs) {
+    out.ieee(x.val_);
+    outputs.push_back(x.d_);
+  }
+};
+template <class T> using ForwardOutput = CoordinateOutput<T, ForwardWriter>;
+} // namespace ps_functions
+"""
+)
+
 
 # Stan's mixed-mode hessian functor takes a flat Eigen vector. Reconstruct the
 # original argument containers from the same C-order layout used by gradient.
@@ -235,10 +288,10 @@ def _target(cpp, sig):
 
 
 def _active_arguments(sig, wrt, method="gradient"):
-    if method == "jacobian":
+    if method in {"jacobian", "jvp", "vjp"}:
         if sig.rng or not sig.result.differentiable:
             raise ValueError(
-                "jacobian requires a deterministic real-valued or complex/tuple Stan result with differentiable coordinates"
+                f"{method} requires a deterministic real-valued or complex/tuple Stan result with differentiable coordinates"
             )
     elif sig.rng or sig.result.base != "real" or sig.result.rank != 0:
         raise ValueError(f"{method} requires a deterministic scalar-real Stan result")
@@ -281,23 +334,27 @@ def _decode_arguments(sig):
     return lines, names
 
 
-def _gradient_dispatch(cpp, sig, active, *, jacobian=False):
+def _gradient_dispatch(cpp, sig, active, *, jacobian=False, vjp=False):
     target = _target(cpp, sig)
     lines, names = _decode_arguments(sig)
+    if vjp:
+        lines.insert(-1, "auto cotangent = Codec<Eigen::VectorXd>::read(args);")
     lines.append("ADInputs inputs;")
     for i in active:
         lines.append(f"auto ad{i} = Active<{sig.arguments[i].cpp}>::convert(arg{i}, inputs);")
         names[i] = f"ad{i}"
     invocation = ", ".join([*names, "&messages"])
     lines.append(f"auto value = {target}({invocation});")
-    if jacobian:
+    if jacobian or vjp:
         lines += [
             f"using Expected = Active<{sig.result.cpp}>::type;",
             "static_assert(std::is_same_v<decltype(value), Expected>,",
             '              "Selected arguments do not produce a Stan autodiff result");',
             "ADInputs outputs;",
             "ReverseOutput<Expected>::write(out, value, outputs);",
-            "write_jacobian(out, inputs, outputs);",
+            "write_vjp(out, inputs, outputs, cotangent);"
+            if vjp
+            else "write_jacobian(out, inputs, outputs);",
             "}",
             "} // namespace ps_functions",
         ]
@@ -398,6 +455,42 @@ def _hessian_dispatch(cpp, sig, active, *, hvp=False):
     return "\n".join(lines) + "\n"
 
 
+def _jvp_dispatch(cpp, sig, active):
+    """One forward-mode evaluation with a real-coordinate tangent seed."""
+    target = _target(cpp, sig)
+    lines, names = _decode_arguments(sig)
+    lines.insert(-1, "auto direction = Codec<Eigen::VectorXd>::read(args);")
+    lines.append("std::vector<double> flat;")
+    for i in active:
+        lines.append(f"MixedInput<{sig.arguments[i].cpp}, double>::append(arg{i}, flat);")
+    lines += [
+        "const size_t n = flat.size();",
+        'require(size_t(direction.size()) == n, "Wrong standalone JVP direction length");',
+        "using Scalar = stan::math::fvar<double>;",
+        "Eigen::Matrix<Scalar, -1, 1> coordinates(n);",
+        "for (size_t i = 0; i < n; ++i) coordinates(i) = Scalar(flat[i], direction(i));",
+        "Eigen::Index offset = 0;",
+    ]
+    for i in active:
+        lines.append(
+            f"auto ad{i} = MixedInput<{sig.arguments[i].cpp}, Scalar>::read(arg{i}, coordinates, offset);"
+        )
+        names[i] = f"ad{i}"
+    invocation = ", ".join([*names, "&messages"])
+    lines += [
+        f"auto value = {target}({invocation});",
+        f"using Expected = typename MixedInput<{sig.result.cpp}, Scalar>::type;",
+        "static_assert(std::is_same_v<decltype(value), Expected>,",
+        '              "Selected arguments do not produce a Stan forward-mode result");',
+        "std::vector<double> tangent;",
+        "ForwardOutput<Expected>::write(out, value, tangent);",
+        "Codec<std::vector<double>>::write(out, tangent);",
+        "}",
+        "} // namespace ps_functions",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 class GradientCompiler:
     """Keep the frozen translation and build each derivative variant on demand."""
 
@@ -416,16 +509,22 @@ class GradientCompiler:
                 if method in {"hessian", "hvp"}:
                     helper = _HESSIAN_INPUT
                     dispatch = _hessian_dispatch(self._cpp, sig, active, hvp=method == "hvp")
+                elif method == "jvp":
+                    helper = _HESSIAN_INPUT + _FORWARD_OUTPUT
+                    dispatch = _jvp_dispatch(self._cpp, sig, active)
                 else:
                     jacobian = method == "jacobian"
-                    helper = _PROMOTE + (_JACOBIAN_OUTPUT if jacobian else "")
-                    dispatch = _gradient_dispatch(self._cpp, sig, active, jacobian=jacobian)
+                    vjp = method == "vjp"
+                    helper = _PROMOTE + (_JACOBIAN_OUTPUT if jacobian or vjp else "")
+                    dispatch = _gradient_dispatch(
+                        self._cpp, sig, active, jacobian=jacobian, vjp=vjp
+                    )
                 source = "\n".join([self._cpp, self._bridge, helper, dispatch])
                 try:
                     path = _build.build_model(
                         source,
                         self._root,
-                        derivatives="second" if method in {"hessian", "hvp"} else "first",
+                        derivatives="second" if method in {"hessian", "hvp", "jvp"} else "first",
                         _standalone_functions=True,
                         **self._options,
                     )
@@ -485,12 +584,12 @@ class GradientCompiler:
         return float(result[0]), result[1 : 1 + n], result[1 + n :].reshape(n, n)
 
     @staticmethod
-    def _direction(direction, n):
+    def _direction(direction, n, label="HVP direction"):
         direction, _ = _functions._argument(
             direction, _functions._type("Eigen::Matrix<double,-1,1>")
         )
-        if direction.shape != (n,):
-            raise ValueError(f"HVP direction must have shape ({n},)")
+        if n is not None and direction.shape != (n,):
+            raise ValueError(f"{label} must have shape ({n},)")
         return direction
 
     @staticmethod
@@ -515,7 +614,29 @@ class GradientCompiler:
             raise RuntimeError("Invalid standalone function HVP result shape")
         return float(result[0]), result[1 : 1 + n], result[1 + n :]
 
-    def batch(self, sig, rows, wrt, threads, method, direction, *, result_shape=None):
+    def product(self, sig, values, direction, wrt, threads, method):
+        active = _active_arguments(sig, wrt, method)
+        threads = _functions._integer(threads, "threads", 1, 2**31 - 1)
+        n = sum(_functions._coordinates(values[i], sig.arguments[i]) for i in active)
+        fixed = _functions._fixed_wire_size(sig.result)
+        m = _functions._fixed_coordinates(sig.result) if fixed is not None else None
+        direction = self._direction(
+            direction,
+            n if method == "jvp" else m,
+            "JVP direction" if method == "jvp" else "VJP cotangent",
+        )
+        t = _functions._type("Eigen::Matrix<double,-1,1>")
+        wire = replace(sig, index=0, arguments=(*sig.arguments, t))
+        library = self._library(sig, active, method)
+        value, product = library.evaluate(
+            wire, [*values, direction], 0, 1, threads, secondary_result=t
+        )
+        expected = _functions._coordinates(value, sig.result) if method == "jvp" else n
+        if product.shape != (expected,):
+            raise RuntimeError(f"Invalid standalone function {method} result shape")
+        return value, product
+
+    def batch(self, sig, rows, wrt, threads, method, direction, options, *, result_shape=None):
         active = _active_arguments(sig, wrt, method)
         b = len(rows)
         if b:
@@ -523,49 +644,84 @@ class GradientCompiler:
             n = sum(_functions._coordinates(first[i], sig.arguments[i]) for i in active)
         else:
             n = sum(rows.empty_coordinates(i) for i in active)
+        result_bytes = _functions._fixed_wire_size(sig.result)
+        m = _functions._fixed_coordinates(sig.result) if result_bytes is not None else None
+        if b == 0:
+            value, m = _functions._empty_batch_result(sig.result, result_shape)
         secondary = None
-        if method == "jacobian":
+        structured = method in {"jacobian", "jvp", "vjp"}
+        vector = _functions._type("Eigen::Matrix<double,-1,1>")
+        if structured:
             wire = replace(sig, index=0)
-            secondary = _functions._type("Eigen::Matrix<double,-1,-1>")
+            if method == "jacobian":
+                secondary = _functions._type("Eigen::Matrix<double,-1,-1>")
+                output_bytes = result_bytes + 16 + 8 * m * n if m is not None and b else None
+            else:
+                secondary = vector
+                output_bytes = (
+                    result_bytes + 8 + 8 * (m if method == "jvp" else n)
+                    if m is not None and b
+                    else None
+                )
         else:
             wire = replace(sig, index=0, result=_functions._type("std::vector<double>"))
             words = 1 + n + (n * n if method == "hessian" else n if method == "hvp" else 0)
-            if b * (words + 1) * 8 + 16 > 2**30:
-                raise ValueError("Standalone derivative batch exceeds the 1 GiB ABI limit")
-        if method == "hvp":
+            output_bytes = (words + 1) * 8
+        # Preserve the limit for materialized results, including the previous
+        # dense Hessian preflight (before lazy compilation).
+        if b and output_bytes is not None and b * output_bytes + 16 > _functions._ABI_LIMIT:
+            raise ValueError("Standalone derivative batch exceeds the 1 GiB ABI limit")
+        if method in {"hvp", "jvp", "vjp"}:
+            width = m if method == "vjp" else n
+            label = "VJP cotangent" if method == "vjp" else f"{method.upper()} direction"
             directions = np.asarray(direction)
             if directions.ndim == 1:
-                shared = self._direction(directions, n)
-                t = _functions._type("Eigen::Matrix<double,-1,1>")
-                rows = rows.with_column(t, shared, True)
-            elif directions.ndim == 2 and directions.shape == (b, n):
-                t = _functions._type("Eigen::Matrix<double,-1,1>")
-                _functions._argument(directions, replace(t, arrays=1))
-                rows = rows.with_column(t, directions, False)
+                shared = self._direction(directions, width, label)
+                rows = rows.with_column(vector, shared, True)
+            elif (
+                directions.ndim == 2
+                and directions.shape[0] == b
+                and (width is None or directions.shape[1] == width)
+            ):
+                directions, _ = _functions._argument(directions, replace(vector, arrays=1))
+                rows = rows.with_column(vector, directions, False)
             else:
-                raise ValueError(f"HVP batch direction must have shape ({n},) or ({b}, {n})")
-            wire = self._hvp_wire(sig)
+                dim = "M" if width is None else str(width)
+                raise ValueError(f"{label} must have shape ({dim},) or ({b}, {dim})")
+            wire = replace(wire, arguments=(*sig.arguments, vector))
         if b == 0:
-            value, m = _functions._empty_batch_result(sig.result, result_shape)
             if method == "jacobian":
                 return value, np.empty((0, m, n))
+            if method in {"jvp", "vjp"}:
+                return value, np.empty((0, m if method == "jvp" else n))
             gradient = np.empty((0, n))
             if method == "gradient":
                 return value, gradient
             return value, gradient, np.empty((0, n, n) if method == "hessian" else (0, n))
         library = self._library(sig, active, method)
-        results = library.evaluate_batch(wire, rows, threads, secondary_result=secondary)
-        if method == "jacobian":
-            for value, jac in results:
-                if jac.shape != (_functions._coordinates(value, sig.result), n):
-                    raise RuntimeError("Invalid standalone function Jacobian result shape")
-            values, jacobians = zip(*results, strict=True)
-            return _functions._stack_batch(list(values), sig.result), _functions._stack_batch(
-                jacobians
-            )
-        if any(result.shape != (words,) for result in results):
-            raise RuntimeError(f"Invalid standalone function {method} batch result shape")
-        flat = np.stack(results)
+
+        def validate(value, derivative):
+            if structured:
+                count = _functions._coordinates(value, sig.result)
+                shape = (count, n) if method == "jacobian" else (count if method == "jvp" else n,)
+                if derivative.shape != shape:
+                    raise RuntimeError(f"Invalid standalone function {method} result shape")
+            elif value.shape != (words,):
+                raise RuntimeError(f"Invalid standalone function {method} batch result shape")
+
+        result = _functions._execute_batch(
+            library,
+            wire,
+            rows,
+            threads,
+            options,
+            secondary_result=secondary,
+            output_bytes=output_bytes,
+            validate=validate,
+        )
+        if structured:
+            return result
+        flat = result
         value, gradient = flat[:, 0], flat[:, 1 : 1 + n]
         if method == "gradient":
             return value, gradient

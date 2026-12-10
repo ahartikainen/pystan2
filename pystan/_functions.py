@@ -16,6 +16,10 @@ import numpy as np
 
 from . import _build, _bundle
 
+_ABI_LIMIT = 2**30
+_DEFAULT_CHUNK_BYTES = 64 * 2**20
+_DEFAULT_CHUNK_ROWS = 4096
+
 # Parse the concrete wrappers emitted by the pinned stanc3 compiler, not the
 # Stan language or its templated function definitions. Fail closed if its
 # wrapper format changes. C++ types in generated dispatch are whitelisted.
@@ -225,6 +229,31 @@ def _encode_array(array, t):
     ).tobytes(order="C")
 
 
+def _wire_size(value, t):
+    """Encoded size, without materializing another numerical payload."""
+    if t.base == "tuple":
+        if t.arrays:
+            return 8 + sum(_wire_size(item, t.inner) for item in value)
+        return sum(_wire_size(item, field) for item, field in zip(value, t.fields, strict=True))
+    dims = np.shape(value)
+    prefix = 1
+    headers = 0
+    for dim in dims[: t.arrays]:
+        headers += prefix
+        prefix *= dim
+    headers += prefix * (t.rank - t.arrays)
+    return 8 * headers + math.prod(dims) * _wire_dtype(t).itemsize
+
+
+def _fixed_wire_size(t):
+    if t.rank:
+        return None
+    if t.base == "tuple":
+        sizes = [_fixed_wire_size(field) for field in t.fields]
+        return None if any(size is None for size in sizes) else sum(sizes)
+    return _wire_dtype(t).itemsize
+
+
 def _untyped_empty(value):
     # Python sequences of empty sequences contain neither values nor dtype
     # evidence. An ndarray, even an empty one, carries a declared dtype.
@@ -418,6 +447,14 @@ class _Library:
         if self.shared_batch_call is not None:
             self.shared_batch_call.argtypes = argtypes
             self.shared_batch_call.restype = ct.c_int
+        self.parallel_batch_call = getattr(self.dll, "ps_functions_batch_parallel", None)
+        self.parallel_shared_batch_call = getattr(
+            self.dll, "ps_functions_batch_shared_parallel", None
+        )
+        for call in (self.parallel_batch_call, self.parallel_shared_batch_call):
+            if call is not None:
+                call.argtypes = argtypes
+                call.restype = ct.c_int
         self.free = self.dll.ps_functions_free
         self.free.argtypes = [ct.c_void_p]
         self.free.restype = None
@@ -430,11 +467,14 @@ class _Library:
         error = ct.create_string_buffer(8192)
         # bytearray owns contiguous writable storage. Pass it directly to the
         # synchronous native call rather than allocating another full bytes copy.
-        pointer = (
-            ct.cast((ct.c_char * len(payload)).from_buffer(payload), ct.c_char_p)
-            if isinstance(payload, bytearray)
-            else payload
-        )
+        if isinstance(payload, bytearray) and payload:
+            # Keep the exported buffer alive only for this synchronous call.
+            # ctypes.cast on a from_buffer array can create an ownership cycle
+            # that retains entire batch payloads until cyclic GC runs.
+            backing = ct.c_char.from_buffer(payload)
+            pointer = ct.c_char_p(ct.addressof(backing))
+        else:
+            pointer = bytes(payload) if isinstance(payload, bytearray) else payload
         try:
             status = call(
                 sig.index,
@@ -458,11 +498,14 @@ class _Library:
                 self.free(output)
 
     @staticmethod
-    def _finish(reader):
+    def _finish(reader, message_sink=None):
         messages = bytes(reader.take(reader.count())).decode("utf-8", errors="replace")
         reader.done()
         if messages:
-            print(messages, end="")
+            if message_sink is None:
+                print(messages, end="")
+            else:
+                message_sink.append(messages)
 
     @staticmethod
     def _read_row(reader, sig, secondary_result):
@@ -478,21 +521,29 @@ class _Library:
         self._finish(reader)
         return result
 
-    def evaluate_batch(self, sig, rows, threads, *, secondary_result=None):
-        if self.batch_call is None:
-            raise _build.BuildError("Standalone library lacks native batching; recompile functions")
-        compact = (
-            self.shared_batch_call is not None
-            and isinstance(rows, _BatchRows)
-            and bool(rows.shared)
-        )
+    def _batch_entry(self, rows, workers):
+        if workers > 1:
+            plain, shared = self.parallel_batch_call, self.parallel_shared_batch_call
+        else:
+            plain, shared = self.batch_call, self.shared_batch_call
+        compact = shared is not None and isinstance(rows, _BatchRows) and bool(rows.shared)
+        call = shared if compact else plain
+        if call is None:
+            raise _build.BuildError(
+                "Standalone library lacks requested native batching; recompile functions"
+            )
+        return call, compact
+
+    def evaluate_batch(
+        self, sig, rows, threads, *, secondary_result=None, workers=1, message_sink=None
+    ):
+        call, compact = self._batch_entry(rows, workers)
         payload = _batch_payload(sig, rows, compact=compact)
-        call = self.shared_batch_call if compact else self.batch_call
-        reader = self._invoke(call, sig, payload, 0, 1, threads)
+        reader = self._invoke(call, sig, payload, 0, 1, workers if workers > 1 else threads)
         if reader.count() != len(rows):
             raise RuntimeError("Invalid standalone function batch result count")
         results = [self._read_row(reader, sig, secondary_result) for _ in rows]
-        self._finish(reader)
+        self._finish(reader, message_sink)
         return results
 
 
@@ -543,6 +594,163 @@ def _stack_batch(results, t=None):
         return out if t is None else out.astype(t.dtype, copy=False)
     except ValueError as exc:
         raise ValueError("Standalone batch requires equal result shapes for every row") from exc
+
+
+def _batch_storage(chunk, t, size):
+    if t.base == "tuple":
+        if t.arrays:
+            return [None] * size
+        return tuple(
+            _batch_storage(part, field, size) for part, field in zip(chunk, t.fields, strict=True)
+        )
+    return np.empty((size, *chunk.shape[1:]), dtype=chunk.dtype)
+
+
+def _store_batch(storage, chunk, t, start, stop):
+    if t.base == "tuple" and not t.arrays:
+        for dest, part, field in zip(storage, chunk, t.fields, strict=True):
+            _store_batch(dest, part, field, start, stop)
+    else:
+        storage[start:stop] = chunk
+
+
+@dataclass(frozen=True)
+class _BatchOptions:
+    workers: int
+    chunk_bytes: int
+    chunk_rows: int
+
+    @classmethod
+    def validate(cls, workers, chunk_bytes, chunk_rows, threads):
+        workers = _integer(workers, "batch_workers", 1, 256)
+        chunk_bytes = _integer(chunk_bytes, "chunk_bytes", 1, _ABI_LIMIT)
+        chunk_rows = _integer(chunk_rows, "chunk_rows", 1, 65536)
+        if workers > 1 and threads != 1:
+            raise ValueError("batch_workers > 1 requires threads=1 (one shared native arena)")
+        return cls(workers, chunk_bytes, chunk_rows)
+
+
+def _batch_input_sizes(sig, rows, compact):
+    sizes = [_wire_size(value, t) for value, t in zip(rows[0], sig.arguments, strict=True)]
+    if compact:
+        shared = rows.shared
+        base = 16 + 8 * len(sizes) + sum(8 + size for i, size in enumerate(sizes) if i in shared)
+        per_row = sum(8 + size for i, size in enumerate(sizes) if i not in shared)
+        # Compact framing reconstructs one complete input row on the native side.
+        if sum(sizes) > _ABI_LIMIT:
+            raise ValueError("Standalone function batch row exceeds the 1 GiB ABI limit")
+    else:
+        base, per_row = 8, 8 + sum(sizes)
+    if base + per_row > _ABI_LIMIT:
+        raise ValueError("Standalone function batch input exceeds the 1 GiB ABI limit")
+    return base, per_row
+
+
+def _chunk_count(remaining, base, per_row, output_bytes, options):
+    if output_bytes is None:
+        # A real first row determines the dynamic result shape. Never call a
+        # dummy row or evaluate the first row twice.
+        return 1
+    # Keep the existing 1 GiB limit for materialized output; the chunk target
+    # bounds temporary wire data, not the final ndarray or the Stan AD arena.
+    if output_bytes + 16 > _ABI_LIMIT:
+        raise ValueError("Standalone function batch output row exceeds the 1 GiB ABI limit")
+    budget = max(1, (options.chunk_bytes - base - 16) // max(1, per_row + output_bytes))
+    return min(
+        remaining,
+        options.chunk_rows,
+        budget,
+        (_ABI_LIMIT - base) // max(1, per_row),
+        (_ABI_LIMIT - 16) // max(1, output_bytes),
+    )
+
+
+def _execute_batch(
+    library, sig, rows, threads, options, *, secondary_result=None, output_bytes=None, validate=None
+):
+    """Chunk a validated homogeneous batch and fill final arrays in row order."""
+    size = len(rows)
+    if output_bytes is None and secondary_result is None:
+        output_bytes = _fixed_wire_size(sig.result)
+    if output_bytes is not None and size * output_bytes + 16 > _ABI_LIMIT:
+        raise ValueError(
+            "Standalone function materialized batch output exceeds the 1 GiB ABI limit"
+        )
+    _, compact = library._batch_entry(rows, options.workers)
+    base, per_row = _batch_input_sizes(sig, rows, compact)
+    messages = []
+    primary, secondary, expected_shape = None, None, None
+    start = 0
+    while start < size:
+        count = _chunk_count(size - start, base, per_row, output_bytes, options)
+        stop = start + count
+        try:
+            results = library.evaluate_batch(
+                sig,
+                rows.slice(start, stop),
+                threads,
+                secondary_result=secondary_result,
+                workers=options.workers,
+                message_sink=messages,
+            )
+        except RuntimeError as exc:
+            match = re.match(r"Standalone batch row (\d+): (.*)", str(exc), re.S)
+            if match:
+                raise RuntimeError(
+                    f"Standalone batch row {start + int(match[1])}: {match[2]}"
+                ) from exc
+            raise
+        if len(results) != count:
+            raise RuntimeError("Invalid standalone function batch result count")
+        if secondary_result is None:
+            values, derivatives = results, None
+        else:
+            values, derivatives = zip(*results, strict=True)
+        if validate is not None:
+            for row, value in enumerate(values):
+                validate(value, derivatives[row] if derivatives is not None else None)
+            del value
+        # _stack_batch validates every shape inside a chunk, including tuple
+        # fields. Compare the first row against prior chunks as well.
+        shape = (
+            _value_shape(values[0], sig.result),
+            _value_shape(derivatives[0], secondary_result)
+            if secondary_result is not None
+            else None,
+        )
+        if expected_shape is None:
+            expected_shape = shape
+        elif shape != expected_shape:
+            raise ValueError("Standalone batch requires equal result shapes for every row")
+        if output_bytes is None:
+            output_bytes = _wire_size(values[0], sig.result)
+            if secondary_result is not None:
+                output_bytes += _wire_size(derivatives[0], secondary_result)
+            if size * output_bytes + 16 > _ABI_LIMIT:
+                raise ValueError(
+                    "Standalone function materialized batch output exceeds the 1 GiB ABI limit"
+                )
+        value_chunk = _stack_batch(list(values), sig.result)
+        derivative_chunk = (
+            _stack_batch(derivatives, secondary_result) if secondary_result is not None else None
+        )
+        if count == size:
+            primary, secondary = value_chunk, derivative_chunk
+        else:
+            if start == 0:
+                primary = _batch_storage(value_chunk, sig.result, size)
+                if secondary_result is not None:
+                    secondary = _batch_storage(derivative_chunk, secondary_result, size)
+            _store_batch(primary, value_chunk, sig.result, start, stop)
+            if secondary_result is not None:
+                _store_batch(secondary, derivative_chunk, secondary_result, start, stop)
+        # Drop decoded row objects and temporary stacked arrays before the
+        # next native invocation (the final arrays are already filled).
+        del results, values, derivatives, value_chunk, derivative_chunk
+        start = stop
+    for message in messages:
+        print(message, end="")
+    return (primary, secondary) if secondary_result is not None else primary
 
 
 def _empty_batch_result(t, shape):
@@ -639,6 +847,15 @@ class _BatchRows(Sequence):
                 leaf = leaf.inner
             return count * _fixed_coordinates(leaf)
         return _fixed_coordinates(t)
+
+    def slice(self, start, stop):
+        """Keep shared columns intact and take views of numerical columns."""
+        return _BatchRows(
+            self.types,
+            [col if i in self.shared else col[start:stop] for i, col in enumerate(self.columns)],
+            self.shared,
+            stop - start,
+        )
 
     def with_column(self, t, column, shared):
         return _BatchRows(
@@ -755,6 +972,29 @@ class StanFunction:
             raise RuntimeError("No standalone derivative compiler is attached to this callable")
         return self._gradient_compiler.hvp(sig, values, direction, wrt, threads)
 
+    def jvp(self, *args, direction, wrt=None, threads=1):
+        """Return (value, J @ direction) using a single forward-mode call.
+
+        The real direction has length N; the product has length M. Both
+        use the same flattened real/complex/tuple coordinates as jacobian.
+        No dense Jacobian is constructed by this method.
+        """
+        sig, values = self._resolve(args)
+        if self._gradient_compiler is None:
+            raise RuntimeError("No standalone derivative compiler is attached to this callable")
+        return self._gradient_compiler.product(sig, values, direction, wrt, threads, "jvp")
+
+    def vjp(self, *args, cotangent, wrt=None, threads=1):
+        """Return (value, J.T @ cotangent) with a single reverse sweep.
+
+        The real cotangent has length M in output coordinate order; the
+        product has length N in selected argument order. No dense Jacobian.
+        """
+        sig, values = self._resolve(args)
+        if self._gradient_compiler is None:
+            raise RuntimeError("No standalone derivative compiler is attached to this callable")
+        return self._gradient_compiler.product(sig, values, cotangent, wrt, threads, "vjp")
+
     def _batch_rows(self, args, broadcast):
         if isinstance(broadcast, (int, np.integer)):
             broadcast = (broadcast,)
@@ -847,43 +1087,60 @@ class StanFunction:
         method="value",
         wrt=None,
         direction=None,
+        cotangent=None,
         broadcast=(),
         threads=1,
+        batch_workers=1,
+        chunk_bytes=_DEFAULT_CHUNK_BYTES,
+        chunk_rows=_DEFAULT_CHUNK_ROWS,
         result_shape=None,
     ):
-        """Evaluate a deterministic function or its derivatives in one native call.
+        """Evaluate a homogeneous deterministic batch in native chunks.
 
-        Non-broadcast arguments have a common leading batch axis.
-        ``broadcast`` lists shared positional argument indices. ``method`` is
-        value, gradient, jacobian, hessian or hvp. HVP directions have shape
-        (N,) (shared) or (B, N). Results add a leading batch axis; all rows
-        must have equal result shapes. Tuple arguments use lists of rows, and
-        scalar tuple results stack fieldwise. Native evaluations are sequential,
-        with ``threads`` controlling Stan's per-call TBB arena. A zero-row batch
-        performs no evaluations. Use ``result_shape`` for its dynamic result
-        dimensions (a numeric shape tuple, or a recursively structured shape
-        for tuple/tuple-array results).
+        Non-broadcast arguments have a common leading batch axis. Methods:
+        value, gradient, jacobian, hessian, hvp, jvp and vjp. Directions for
+        hvp/jvp have shape (N,) or (B,N); vjp cotangents (M,) or (B,M).
+        ``threads`` controls internal Stan parallelism on the serial path.
+        ``batch_workers`` > 1 opts into parallel rows in one TBB arena and
+        requires threads=1. ``chunk_bytes`` targets the combined encoded input
+        and output per call (a larger single row is allowed); ``chunk_rows``
+        bounds rows per call. Neither bounds total process/AD memory. Final
+        materialized output retains the 1 GiB wire-size limit. Dynamic output
+        shapes are learned from the first real row. No evaluation occurs for
+        zero rows; ``result_shape`` then declares dynamic result dimensions.
         """
-        if method not in ("value", "gradient", "jacobian", "hessian", "hvp"):
+        if method not in ("value", "gradient", "jacobian", "hessian", "hvp", "jvp", "vjp"):
             raise ValueError("Unknown standalone batch method")
-        if method != "hvp" and direction is not None:
-            raise ValueError("direction is only supported for hvp")
-        if method == "hvp" and direction is None:
-            raise ValueError("hvp requires direction")
+        if method not in {"hvp", "jvp"} and direction is not None:
+            raise ValueError("direction is only supported for hvp and jvp")
+        if method in {"hvp", "jvp"} and direction is None:
+            raise ValueError(f"{method} requires direction")
+        if method != "vjp" and cotangent is not None:
+            raise ValueError("cotangent is only supported for vjp")
+        if method == "vjp" and cotangent is None:
+            raise ValueError("vjp requires cotangent")
         if method == "value" and wrt is not None:
             raise ValueError("wrt is only supported for derivatives")
         threads = _integer(threads, "threads", 1, 2**31 - 1)
+        options = _BatchOptions.validate(batch_workers, chunk_bytes, chunk_rows, threads)
         sig, rows = self._batch_rows(args, broadcast)
         if len(rows) and result_shape is not None:
             raise ValueError("result_shape is only supported for zero-row batches")
         if method == "value":
             if not len(rows):
                 return _empty_batch_result(sig.result, result_shape)[0]
-            return _stack_batch(self._library.evaluate_batch(sig, rows, threads), sig.result)
+            return _execute_batch(self._library, sig, rows, threads, options)
         if self._gradient_compiler is None:
             raise RuntimeError("No standalone derivative compiler is attached to this callable")
         return self._gradient_compiler.batch(
-            sig, rows, wrt, threads, method, direction, result_shape=result_shape
+            sig,
+            rows,
+            wrt,
+            threads,
+            method,
+            cotangent if method == "vjp" else direction,
+            options,
+            result_shape=result_shape,
         )
 
     def __call__(self, *args, seed=None, chain=1, threads=1):
