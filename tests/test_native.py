@@ -1799,3 +1799,135 @@ def test_native_checkpoint_notebook(models, tmp_path):
             await reopened.aclose()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "metric,inverse_metric",
+    [("unit_e", None), ("diag_e", [0.5, 1.7]), ("dense_e", [[0.8, 0.2], [0.2, 1.6]])],
+)
+@pytest.mark.parametrize("jitter", [0.0, 0.2])
+def test_native_static_leapfrog_boundaries(tmp_path, metric, inverse_metric, jitter):
+    """Use the original Stan transition as the independent numerical baseline."""
+    code = """parameters { vector[2] x; }
+    model { x[1] ~ normal(0, 0.5); x[2] ~ normal(0.7*x[1], 2); }
+    generated quantities { real y = normal_rng(x[1], 1); }"""
+    model = StanModel(model_code=code, build_jobs=2, services="all")
+    options = dict(
+        algorithm="static",
+        metric=metric,
+        inverse_metric=inverse_metric,
+        initial={"x": [0.1, -0.2]},
+        seed=42,
+        chain_id=3,
+        stepsize=0.25,
+        stepsize_jitter=jitter,
+        int_time=1.3,
+    )
+    with model.sampler(**options) as baseline:
+        baseline.advance(2)
+        total = baseline.state.leapfrog_steps
+        expected, expected_trace = baseline.advance_traced(8, max_events=1000)
+        final = baseline._native.checkpoint()
+    assert total == 5
+    assert expected_trace.seen == 8 * total
+    for split in range(1, total + 1):
+        with model.sampler(**options) as session:
+            session.advance(2)
+            before = session.state
+            partial, first_trace = session.advance_leapfrogs_traced(split)
+            assert partial.iteration == before.iteration == 2
+            assert partial.trajectory_ready == (split == total)
+            assert partial.position.tobytes() == before.position.tobytes()
+            assert first_trace.seen == split
+            saved = session._native.checkpoint()
+            path = session.save(tmp_path / f"flight-{split}.zip")
+        with model.load_checkpoint(path) as restored:
+            assert restored.state.leapfrogs_completed == split
+            assert restored._native.checkpoint() == saved
+            actual, rest = restored.advance_traced(8, max_events=1000)
+            assert not restored.state.trajectory_in_flight
+            assert restored._native.checkpoint() == final
+            # Compare the complete scalar arrays including generated quantities
+            # and Hamiltonian diagnostics, not only the unconstrained position.
+            assert actual.draws().tobytes() == expected.draws().tobytes()
+            combined = np.concatenate([first_trace.values, rest.values])
+            assert combined.tobytes() == expected_trace.values.tobytes()
+
+
+def test_native_static_leapfrog_rejected_proposal(tmp_path):
+    """Nonfinite in-flight potential/gradient state must survive a checkpoint."""
+    model = StanModel(
+        model_code="""parameters { real x; }
+        model {
+          if (x > 1e-8 || x < -1e-8) reject("outside the test domain");
+          x ~ normal(0, 1);
+        }
+        generated quantities { real y = normal_rng(x, 1); }""",
+        build_jobs=2,
+        services="all",
+    )
+    options = dict(algorithm="hmc", initial=[0.0], seed=42, stepsize=1.0, int_time=3.0)
+    with model.sampler(**options) as baseline:
+        expected = baseline.advance(3)
+        final = baseline._native.checkpoint()
+        assert np.all(expected["x"] == 0)
+        assert np.all(expected["accept_stat__"] == 0)
+    for cursor in (1, 3):
+        with model.sampler(**options) as session:
+            state, trace = session.advance_leapfrogs_traced(cursor)
+            assert state.iteration == 0
+            assert not np.isfinite(trace.values[0, trace.columns.index("value")])
+            path = session.save(tmp_path / f"rejected-{cursor}.zip")
+        with model.load_checkpoint(path) as restored:
+            actual = restored.advance(3)
+            assert actual.draws().tobytes() == expected.draws().tobytes()
+            assert restored._native.checkpoint() == final
+
+
+def test_native_static_leapfrog_journal_new_process(tmp_path):
+    import subprocess
+    import sys
+
+    from pystan import CheckpointRetention
+    from pystan._checkpoint import read_checkpoint
+
+    code = """parameters { vector[2] x; }
+    model { x[1] ~ normal(0, 0.5); x[2] ~ normal(0.7*x[1], 2); }
+    generated quantities { real y = normal_rng(x[1], 1); }"""
+    model = StanModel(model_code=code, build_jobs=2, services="all")
+    options = dict(
+        algorithm="static",
+        seed=42,
+        initial=[0.1, -0.2],
+        metric="dense_e",
+        stepsize=0.25,
+        stepsize_jitter=0.2,
+        int_time=1.3,
+        inverse_metric=[[0.8, 0.2], [0.2, 1.6]],
+    )
+    with model.sampler(**options) as baseline:
+        expected = baseline.advance(4)
+        final = baseline._native.checkpoint()
+    path = tmp_path / "run"
+    with model.checkpoint_run(
+        path, method="sampler", retention=CheckpointRetention(keep_last=1), **options
+    ) as run:
+        run.advance(1)
+        run.advance_leapfrogs(2, native_trace_limit=10)
+        assert run.fit().num_draws_sampling == 1
+    script = """
+import sys
+from pystan import StanModel
+model = StanModel(model_code=sys.argv[1], build_jobs=2, services='all')
+with model.resume_run(sys.argv[2]) as run:
+    assert run.state.leapfrogs_completed == 2
+    assert run.state.iteration == 1
+    run.advance(3, leapfrog_block_size=2, native_trace_limit=100)
+    run.verify()
+"""
+    subprocess.run([sys.executable, "-c", script, code, str(path)], check=True)
+    with model.resume_run(path) as restored:
+        assert restored.state.iteration == 4
+        assert not restored.state.trajectory_in_flight
+        assert restored.fit().draws().tobytes() == expected.draws().tobytes()
+        assert read_checkpoint(restored.checkpoint_path)[1] == final

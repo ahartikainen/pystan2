@@ -92,6 +92,12 @@ def _state_metrics(kind, state):
         )
         if state.algorithm == "static":
             row.update(integration_time=state.integration_time, leapfrog_steps=state.leapfrog_steps)
+            if state.leapfrogs_completed is not None:
+                row.update(
+                    leapfrogs_completed=state.leapfrogs_completed,
+                    trajectory_in_flight=int(state.trajectory_in_flight),
+                    trajectory_ready=int(state.trajectory_ready),
+                )
     elif kind == "variational":
         row.update(
             elbo=state.elbo,

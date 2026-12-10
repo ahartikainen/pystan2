@@ -228,6 +228,8 @@ struct FixtureState {
   int metric_kind = 0;
   double stepsize = 0.1, metric = 1.0, int_time = 1;
   int leapfrogs = 10;
+  size_t cursor = 0;
+  bool can_substep() const { return algorithm == 9 && !warmup; }
   bool is_sampler() const { return algorithm == 0 || algorithm == 9; }
   bool is_vi() const { return algorithm == 5 || algorithm == 6; }
   explicit FixtureState(int a) : algorithm(a) {}
@@ -247,6 +249,7 @@ struct FixtureState {
     if (is_pf()) {
       e.u64(path_id); e.u64(best_iteration); e.real(best_center); e.real(best_elbo); e.real(last_elbo);
     }
+    if (cursor) { e.u64(0x5053484d43464c54ULL); e.u64(cursor); }
     return std::move(e.bytes);
   }
   void load(const uint8_t* bytes, size_t n) {
@@ -271,6 +274,11 @@ struct FixtureState {
     if (is_pf()) {
       if (d.u64() != path_id) throw std::invalid_argument("Fixture path ID mismatch");
       best_iteration = d.count(iteration); best_center = d.real(); best_elbo = d.real(); last_elbo = d.real();
+    }
+    if (can_substep() && d.remaining) {
+      if (d.u64() != 0x5053484d43464c54ULL) throw std::invalid_argument("Fixture trajectory marker");
+      cursor = d.count(leapfrogs);
+      if (!cursor) throw std::invalid_argument("Fixture trajectory cursor");
     }
     d.done();
   }
@@ -319,6 +327,16 @@ extern "C" void* ps_state_create(void*, const ps_options* o, const double* initi
 extern "C" void ps_state_destroy(void* p) noexcept { delete static_cast<FixtureState*>(p); }
 extern "C" int ps_state_step(void* p, size_t n, char*, size_t) noexcept {
   auto& s = *static_cast<FixtureState*>(p);
+  if (s.is_sampler()) {
+    if (!s.can_substep() || !n) return -1;
+    ps_state_trace::context(s.iteration+1);
+    const size_t end = s.cursor + (std::min)(n, static_cast<size_t>(s.leapfrogs)-s.cursor);
+    while (s.cursor < end) {
+      ++s.cursor;
+      ps_state_trace::trajectory_step(s.cursor, s.stepsize, s.x*s.x, 0);
+    }
+    return 0;
+  }
   if (s.adaptation.active) {
     try {
       for (size_t i = 0; i < n && s.adaptation.active; ++i) {
@@ -387,7 +405,8 @@ extern "C" int ps_state_inspect(void* p, ps_state_info* info, double* x, double*
     size_t n, char*, size_t) noexcept {
   if (n != 1) return -1;
   const auto& s = *static_cast<FixtureState*>(p);
-  *info = {s.iteration, s.evaluations, s.adaptation.active ? 1 : 0, -s.x*s.x/2};
+  *info = {s.iteration, s.can_substep() ? s.cursor : s.evaluations,
+           (s.can_substep() || s.adaptation.active) ? 1 : 0, -s.x*s.x/2};
   x[0] = s.x; g[0] = -s.x;
   return 0;
 }
@@ -456,13 +475,14 @@ extern "C" int ps_state_draw(void* p, uint32_t seed, double* out, size_t rows, s
         // Synthetic events test transport and accounting, not Stan integrator accuracy.
         ps_state_trace::context(session.iteration);
         const int steps = session.algorithm == 9 ? session.leapfrogs : 3;
-        for (int step=1; step<=steps; ++step)
+        for (int step=static_cast<int>(session.cursor)+1; step<=steps; ++step)
           ps_state_trace::trajectory_step(step, session.stepsize, session.x*session.x, 0);
         if (session.algorithm != 9) {
           ps_state_trace::tree(ps_state_trace::nuts_expansion, 2, steps, true, false);
           ps_state_trace::tree(ps_state_trace::nuts_criterion, 2, steps, false, false);
         }
       }
+      session.cursor = 0;
       if (seed == 1) {
         session.memory = 0.9*session.memory + 0.1*session.x;
         session.stepsize *= 0.99 + 0.02*session.random();

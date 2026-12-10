@@ -1,4 +1,4 @@
-"""Explicit NUTS/static HMC, adaptive warmup and transition-boundary checkpoints."""
+"""Explicit NUTS/static HMC, adaptive warmup and optional static HMC substeps."""
 
 import json
 from copy import deepcopy
@@ -98,7 +98,7 @@ def _native_settings(settings):
 
 @dataclass(frozen=True, eq=False)
 class SamplerState:
-    """Detached state at a completed NUTS or static HMC transition."""
+    """Last completed transition, plus an optional in-flight static HMC cursor."""
 
     iteration: int
     lp: float
@@ -113,6 +113,18 @@ class SamplerState:
     algorithm: str = "nuts"
     integration_time: float | None = None
     leapfrog_steps: int | None = None
+    # None means the compiled model does not expose resumable fixed-static HMC.
+    leapfrogs_completed: int | None = None
+
+    @property
+    def trajectory_in_flight(self):
+        """Whether the next transition has started but has not produced a draw."""
+        return self.leapfrogs_completed is not None and self.leapfrogs_completed > 0
+
+    @property
+    def trajectory_ready(self):
+        """All leapfrogs are complete; acceptance and draw publication are pending."""
+        return self.trajectory_in_flight and self.leapfrogs_completed == self.leapfrog_steps
 
     @property
     def warmup_completed(self):
@@ -155,6 +167,11 @@ class SamplerState:
                     {
                         "integration_time": self.integration_time,
                         "leapfrog_steps": self.leapfrog_steps,
+                        **(
+                            {"leapfrogs_completed": self.leapfrogs_completed}
+                            if self.leapfrogs_completed is not None
+                            else {}
+                        ),
                     }
                     if self.algorithm == "static"
                     else {}
@@ -386,7 +403,7 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
     def state(self):
         with self._lock:
             self._require_open()
-            iteration, _, _, lp, position, _ = self._native.inspect()
+            iteration, evaluations, code, lp, position, _ = self._native.inspect()
             details = self._native.details()
             settings = self._metadata_value["settings"]
             metric = next(k for k, v in METRICS.items() if v == settings["metric"])
@@ -405,6 +422,11 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
                 steps = int(details[end])
                 if steps < 1 or steps != details[end]:
                     raise RuntimeError("Wrong native static HMC leapfrog count")
+            cursor = None
+            if static and not settings["warmup"] and code == 1:
+                if not 0 <= evaluations <= steps:
+                    raise RuntimeError("Wrong native static HMC trajectory cursor")
+                cursor = evaluations
             values.setflags(write=False)
             return SamplerState(
                 iteration,
@@ -420,7 +442,69 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
                 "static" if static else "nuts",
                 settings.get("int_time"),
                 steps,
+                cursor,
             )
+
+    def _leapfrog_state(self):
+        state = self.state
+        if state.algorithm != "static" or state.num_warmup:
+            raise ValueError("Leapfrog stepping requires static HMC with num_warmup=0")
+        if state.leapfrogs_completed is None:
+            raise RuntimeError("Model binary lacks resumable static HMC; rebuild it")
+        return state
+
+    def advance_leapfrogs(self, n=1):
+        """Advance at most n full leapfrogs of one fixed-tuning HMC transition.
+
+        Never executes the Metropolis decision or emits a draw. ``state.position``
+        remains the last completed transition's position. Once the trajectory is
+        ready, further calls are no-ops; ``advance(1)`` commits the transition.
+        ``save()`` may be called at every returned boundary.
+        """
+        return self._advance_leapfrogs(n, trace_limit=None)
+
+    def advance_leapfrogs_traced(self, n=1, *, max_events=10000):
+        """Return (state, trace) of just the newly executed leapfrog steps."""
+        from ._evaluation_trace import _limit
+
+        return self._advance_leapfrogs(n, trace_limit=_limit(max_events))
+
+    def _advance_leapfrogs(self, n, trace_limit):
+        from ._evaluation_trace import EvaluationTrace
+
+        n = _int(n, "n", 1)
+        with self._lock:
+            before = self._leapfrog_state()
+            if trace_limit is not None and not self._native.supports_trace(False):
+                raise RuntimeError("Model binary lacks explicit state tracing; rebuild it")
+            count = min(n, before.leapfrog_steps - before.leapfrogs_completed)
+            if not count:
+                if trace_limit is None:
+                    return before
+                return before, EvaluationTrace(
+                    before.chain_id,
+                    "leapfrog",
+                    np.empty((0, len(EvaluationTrace.columns)), dtype=np.float64),
+                    0,
+                    trace_limit,
+                )
+            try:
+                if trace_limit is None:
+                    self._native.step(count)
+                    trace = None
+                else:
+                    values, seen = self._native.step_trace(count, trace_limit)
+                    trace = EvaluationTrace(before.chain_id, "leapfrog", values, seen, trace_limit)
+                after = self._leapfrog_state()
+                if (
+                    after.iteration != before.iteration
+                    or after.leapfrogs_completed != before.leapfrogs_completed + count
+                ):
+                    raise RuntimeError("Incomplete native static HMC leapfrog block")
+                return after if trace is None else (after, trace)
+            except BaseException:
+                self._failed = True
+                raise
 
     def warmup(self, n=None, *, coords=None, dims=None, draws_path=None):
         """Advance up to the fixed warmup boundary, returning labeled warmup.

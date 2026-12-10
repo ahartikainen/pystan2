@@ -57,6 +57,7 @@ _KINDS = _SAMPLERS | {"optimizer", "variational", "pathfinder", "pathfinder_coll
 _SCHEMA_RUN = 1
 _TRACE_SCHEMA_RUN = 2
 _EVALUATION_SCHEMA_RUN = 3
+_LEAPFROG_SCHEMA_RUN = 4
 
 
 @dataclass(frozen=True)
@@ -216,6 +217,7 @@ def _folder(root, index):
 def _records(root):
     """Read published generations only, ignoring abandoned staging directories."""
     records = []
+    seen_warmup = False
     folders = sorted(p for p in root.iterdir() if p.name.isdigit())
     for i, folder in enumerate(folders):
         if folder != _folder(root, i) or not folder.is_dir():
@@ -233,6 +235,10 @@ def _records(root):
             extra.add("trace_sha256")
         if schema == _EVALUATION_SCHEMA_RUN:
             extra.add("evaluation_sha256")
+        if schema == _LEAPFROG_SCHEMA_RUN:
+            extra.add("leapfrog_cursor")
+            if "evaluation_sha256" in record:
+                extra.add("evaluation_sha256")
         if (
             set(record)
             != {
@@ -248,7 +254,8 @@ def _records(root):
                 "previous",
             }
             | extra
-            or schema not in {_SCHEMA_RUN, _TRACE_SCHEMA_RUN, _EVALUATION_SCHEMA_RUN}
+            or schema
+            not in {_SCHEMA_RUN, _TRACE_SCHEMA_RUN, _EVALUATION_SCHEMA_RUN, _LEAPFROG_SCHEMA_RUN}
             or record["index"] != i
             or record["kind"] not in _KINDS
             or not all(
@@ -259,8 +266,22 @@ def _records(root):
             raise ValueError("Invalid checkpoint run commit")
         sampling = record["kind"] in _SAMPLERS
         if i == 0:
-            valid = record["phase"] == "initial" and not any(
-                record[k] for k in ("budget", "start", "rows")
+            valid = (
+                schema != _LEAPFROG_SCHEMA_RUN
+                and record["phase"] == "initial"
+                and not any(record[k] for k in ("budget", "start", "rows"))
+            )
+        elif schema == _LEAPFROG_SCHEMA_RUN:
+            previous = records[-1]
+            valid = (
+                record["kind"] == records[0]["kind"] == "sampler"
+                and record["phase"] == "leapfrog"
+                and record["budget"] == record["rows"] == 0
+                and record["start"] == previous["start"] + previous["rows"]
+                and not seen_warmup
+                and type(record["leapfrog_cursor"]) is int
+                and 0 < record["leapfrog_cursor"] <= 2**31 - 1
+                and record["leapfrog_cursor"] > previous.get("leapfrog_cursor", 0)
             )
         else:
             phases = {"warmup", "posterior"} if sampling else {"advance", "adapt"}
@@ -270,7 +291,10 @@ def _records(root):
                 and record["budget"] > 0
                 and record["rows"] == (record["budget"] if sampling else 0)
                 and record["start"] == records[-1]["start"] + records[-1]["rows"]
-                and not (record["phase"] == "warmup" and records[-1]["phase"] == "posterior")
+                and not (
+                    record["phase"] == "warmup"
+                    and records[-1]["phase"] in {"posterior", "leapfrog"}
+                )
                 and not (record["phase"] == "adapt" and record["kind"] != "variational")
                 and not (record["phase"] == "adapt" and records[-1]["phase"] == "advance")
             )
@@ -280,7 +304,7 @@ def _records(root):
             or bool(record["rows"]) != (folder / "draws.npz").is_file()
             or ("trace_sha256" in extra) != bool(record.get("trace_sha256"))
             or bool(record.get("trace_sha256")) != (folder / "diagnostics.json").is_file()
-            or (schema == _EVALUATION_SCHEMA_RUN) != bool(record.get("evaluation_sha256"))
+            or ("evaluation_sha256" in extra) != bool(record.get("evaluation_sha256"))
             or bool(record.get("evaluation_sha256")) != (folder / "evaluations.json").is_file()
             or (schema == _EVALUATION_SCHEMA_RUN and i == 0)
             or (sampling and schema == _TRACE_SCHEMA_RUN)
@@ -291,6 +315,7 @@ def _records(root):
         if not retired and not (folder / "state.zip").is_file():
             raise ValueError("Missing checkpoint run native state")
         records.append(record)
+        seen_warmup |= record["phase"] == "warmup"
     if not records:
         raise ValueError("No committed checkpoint run found")
     if _is_retired(_folder(root, records[-1]["index"]), records[-1]):
@@ -299,10 +324,10 @@ def _records(root):
 
 
 class CheckpointRun:
-    """Own one explicit algorithm and commit its state after each completed block.
+    """Own an explicit algorithm and publish each completed or in-flight block.
 
     Use a context manager. At most one writer may own a run directory. Pause
-    stops at a committed block boundary; it never interrupts a native step.
+    stops at a committed block boundary; it never interrupts a native call.
     Only complete generations are visible after a process interruption. This
     is a local filesystem journal, not a distributed or power-loss-safe DB.
     """
@@ -389,6 +414,17 @@ class CheckpointRun:
                 warmup = sum(r["rows"] for r in self._records if r["phase"] == "warmup")
                 if any(s.iteration != total or s.warmup_completed != warmup for s in states):
                     raise ValueError("Checkpoint run draw count does not match native state")
+                if record["phase"] == "leapfrog":
+                    if (
+                        len(states) != 1
+                        or state.leapfrogs_completed != record["leapfrog_cursor"]
+                        or state.num_warmup
+                    ):
+                        raise ValueError(
+                            "Checkpoint run leapfrog cursor does not match native state"
+                        )
+                elif any(s.trajectory_in_flight for s in states):
+                    raise ValueError("Unexpected in-flight sampler checkpoint")
         except BaseException:
             session.close()
             raise
@@ -430,6 +466,20 @@ class CheckpointRun:
                 states = snapshot if isinstance(snapshot, tuple) else (snapshot,)
                 if rows != budget or any(s.iteration != record["start"] + rows for s in states):
                     raise RuntimeError("Incomplete checkpoint run sampler block")
+                if phase == "leapfrog":
+                    if (
+                        self.kind != "sampler"
+                        or rows
+                        or budget
+                        or snapshot.num_warmup
+                        or not snapshot.trajectory_in_flight
+                        or snapshot.leapfrogs_completed <= previous.get("leapfrog_cursor", 0)
+                    ):
+                        raise RuntimeError("Invalid checkpoint run leapfrog block")
+                    record["schema"] = _LEAPFROG_SCHEMA_RUN
+                    record["leapfrog_cursor"] = snapshot.leapfrogs_completed
+                elif any(s.trajectory_in_flight for s in states):
+                    raise RuntimeError("Incomplete checkpoint run sampler transition")
                 traces = ()
             else:
                 resolution = "step" if observations is not None else "block"
@@ -449,7 +499,8 @@ class CheckpointRun:
                 } or len({t.task_id for t in evaluations}) != len(evaluations):
                     raise RuntimeError("Incomplete native evaluation tasks")
                 _write_evaluations(stage / "evaluations.json", evaluations)
-                record["schema"] = _EVALUATION_SCHEMA_RUN
+                if phase != "leapfrog":
+                    record["schema"] = _EVALUATION_SCHEMA_RUN
                 record["evaluation_sha256"] = _hash_file(stage / "evaluations.json")
             record["sha256"] = _checkpoint.digest(_checkpoint.canonical_json(record))
             _write_file(stage / "commit.json", _checkpoint.canonical_json(record))
@@ -569,15 +620,30 @@ class CheckpointRun:
             _observe(self.kind, snapshot, observations, skip=done)
         return observations
 
-    def _work(self, future, n, size, phase, callback, trace_steps, native_trace_limit):
+    def _work(
+        self, future, n, size, phase, callback, trace_steps, native_trace_limit, leapfrog_block_size
+    ):
         try:
             remaining = n
             while remaining and not self._stop.is_set() and not self._terminal(phase):
-                count = min(remaining, size)
+                count = 1 if leapfrog_block_size is not None else min(remaining, size)
+                record_phase = (
+                    "posterior" if phase == "advance" and self.kind in _SAMPLERS else phase
+                )
                 fit = None
                 observations = None
                 evaluations = ()
-                if native_trace_limit is not None:
+                if leapfrog_block_size is not None and not self._snapshot.trajectory_ready:
+                    if native_trace_limit is None:
+                        self._session.advance_leapfrogs(leapfrog_block_size)
+                    else:
+                        _, trace = self._session.advance_leapfrogs_traced(
+                            leapfrog_block_size, max_events=native_trace_limit
+                        )
+                        evaluations = (trace,)
+                    count = 0  # In-flight generations do not consume the draw budget.
+                    record_phase = "leapfrog"
+                elif native_trace_limit is not None:
                     if phase == "warmup":
                         result, evaluations = self._session._warmup(
                             count, raw_fit=True, trace_limit=native_trace_limit
@@ -605,7 +671,7 @@ class CheckpointRun:
                     if self.kind in _SAMPLERS:
                         fit = result
                 record, traces = self._commit(
-                    "posterior" if phase == "advance" and fit is not None else phase,
+                    record_phase,
                     count,
                     fit,
                     observations=observations,
@@ -618,7 +684,10 @@ class CheckpointRun:
                             traces = _sampling_traces(
                                 record, fit.chain_ids, fit._layout.diagnostics, fit.draws()
                             )
-                        event = _event(self.kind, self.status, self._snapshot, traces)
+                        status = self.status
+                        if record_phase == "leapfrog":
+                            status = replace(status, phase="leapfrog")
+                        event = _event(self.kind, status, self._snapshot, traces)
                         if evaluations:
                             event = replace(
                                 event,
@@ -651,6 +720,7 @@ class CheckpointRun:
         on_progress=None,
         trace_steps=False,
         native_trace_limit=None,
+        leapfrog_block_size=None,
     ):
         """Start a background job; returns a concurrent.futures.Future[RunStatus].
 
@@ -660,6 +730,9 @@ class CheckpointRun:
         trace_steps records each completed non-sampler step within the block.
         native_trace_limit records up to that many internal events per task and
         block (with an exact emitted-event count even when truncated).
+        leapfrog_block_size opts a fixed-tuning, single-chain static HMC run
+        into durable substeps. Every completed draw is then committed separately
+        (block_size does not apply); partial generations consume no draw budget.
         """
         size = _int(block_size, "block_size", 1)
         callback = self._on_progress if on_progress is None else on_progress
@@ -674,6 +747,13 @@ class CheckpointRun:
         with self._lock:
             self._require_idle()
             n = self._budget_for(n, phase)
+            if leapfrog_block_size is not None:
+                leapfrog_block_size = _int(leapfrog_block_size, "leapfrog_block_size", 1)
+                if phase != "advance" or self.kind != "sampler":
+                    raise ValueError(
+                        "Leapfrog blocks require a single fixed-tuning static HMC sampler"
+                    )
+                self._session._leapfrog_state()
             self._stop.clear()
             self._phase, self._requested, self._budget = phase, n, 0
             future = Future()
@@ -681,7 +761,16 @@ class CheckpointRun:
             self._future = future
             self._thread = Thread(
                 target=self._work,
-                args=(future, n, size, phase, callback, trace_steps, native_trace_limit),
+                args=(
+                    future,
+                    n,
+                    size,
+                    phase,
+                    callback,
+                    trace_steps,
+                    native_trace_limit,
+                    leapfrog_block_size,
+                ),
                 name="pystan-checkpoint-run",
             )
             try:
@@ -700,7 +789,14 @@ class CheckpointRun:
             raise
 
     def advance(
-        self, n=1, *, block_size=100, on_progress=None, trace_steps=False, native_trace_limit=None
+        self,
+        n=1,
+        *,
+        block_size=100,
+        on_progress=None,
+        trace_steps=False,
+        native_trace_limit=None,
+        leapfrog_block_size=None,
     ):
         """Synchronously advance up to n main-phase steps in committed blocks."""
         return self._wait(
@@ -711,8 +807,42 @@ class CheckpointRun:
                 on_progress=on_progress,
                 trace_steps=trace_steps,
                 native_trace_limit=native_trace_limit,
+                leapfrog_block_size=leapfrog_block_size,
             )
         )
+
+    def advance_leapfrogs(self, n=1, *, native_trace_limit=None):
+        """Commit a partial static HMC trajectory, without committing any draws.
+
+        Use advance(1) to finish the trajectory and publish the next draw, or
+        use advance(..., leapfrog_block_size=k) to automate partial commits.
+        This synchronous manual operation does not dispatch job callbacks.
+        """
+        n = _int(n, "n", 1)
+        if native_trace_limit is not None:
+            native_trace_limit = _limit(native_trace_limit)
+        with self._lock:
+            self._require_idle()
+            if self.kind != "sampler":
+                raise ValueError("Leapfrog blocks require a single fixed-tuning static HMC sampler")
+            before = self._session._leapfrog_state()
+            if before.trajectory_ready:
+                return self.state
+            try:
+                evaluations = ()
+                if native_trace_limit is None:
+                    self._session.advance_leapfrogs(n)
+                else:
+                    _, trace = self._session.advance_leapfrogs_traced(
+                        n, max_events=native_trace_limit
+                    )
+                    evaluations = (trace,)
+                self._phase, self._requested, self._budget = "leapfrog", 0, 0
+                self._commit("leapfrog", 0, None, evaluations=evaluations)
+            except BaseException:
+                self._failed = True
+                raise
+            return self.state
 
     def warmup(
         self,

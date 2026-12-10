@@ -1118,3 +1118,47 @@ CMake/Ninja still build the Python extension.
   cases are included for CI; the local widget stub enforces event-loop-only
   UI mutations. Retention/compaction, complete non-sampler traces and
   within-transition checkpointing remain pending.
+
+## Fixed-tuning static HMC leapfrog continuation
+
+- Opt-in `SamplerSession.advance_leapfrogs()` and its traced variant retain
+  the pending proposal and original rejection state across complete leapfrog
+  boundaries. The production helper uses the native Stan 2.40 Hamiltonian,
+  integrator and momentum RNG, and preserves the conditional Metropolis uniform
+  and generated-quantity sequence. The ordinary `transition()` path remains
+  the independent baseline. Complete native payloads retain the existing
+  format; in-flight payloads append a bounded, versioned binary64 suffix.
+  Intermediate nonfinite proposal values are serialized as IEEE bits rather
+  than sanitized. Completed-state finite validation is unchanged.
+- `CheckpointRun.advance_leapfrogs()` and opt-in `leapfrog_block_size` on
+  `advance`/`submit` publish state-only schema-4 generations, with an explicit
+  cursor and zero draw budget, followed by a separate committed draw. Native
+  event archives, rolling retention, callback metrics, journal recovery and
+  the persistent notebook's pause/resume controls support this mode.
+- Local targeted regressions in two groups: **90 passed, 1 skipped** (12.47 s)
+  for substep, continuation codec, journal, progress, native-event and
+  checkpoint notebook tests; **88 passed, 3 skipped** (14.70 s) for sampler
+  state, existing explicit algorithms, documentation, public interface,
+  service notebook, boundary codecs and RNG checkpoint tests. Combined:
+  **178 passed, 4 skipped**. This includes 19 new synthetic bridge/widget
+  tests and two compiler parametrizations of the production continuation
+  helper against a small deterministic test Hamiltonian. Tests exercise every
+  cursor, exact state and RNG continuation with GCC and Clang, malformed
+  payloads, rejection with nonfinite proposals, process exit before partial
+  publication, retention, and pausing immediately before acceptance.
+- Pinned Ruff 0.17.6 `ruff check .` and `ruff format --check .` pass. The model
+  binary needs rebuilding; the existing ABI-22 bridge functions and struct
+  sizes are unchanged. No new required dependencies. Older binaries remain
+  usable for complete-transition calls; partial stepping requires the new
+  model binary, and restoring any checkpoint still requires its exact binary.
+- Eight new real-Stan CI parametrizations cover unit/diagonal/dense metrics
+  with and without jitter, every supported split, generated quantities,
+  complete event arrays, a rejected proposal with a nonfinite potential, and
+  journal continuation in a new process. Full native Stan compilation and
+  those real-Stan comparisons, real widgets and Windows/macOS execution were
+  not available locally. The stand-in Hamiltonian and synthetic bridge do
+  not establish real-Stan bitwise equivalence.
+- Scope is fixed-tuning, single-chain static HMC with `num_warmup=0`. Adaptive
+  static HMC (including post-adaptation sessions), multichain substep
+  orchestration, ADVI/optimization/Pathfinder internals, NUTS tree frames and
+  interruptions within a single leapfrog/model evaluation remain pending.

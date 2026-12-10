@@ -9,5 +9,10 @@ template<class Base> struct StaticStateAccess : Base {
     s.*&StaticStateAccess::nom_epsilon_ = epsilon;
     s.*&StaticStateAccess::L_ = steps;
   }
+  static auto& hamiltonian(Base& s) { return s.*&StaticStateAccess::hamiltonian_; }
+  static auto& integrator(Base& s) { return s.*&StaticStateAccess::integrator_; }
+  static double uniform(Base& s) { return (s.*&StaticStateAccess::rand_uniform_)(); }
+  static void epsilon(Base& s, double value) { s.*&StaticStateAccess::epsilon_ = value; }
+  static void energy(Base& s, double value) { s.*&StaticStateAccess::energy_ = value; }
 };
 }  // namespace ps

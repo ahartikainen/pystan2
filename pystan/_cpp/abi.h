@@ -73,6 +73,9 @@ using ps_cancel_fn = int (*)(void*);
 using ps_progress_fn = void (*)(void*, int, size_t);
 // Stateful algorithms own no Python objects; the caller retains their model.
 // A checkpoint is a versioned numerical payload, never a raw memory dump.
+// For fixed-tuning static HMC, code 1 advertises leapfrog stepping and
+// evaluations counts completed leapfrogs of the current unfinished transition.
+// iteration and lp continue to describe the last completed transition.
 struct ps_state_info {
   uint64_t iteration, evaluations;
   int32_t code;

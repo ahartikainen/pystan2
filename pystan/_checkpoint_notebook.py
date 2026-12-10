@@ -102,6 +102,7 @@ class CheckpointNotebookInference:
         trace_phase="auto",
         trace_steps=False,
         native_trace_limit=None,
+        leapfrog_block_size=None,
         on_progress=None,
         auto_result=True,
         result_options=None,
@@ -171,6 +172,14 @@ class CheckpointNotebookInference:
         self.native_trace_field = widgets.BoundedIntText(
             value=native_trace_limit or 0, min=0, max=_MAX_EVENTS, description="Native events"
         )
+        self.leapfrog_field = widgets.BoundedIntText(
+            value=0
+            if leapfrog_block_size is None
+            else _int(leapfrog_block_size, "leapfrog_block_size", 1),
+            min=0,
+            max=2**31 - 1,
+            description="Leapfrog block",
+        )
         self.checkpoint_field = widgets.Text(value="", description="Export path")
         self.start_button = widgets.Button(
             description="Open run" if resume else "Start run", button_style="primary"
@@ -200,6 +209,7 @@ class CheckpointNotebookInference:
                 self.trace_phase,
                 self.trace_steps,
                 self.native_trace_field,
+                self.leapfrog_field,
             ],
             layout=widgets.Layout(flex_flow="row wrap"),
         )
@@ -268,6 +278,7 @@ class CheckpointNotebookInference:
         if self._closed:
             return
         self.trace_steps.disabled = busy
+        self.leapfrog_field.disabled = busy
         self.native_trace_field.disabled = busy
         attached = self._run is not None
         self.start_button.disabled = busy or attached
@@ -357,6 +368,7 @@ class CheckpointNotebookInference:
             block_size=size,
             trace_steps=self.trace_steps.value,
             native_trace_limit=self.native_trace_field.value or None,
+            leapfrog_block_size=self.leapfrog_field.value or None,
             on_progress=self._on_progress,
         )
         self._active_phase = phase
@@ -602,6 +614,7 @@ class CheckpointNotebookInference:
                 self.trace_phase,
                 self.trace_steps,
                 self.native_trace_field,
+                self.leapfrog_field,
                 self.checkpoint_field,
                 self.start_button,
                 self.pause_button,

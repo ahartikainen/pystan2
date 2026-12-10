@@ -1446,7 +1446,17 @@ with `EvaluationKind` event codes. Read them through `iter_evaluations()`,
 applicable, `warmup_traced()` or `adapt_traced()`. Native-event blocks use
 journal schema 3. The trace entry points require rebuilt native extensions
 and model binaries; the ABI number and standalone checkpoint format are
-unchanged. Internal observations are not resumable mid-transition states.
+unchanged. Internal observation batches are not themselves resumable state.
+For fixed-tuning single-chain static HMC, `SamplerSession.advance_leapfrogs(n)`
+and `advance_leapfrogs_traced(n)` suspend between full leapfrogs without
+publishing a draw. `SamplerState.leapfrogs_completed`, `trajectory_in_flight`
+and `trajectory_ready` distinguish an unfinished trajectory from the last
+completed transition. `save()` persists the in-flight state; ordinary
+`advance()` finalizes it. `CheckpointRun.advance_leapfrogs()` commits a partial
+state, and `advance(..., leapfrog_block_size=k)` or `submit(..., leapfrog_block_size=k)`
+commits automatically. Each finished draw is committed separately in this mode.
+Partial commits use journal schema 4 and require a rebuilt model binary. See
+[Resumable static HMC leapfrogs](workflows.md#resumable-static-hmc-leapfrogs).
 See [Internal native evaluation events](workflows.md#internal-native-evaluation-events)
 and [Persistent explicit inference runs](workflows.md#persistent-explicit-inference-runs)
 for the full lifecycle, persistence contract, and limitations.
