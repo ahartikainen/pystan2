@@ -253,6 +253,65 @@ class SamplerCollection(_SamplerBlocks):
             self._require_open()
             return tuple(s._leapfrog_state() for s in self._sessions)
 
+    def _stepsize_state(self):
+        with self._lock:
+            self._require_open()
+            return tuple(s._stepsize_state() for s in self._sessions)
+
+    def advance_stepsize_evaluations(self, n=1):
+        """Advance up to n initial or metric-window probes per unfinished chain."""
+        return self._advance_stepsize_evaluations(n, None)
+
+    def advance_stepsize_evaluations_traced(self, n=1, *, max_events=10000):
+        from ._evaluation_trace import _limit
+
+        return self._advance_stepsize_evaluations(n, _limit(max_events))
+
+    def _advance_stepsize_evaluations(self, n, limit):
+        from ._evaluation_trace import EvaluationTrace
+
+        n = _int(n, "n", 1)
+        with self._lock:
+            before = self._stepsize_state()
+            initial = any(s.stepsize_search_phase == "initial" for s in before)
+            if not all(s.adapting for s in before) or (
+                initial
+                and any(s.trajectory_in_flight for s in before)
+                or not initial
+                and not all(s.trajectory_ready or s.pending_warmup_draw for s in before)
+            ):
+                raise ValueError("Complete every warmup trajectory before metric-window search")
+
+            def run(item):
+                session, state = item
+                if initial and not state.stepsize_search_active:
+                    if limit is None:
+                        return state
+                    return state, EvaluationTrace(
+                        state.chain_id,
+                        "stepsize_search",
+                        np.empty((0, len(EvaluationTrace.columns))),
+                        0,
+                        limit,
+                    )
+                if limit is None:
+                    return session.advance_stepsize_evaluations(n)
+                return session.advance_stepsize_evaluations_traced(n, max_events=limit)
+
+            try:
+                items = tuple(zip(self._sessions, before, strict=True))
+                if self.parallel_chains == 1:
+                    results = tuple(map(run, items))
+                else:
+                    with ThreadPoolExecutor(max_workers=self.parallel_chains) as pool:
+                        results = tuple(pool.map(run, items))
+                if limit is None:
+                    return results
+                return tuple(s for s, _ in results), tuple(t for _, t in results)
+            except BaseException:
+                self._failed = True
+                raise
+
     def advance_leapfrogs(self, n=1):
         """Advance each unfinished chain by at most n leapfrogs of its next draw.
 
@@ -270,6 +329,8 @@ class SamplerCollection(_SamplerBlocks):
         n = _int(n, "n", 1)
         with self._lock:
             before = self._leapfrog_state()  # Validate all members before mutation.
+            if any(s.pending_warmup_draw and s.stepsize_search_active for s in before):
+                raise ValueError("Continue the pending step-size search first")
             if limit is not None and not all(
                 s._native.supports_trace(False) for s in self._sessions
             ):

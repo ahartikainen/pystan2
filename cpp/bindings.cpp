@@ -684,6 +684,9 @@ class Library {
       PS_STATE_FIELD(metric); PS_STATE_FIELD(chain); PS_STATE_FIELD(stepsize);
       PS_STATE_FIELD(jitter); PS_STATE_FIELD(max_depth);
       PS_STATE_FIELD(warmup); PS_STATE_FIELD(adapt);
+      // For explicit samplers only, reuse the ADVI-only option field.
+      if (settings.contains("defer_stepsize_search"))
+        o.adapt_iterations = settings["defer_stepsize_search"].cast<bool>() ? 1 : 0;
       PS_STATE_FIELD(delta); PS_STATE_FIELD(gamma); PS_STATE_FIELD(kappa); PS_STATE_FIELD(t0);
       PS_STATE_FIELD(init_buffer); PS_STATE_FIELD(term_buffer); PS_STATE_FIELD(window);
       if (!settings["inverse_metric_json"].is_none()) {

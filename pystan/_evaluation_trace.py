@@ -23,6 +23,7 @@ class EvaluationKind(IntEnum):
     NUTS_SUBTREE = 9
     NUTS_CRITERION = 10
     NUTS_EXPANSION = 11
+    STEPSIZE_PROBE = 12
 
 
 _MAX_EVENTS = 1_000_000
@@ -72,6 +73,7 @@ class EvaluationTrace:
                 "posterior",
                 "leapfrog",
                 "warmup_leapfrog",
+                "stepsize_search",
                 "mc_advance",
                 "mc_adapt",
                 "evaluation_advance",

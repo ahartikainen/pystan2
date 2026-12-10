@@ -459,6 +459,7 @@ class PathfinderCollection:
         ids = [s.metadata["settings"]["chain"] for s in sessions]
         if len(set(ids)) != len(ids) or any(common(s) != first for s in sessions):
             raise ValueError("Inconsistent Pathfinder collection members")
+        self._round_target(tuple(s.state for s in sessions))
 
     def _require_open(self):
         if self._closed:
@@ -518,24 +519,105 @@ class PathfinderCollection:
             self._failed = True
             raise
 
-    def advance(self, n=1):
-        n = _int(n, "n", 1)
+    @staticmethod
+    def _round_target(states):
+        """Infer the pending round from the native cursors (no separate RNG/state)."""
+        targets = {s.iteration + 1 for s in states if s.update_in_flight}
+        if not targets:
+            if len({s.iteration for s in states if not s.termination_code}) > 1:
+                raise ValueError("Inconsistent completed Pathfinder round")
+            return None
+        if len(targets) != 1:
+            raise ValueError("Inconsistent in-flight Pathfinder round")
+        target = targets.pop()
+        if any(
+            s.iteration > target
+            or (not s.termination_code and not s.update_in_flight and s.iteration != target)
+            or (s.termination_code and s.update_in_flight)
+            for s in states
+        ):
+            raise ValueError("Inconsistent in-flight Pathfinder round")
+        return target
+
+    def _evaluation_state(self):
+        states = self.state
+        if not all(s.supports_evaluations for s in states):
+            raise RuntimeError("Model binary lacks Pathfinder continuation; rebuild it")
+        if all(s.termination_code for s in states):
+            raise ValueError("All Pathfinder paths have terminated")
+        self._round_target(states)
+        return states
+
+    def _advance_round(self, n, limit, *, evaluations):
+        from ._evaluation_trace import EvaluationTrace
+
         with self._lock:
             self._require_open()
-            return self._run(lambda item: item[1].advance(n))
+            states = self._evaluation_state() if evaluations else self.state
+            target = self._round_target(states)
+            if limit is not None and not all(
+                s._native.supports_trace(False) for s in self._sessions
+            ):
+                raise RuntimeError("Model binary lacks explicit state tracing; rebuild it")
+
+            def one(item):
+                i, session = item
+                state = states[i]
+                ready = target is not None and state.iteration == target
+                count = (0 if ready else n) if evaluations else n - int(ready)
+                if state.termination_code or not count:
+                    if limit is None:
+                        return state
+                    return state, EvaluationTrace(
+                        state.path_id,
+                        "advance",
+                        np.empty((0, len(EvaluationTrace.columns))),
+                        0,
+                        limit,
+                    )
+                if evaluations:
+                    return (
+                        session.advance_evaluations(count)
+                        if limit is None
+                        else session.advance_evaluations_traced(count, max_events=limit)
+                    )
+                return (
+                    session.advance(count)
+                    if limit is None
+                    else session.advance_traced(count, max_events=limit)
+                )
+
+            result = self._run(one)
+            try:
+                if limit is None:
+                    self._round_target(result)
+                    return result
+                snapshots, traces = zip(*result, strict=True)
+                self._round_target(snapshots)
+                return snapshots, traces
+            except BaseException:
+                self._failed = True
+                raise
+
+    def advance(self, n=1):
+        """Complete n rounds, including a pending partial round, if present."""
+        return self._advance_round(_int(n, "n", 1), None, evaluations=False)
 
     def advance_traced(self, n=1, *, max_events=10000):
         """Advance every path; return (states, evaluation traces), in path order."""
         from ._evaluation_trace import _limit
 
-        n = _int(n, "n", 1)
-        limit = _limit(max_events)
-        with self._lock:
-            self._require_open()
-            if not all(s._native.supports_trace(False) for s in self._sessions):
-                raise RuntimeError("Model binary lacks explicit state tracing; rebuild it")
-            results = self._run(lambda item: item[1].advance_traced(n, max_events=limit))
-            return tuple(state for state, _ in results), tuple(trace for _, trace in results)
+        return self._advance_round(_int(n, "n", 1), _limit(max_events), evaluations=False)
+
+    def advance_evaluations(self, n=1):
+        """Perform up to n evaluations per unfinished path in the current round."""
+        return self._advance_round(_int(n, "n", 1), None, evaluations=True)
+
+    def advance_evaluations_traced(self, n=1, *, max_events=10000):
+        """As advance_evaluations, with bounded traces in path order."""
+        from ._evaluation_trace import _limit
+
+        return self._advance_round(_int(n, "n", 1), _limit(max_events), evaluations=True)
 
     def step(self):
         return self.advance(1)

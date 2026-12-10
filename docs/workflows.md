@@ -1202,12 +1202,14 @@ columns depend on the event; unused fields are NaN.
 | Pathfinder candidate | - | Invalid ELBO/factor flag / selected new best | - | Candidate ELBO if valid | Native function-call count in auxiliary |
 | Leapfrog | Leapfrog counter | NUTS divergence flag or static HMC nonfinite-energy flag | Signed integration step size | Hamiltonian | H minus initial H in auxiliary |
 | NUTS subtree, criterion, expansion | Tree depth | Divergence flag / validity or continuation criterion | - | - | Native leapfrog counter in auxiliary |
+| Step-size probe | Probe number | Search completion flag | Trial epsilon | Initial H minus trial H | Search direction in auxiliary |
 
 A successful call can still produce nonfinite observations. A NUTS criterion
 is not an acceptance decision for the final proposal. The recursive subtree
 hook observes reached merge criteria, not every early-return frame. These
-traces omit initialization, sampler step-size search, constructor-time ADVI
-adaptation and post-inference approximation draws. They are scalar summaries,
+traces omit ordinary initialization and step-size searches, constructor-time
+ADVI adaptation and post-inference approximation draws. Explicit deferred
+step-size searches emit their own probe events. They are scalar summaries,
 not full parameter vectors or a replay log. Aborted blocks publish no partial
 event archive. Callback exceptions after publication leave the committed state
 valid. Direct native calls have no transaction rollback on errors.
@@ -1238,8 +1240,9 @@ event, even without truncation, is insufficient to reconstruct the live C++
 stack, partially accumulated numerical objects, or random-number state.
 Static HMC and multinomial NUTS (fixed tuning and adaptive warmup) support
 durable boundaries between full leapfrogs. Explicit ADVI supports Monte Carlo
-attempts; BFGS/LBFGS and single-path Pathfinder support line-search and proposal
-evaluations. Each continuation explicitly represents its in-flight phase and
+attempts; BFGS/LBFGS, Newton and single-/multipath Pathfinder support
+line-search or proposal evaluations. Deferred sampler step-size searches
+also support individual probe boundaries. Each continuation explicitly represents its in-flight phase and
 serializes state in addition to the completed-step state:
 
 | Algorithm | State needed at a proposed suspension boundary |
@@ -1264,14 +1267,16 @@ quantities are written only after acceptance/rejection, using the existing RNG.
 During warmup, the continuation executes the same post-transition adaptation
 operations as Stan 2.40 (dual averaging, metric-window updates, step-size search
 and restart). These operations and final warmup disengagement occur exactly
-once at transition completion, never at an intermediate leapfrog checkpoint.
+once after the trajectory finishes, never at an intermediate leapfrog
+checkpoint. With deferred step-size search, a metric-window update can
+remain pending until the search completes and the warmup draw is published.
 
 NUTS uses an explicit depth-first stack, preserving the original subtree
 proposal-selection RNG order and the three turning tests at every merge.
-Merges and expansion decisions after a leaf are atomic. Newton and multipath
-Pathfinder retain the complete-step checkpoint contract. Checkpointing inside
-a model evaluation, a single half-kick/drift/kick operation or an adaptation
-step-size search is not supported.
+Merges and expansion decisions after a leaf are atomic. Checkpointing inside
+a model evaluation or a single half-kick/drift/kick operation is not supported.
+The optional deferred step-size search described below suspends between full
+probes, not inside their integrator or model calls.
 
 ### Resumable static HMC leapfrogs
 
@@ -1591,11 +1596,108 @@ with model.resume_run("pathfinder-run") as run:
     fit = run.result(draws=1000, seed=43)
 ```
 
-The persistent notebook's Evaluation block control supports these two
-algorithms in addition to ADVI. Only completed updates enter the regular
-scalar diagnostic history. Newton and multipath Pathfinder do not support
-this substep API. A terminal optimizer line-search failure retains the
-existing native error/checkpoint contract, not a new successful update.
+The persistent notebook's Evaluation block control supports optimization,
+Pathfinder and ADVI. Only completed updates enter the regular scalar diagnostic
+history. A terminal optimizer line-search failure retains the existing native
+error/checkpoint contract, not a new successful update.
+
+### Multipath Pathfinder and Newton evaluation blocks
+
+`model.pathfinders()` and persistent `method="pathfinders"` support the same
+bounded evaluation API as a single path. Each call advances at most n trials
+or density evaluations per unfinished path in the current coordinated round.
+Paths completing their current update wait without further RNG or density calls;
+terminated paths also remain fixed. `state` is a tuple in original path order.
+When all active paths complete the round, the journal counts one completed
+update budget. `advance(n)` finishes the current round, if present, counting
+it toward n. A failed operation requires restoring the last checkpoint;
+journal schema 8 stores each path's iteration, evaluation cursor and termination
+code in partial rounds. Raw proposal and native PSIS output generation remain
+atomic operations.
+
+```python
+with model.checkpoint_run(
+    "multipath-run",
+    data,
+    method="pathfinders",
+    num_paths=4,
+    parallel_paths=2,
+    seed=42,
+) as run:
+    run.advance(100, evaluation_block_size=5, native_trace_limit=100)
+    fit = run.result(draws=1000)
+```
+
+Newton supports the same `advance_evaluations()` and traced methods. Its base
+Hessian evaluation and direction solve count together as one indivisible
+operation; subsequent backtracking trials are individual evaluation boundaries.
+The direction, base objective/gradient, current alpha and trial count are
+serialized, while the public completed iterate stays unchanged. As with other
+optimizers, `advance()` completes a pending update first. Partial journal
+commits use schema 7. The ordinary upstream Newton function remains the default.
+The resumable driver explicitly rejects nonfinite base objectives and base
+objectives at or below Stan's backtracking rejection sentinel (-1e100), rather
+than trying to interpret an invalid accepted trial.
+
+```python
+with model.optimizer(data, algorithm="Newton", seed=42) as opt:
+    opt.advance_evaluations(1)
+    opt.save("partial-newton.zip")
+```
+
+### Deferred sampler step-size probes
+
+Set `defer_stepsize_search=True` on an explicit adaptive HMC or NUTS sampler
+(or collection) to defer Stan's initial step-size search. Each call to
+`advance_stepsize_evaluations(n)` or its `_traced` variant completes at most n
+probes of the current search. This requires adaptive warmup and a rebuilt
+model binary and Python bridge. It does not defer ordinary model initialization.
+The saved base phase-space point, nominal epsilon, RNG, search direction and
+cursor reproduce the pinned Stan doubling/halving rule. A traced probe emits
+`EvaluationKind.STEPSIZE_PROBE`; ordinary search calls do not emit these events.
+
+```python
+with model.sampler(data, num_warmup=500, defer_stepsize_search=True) as s:
+    while s.state.stepsize_search_active:
+        s.advance_stepsize_evaluations(1)
+        s.save("initial-search.zip", overwrite=True)
+    s.warmup()
+    fit = s.advance(1000)
+```
+
+During warmup, complete the trajectory with `advance_leapfrogs()` before
+calling `advance_stepsize_evaluations()` to finish acceptance and apply
+adaptation. If a metric update needs a step-size search, its probes can be
+suspended. `pending_warmup_draw` is true even when the search is already
+complete; the next `warmup(1)` publishes that draw exactly once, without
+repeating acceptance or adaptation. `position` and iteration remain at the
+last published sample, but metric and nominal step size can already reflect
+pending adaptation. `stepsize_search_phase`, `stepsize_probes` and
+`stepsize_search_active` describe the current search. In a collection, shorter
+searches wait for their peers. Ordinary `warmup()` completes any pending
+search or draw, then follows the original transition path.
+
+```python
+with model.checkpoint_run(
+    "adaptive-nuts",
+    data,
+    method="sample",
+    chains=4,
+    num_warmup=500,
+    defer_stepsize_search=True,
+    seed=42,
+) as run:
+    run.warmup(leapfrog_block_size=2, native_trace_limit=100)
+    run.advance(1000, leapfrog_block_size=10)
+    fit = run.fit()
+```
+
+The persistent journal and notebook reuse the Leapfrog block setting as the
+per-chain probe budget during warmup when deferred search is enabled. Schema 9
+records a zero-draw `stepsize_search` generation with the per-chain probe and
+pending-draw cursors. The normal warmup budget changes only at draw publication.
+Manual `run.advance_stepsize_evaluations(n)` publishes a probe block without
+consuming a warmup draw. Completed native payload layouts remain unchanged.
 
 ### Resumable NUTS trees and synchronized chains
 
@@ -1647,8 +1749,9 @@ model binaries is necessary, and evaluation continuation needs the optional
 bridge entry point introduced with ADVI. Existing complete-step calls remain
 supported with older model binaries. A checkpoint requires its exact original
 compiled binary. Only full leapfrog/evaluation boundaries are interruptible;
-initialization, adaptation step-size search, a single native model evaluation,
-final output generation, and NUTS merges between leaves are atomic. The
+model initialization, non-deferred step-size searches, single native model
+evaluations, Newton Hessian/solve, final output generation and NUTS merges
+between leaves are atomic. The
 filesystem and retention contract is unchanged.
 
 ### Stage 9: validate interruption schedules and measure their cost

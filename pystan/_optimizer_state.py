@@ -377,9 +377,7 @@ class OptimizerSession(_ExplicitSession):
             iteration, evaluations, code, lp, x, g = self._native.inspect()
             x.setflags(write=False)
             g.setflags(write=False)
-            details = (
-                self._native.details() if self._metadata_value["settings"]["algorithm"] != 4 else []
-            )
+            details = self._native.details()
             supported = (
                 len(details) == 2 and getattr(self._native, "supports_evaluations", lambda: False)()
             )
@@ -399,13 +397,13 @@ class OptimizerSession(_ExplicitSession):
     def _evaluation_state(self):
         state = self.state
         if not state.supports_evaluations:
-            raise ValueError("Line-search continuation requires a rebuilt BFGS or LBFGS model")
+            raise ValueError("Evaluation continuation requires a rebuilt optimizer model")
         if state.termination_code:
             raise ValueError("Optimizer has terminated")
         return state
 
     def advance_evaluations(self, n=1):
-        """Advance at most n Wolfe trial evaluations, stopping at one completed step."""
+        """Advance at most n evaluations, stopping at one completed optimizer step."""
         return self._advance_evaluations(n, None)
 
     def advance_evaluations_traced(self, n=1, *, max_events=10000):

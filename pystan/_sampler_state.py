@@ -32,6 +32,7 @@ def _settings(
     *,
     algorithm="nuts",
     int_time=None,
+    defer_stepsize_search=False,
 ):
     if algorithm not in {"nuts", "hmc", "static"}:
         raise ValueError("Explicit sampler algorithm must be nuts or static/hmc")
@@ -46,6 +47,8 @@ def _settings(
     if jitter == 1:
         raise ValueError("stepsize_jitter must be less than one")
     warmup = _int(num_warmup, "num_warmup", 0, 1 << 29)
+    if type(defer_stepsize_search) is not bool or (defer_stepsize_search and not warmup):
+        raise ValueError("Deferred step-size search requires adaptive warmup")
     delta = _real(adapt_delta, "adapt_delta", upper=1, strict=True)
     if delta == 1:
         raise ValueError("adapt_delta must be less than one")
@@ -57,6 +60,7 @@ def _settings(
         raise ValueError("Static HMC integration time / step size exceeds integer range")
     return {
         "algorithm": 9 if static else 0,
+        **({"defer_stepsize_search": True} if defer_stepsize_search else {}),
         **({"int_time": integration} if static else {}),
         "metric": METRICS[metric],
         "stepsize": step,
@@ -116,6 +120,16 @@ class SamplerState:
     # None means the compiled model does not expose leapfrog continuation.
     leapfrogs_completed: int | None = None
     nuts_ready: bool = False
+    supports_stepsize_search: bool = False
+    stepsize_search_active: bool = False
+    stepsize_probes: int = 0
+    pending_warmup_draw: bool = False
+
+    @property
+    def stepsize_search_phase(self):
+        if self.stepsize_search_active:
+            return "metric_window" if self.pending_warmup_draw else "initial"
+        return None
 
     @property
     def trajectory_in_flight(self):
@@ -125,6 +139,8 @@ class SamplerState:
     @property
     def trajectory_ready(self):
         """All leapfrogs are complete; acceptance and draw publication are pending."""
+        if self.pending_warmup_draw:
+            return not self.stepsize_search_active
         return self.trajectory_in_flight and (
             self.nuts_ready
             if self.algorithm == "nuts"
@@ -194,6 +210,9 @@ class SamplerState:
                 "algorithm": self.algorithm,
                 "num_warmup": self.num_warmup,
                 "adapting": int(self.adapting),
+                "stepsize_search_phase": self.stepsize_search_phase or "idle",
+                "stepsize_probes": self.stepsize_probes,
+                "pending_warmup_draw": int(self.pending_warmup_draw),
             },
         )
 
@@ -305,6 +324,7 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
         adapt_window=25,
         algorithm="nuts",
         int_time=None,
+        defer_stepsize_search=False,
     ):
         _check_model(model)
         settings = _settings(
@@ -323,6 +343,7 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
             adapt_window,
             algorithm=algorithm,
             int_time=int_time,
+            defer_stepsize_search=defer_stepsize_search,
         )
         library, bound, encoded, initial, metadata = self._initial_context(
             "sampler", _service(settings), model, data, seed, settings, initial
@@ -338,6 +359,12 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
     def _initialize(self, model, library, metadata, native, bound):
         super()._initialize(model, library, metadata, native, bound)
         self._failed = False
+        if metadata["settings"].get("defer_stepsize_search"):
+            try:
+                _ = self.state
+            except BaseException:
+                self.close()
+                raise
 
     def _require_open(self):
         super()._require_open()
@@ -371,6 +398,8 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
         }
         if isinstance(settings, dict) and settings.get("algorithm") == 9:
             expected.add("int_time")
+        if isinstance(settings, dict) and "defer_stepsize_search" in settings:
+            expected.add("defer_stepsize_search")
         if not isinstance(settings, dict) or set(settings) != expected:
             raise ValueError("Invalid sampler checkpoint settings")
         names = {code: name for name, code in METRICS.items()}
@@ -392,6 +421,7 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
             settings["window"],
             algorithm="static" if settings["algorithm"] == 9 else "nuts",
             int_time=settings.get("int_time"),
+            defer_stepsize_search=settings.get("defer_stepsize_search", False),
         )
         library, bound, encoded = cls._restore_context(
             model, metadata, "sampler", _service(settings)
@@ -421,8 +451,29 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
             shape = (n, n) if metric == "dense_e" else (n,)
             static = settings["algorithm"] == 9
             end = 2 + int(np.prod(shape))
-            if details.shape != (end + int(static),):
+            deferred = settings.get("defer_stepsize_search", False)
+            if details.shape != (end + int(static) + 3 * int(deferred),):
+                if deferred:
+                    raise RuntimeError(
+                        "Step-size continuation requires rebuilt model and Python bridge"
+                    )
                 raise RuntimeError("Wrong native sampler details shape")
+            active = pending = False
+            probes = 0
+            if deferred:
+                active, probes, pending = details[-3:]
+                if (
+                    active not in (0, 1)
+                    or pending not in (0, 1)
+                    or not 0 <= probes <= 4096
+                    or probes != int(probes)
+                    or (not active and probes)
+                    or (active and not pending and (iteration or evaluations))
+                    or (pending and not evaluations)
+                    or ((active or pending) and iteration >= settings["warmup"])
+                ):
+                    raise RuntimeError("Invalid native step-size search cursor")
+                active, probes, pending = bool(active), int(probes), bool(pending)
             position.setflags(write=False)
             # Native Eigen matrix serialization is column major. Preserve the
             # actual matrix, rather than averaging its two triangles.
@@ -434,7 +485,7 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
                     raise RuntimeError("Wrong native static HMC leapfrog count")
             cursor = None
             if static and code == 1:
-                if not 0 <= evaluations <= steps:
+                if not 0 <= evaluations <= (2**31 - 1 if pending else steps):
                     raise RuntimeError("Wrong native static HMC trajectory cursor")
                 cursor = evaluations
             if not static and code in (2, 3):
@@ -460,6 +511,10 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
                 steps,
                 cursor,
                 not static and code == 3,
+                deferred,
+                active,
+                probes,
+                pending,
             )
 
     def _leapfrog_state(self):
@@ -467,6 +522,62 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
         if state.leapfrogs_completed is None:
             raise RuntimeError("Model binary lacks leapfrog continuation; rebuild it")
         return state
+
+    def _stepsize_state(self):
+        state = self._leapfrog_state()
+        if not state.supports_stepsize_search:
+            raise ValueError("Use defer_stepsize_search=True with adaptive warmup")
+        return state
+
+    def advance_stepsize_evaluations(self, n=1):
+        """Advance a deferred initial or metric-window search by at most n probes.
+
+        To reach a metric-window boundary, first complete the warmup trajectory
+        with advance_leapfrogs(). No warmup draw is published by this method.
+        A completed pending draw is published by warmup(1), without repeating
+        acceptance, adaptation or any search probes.
+        """
+        return self._advance_stepsize_evaluations(n, None)
+
+    def advance_stepsize_evaluations_traced(self, n=1, *, max_events=10000):
+        from ._evaluation_trace import _limit
+
+        return self._advance_stepsize_evaluations(n, _limit(max_events))
+
+    def _advance_stepsize_evaluations(self, n, limit):
+        from ._evaluation_trace import EvaluationTrace
+
+        n = _int(n, "n", 1)
+        with self._lock:
+            before = self._stepsize_state()
+            if not before.adapting:
+                raise ValueError("No adaptive warmup remains")
+            if not before.stepsize_search_active and not before.trajectory_ready:
+                raise ValueError("Finish the warmup trajectory before metric-window search")
+            if before.pending_warmup_draw and not before.stepsize_search_active:
+                if limit is None:
+                    return before
+                return before, EvaluationTrace(
+                    before.chain_id,
+                    "stepsize_search",
+                    np.empty((0, len(EvaluationTrace.columns))),
+                    0,
+                    limit,
+                )
+            try:
+                rows = self._native.evaluate_steps(n, 0 if limit is None else limit)
+                after = self._stepsize_state()
+                if after.iteration != before.iteration:
+                    raise RuntimeError("Step-size search published a warmup draw")
+                if limit is None:
+                    return after
+                values, seen = rows
+                return after, EvaluationTrace(
+                    before.chain_id, "stepsize_search", values, seen, limit
+                )
+            except BaseException:
+                self._failed = True
+                raise
 
     def advance_leapfrogs(self, n=1):
         """Advance at most n full leapfrogs of one NUTS or static HMC transition.
@@ -492,6 +603,8 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
         n = _int(n, "n", 1)
         with self._lock:
             before = self._leapfrog_state()
+            if before.pending_warmup_draw and before.stepsize_search_active:
+                raise ValueError("Continue the pending step-size search first")
             if trace_limit is not None and not self._native.supports_trace(False):
                 raise RuntimeError("Model binary lacks explicit state tracing; rebuild it")
             phase = "warmup_leapfrog" if before.adapting else "leapfrog"

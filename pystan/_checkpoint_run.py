@@ -61,11 +61,120 @@ _LEAPFROG_SCHEMA_RUN = 4
 _MC_SCHEMA_RUN = 5
 _MULTI_LEAPFROG_SCHEMA_RUN = 6
 _SEARCH_SCHEMA_RUN = 7
+_MULTI_SEARCH_SCHEMA_RUN = 8
+_STEPSIZE_SCHEMA_RUN = 9
+_STEPSIZE_PHASE = "stepsize_search"
 _LEAPFROG_PHASES = {"leapfrog", "warmup_leapfrog"}
 _MC_PHASES = {"mc_advance", "mc_adapt"}
 _SEARCH_PHASE = "evaluation_advance"
-_SEARCH_KINDS = {"optimizer", "pathfinder"}
-_PARTIAL_PHASES = _LEAPFROG_PHASES | _MC_PHASES | {_SEARCH_PHASE}
+_SEARCH_KINDS = {"optimizer", "pathfinder", "pathfinder_collection"}
+_PARTIAL_PHASES = _LEAPFROG_PHASES | _MC_PHASES | {_SEARCH_PHASE, _STEPSIZE_PHASE}
+
+
+def _in_flight(snapshot):
+    return any(s.update_in_flight for s in _states(snapshot))
+
+
+def _evaluation_cursors(snapshot):
+    return [[s.iteration, s.evaluation_attempts, s.termination_code] for s in _states(snapshot)]
+
+
+def _valid_evaluation_cursors(cursors, previous):
+    if not isinstance(cursors, list) or not 2 <= len(cursors) <= 1024:
+        return False
+    if not all(
+        isinstance(c, list)
+        and len(c) == 3
+        and all(type(v) is int for v in c)
+        and 0 <= c[0] < 2**53
+        and 0 <= c[1] < 2**53
+        and c[2] in {-1, 0, 10, 20, 21, 30, 31}
+        and not (c[1] and c[2])
+        for c in cursors
+    ):
+        return False
+    targets = {i + 1 for i, a, _ in cursors if a}
+    if len(targets) != 1:
+        return False
+    target = targets.pop()
+    if any(i > target or (not a and not code and i != target) for i, a, code in cursors):
+        return False
+    if previous is None:
+        return True
+    return (
+        len(cursors) == len(previous)
+        and {i + 1 for i, a, _ in previous if a} == {target}
+        and cursors != previous
+        and all(
+            a == b
+            if b[2] or (b[0] == target and not b[1])
+            else ((a[0] == b[0] and (a[1] > b[1] or bool(a[2]))) or (a[0] == b[0] + 1 and not a[1]))
+            for a, b in zip(cursors, previous, strict=True)
+        )
+    )
+
+
+def _stepsize_needed(snapshot):
+    states = _states(snapshot)
+    return all(s.supports_stepsize_search and s.adapting for s in states) and (
+        any(s.stepsize_search_active for s in states)
+        or all(s.trajectory_ready for s in states)
+        and any(not s.pending_warmup_draw for s in states)
+    )
+
+
+def _stepsize_cursors(snapshot):
+    return [
+        [
+            s.leapfrogs_completed,
+            s.stepsize_probes,
+            int(s.stepsize_search_active),
+            int(s.pending_warmup_draw),
+        ]
+        for s in _states(snapshot)
+    ]
+
+
+def _valid_stepsize_cursors(cursors, previous, kind):
+    if (
+        not isinstance(cursors, list)
+        or not 1 <= len(cursors) <= 1024
+        or (kind == "sampler" and len(cursors) != 1)
+    ):
+        return False
+    if (
+        not all(
+            isinstance(c, list)
+            and len(c) == 4
+            and all(type(v) is int for v in c)
+            and 0 <= c[0] <= 2**31 - 1
+            and 0 <= c[1] <= 4096
+            and c[2] in (0, 1)
+            and c[3] in (0, 1)
+            and bool(c[0]) == bool(c[3])
+            and (not c[1] if not c[2] else c[1] > 0)
+            for c in cursors
+        )
+        or len({c[3] for c in cursors}) != 1
+    ):
+        return False
+    if previous["phase"] == _STEPSIZE_PHASE:
+        prior = previous["stepsize_cursors"]
+        return (
+            len(prior) == len(cursors)
+            and prior != cursors
+            and all(
+                a[0] == b[0] and a[3] == b[3] and (a == b if not b[2] else not a[2] or a[1] > b[1])
+                for a, b in zip(cursors, prior, strict=True)
+            )
+        )
+    if previous["phase"] == "initial":
+        return not any(c[0] for c in cursors)
+    if previous["phase"] == "warmup_leapfrog":
+        return [c[0] for c in cursors] == previous.get(
+            "leapfrog_cursors", [previous.get("leapfrog_cursor")]
+        )
+    return False
 
 
 def _ready(snapshot):
@@ -271,12 +380,20 @@ def _records(root):
             extra.add("mc_cursor")
             if "evaluation_sha256" in record:
                 extra.add("evaluation_sha256")
-        if schema in {_LEAPFROG_SCHEMA_RUN, _MULTI_LEAPFROG_SCHEMA_RUN, _SEARCH_SCHEMA_RUN}:
+        if schema in {
+            _LEAPFROG_SCHEMA_RUN,
+            _MULTI_LEAPFROG_SCHEMA_RUN,
+            _SEARCH_SCHEMA_RUN,
+            _MULTI_SEARCH_SCHEMA_RUN,
+            _STEPSIZE_SCHEMA_RUN,
+        }:
             extra.add(
                 {
                     _LEAPFROG_SCHEMA_RUN: "leapfrog_cursor",
                     _MULTI_LEAPFROG_SCHEMA_RUN: "leapfrog_cursors",
                     _SEARCH_SCHEMA_RUN: "evaluation_cursor",
+                    _MULTI_SEARCH_SCHEMA_RUN: "evaluation_cursors",
+                    _STEPSIZE_SCHEMA_RUN: "stepsize_cursors",
                 }[schema]
             )
             if "evaluation_sha256" in record:
@@ -305,6 +422,8 @@ def _records(root):
                 _MC_SCHEMA_RUN,
                 _MULTI_LEAPFROG_SCHEMA_RUN,
                 _SEARCH_SCHEMA_RUN,
+                _MULTI_SEARCH_SCHEMA_RUN,
+                _STEPSIZE_SCHEMA_RUN,
             }
             or record["index"] != i
             or record["kind"] not in _KINDS
@@ -323,9 +442,22 @@ def _records(root):
                     _MC_SCHEMA_RUN,
                     _MULTI_LEAPFROG_SCHEMA_RUN,
                     _SEARCH_SCHEMA_RUN,
+                    _MULTI_SEARCH_SCHEMA_RUN,
+                    _STEPSIZE_SCHEMA_RUN,
                 }
                 and record["phase"] == "initial"
                 and not any(record[k] for k in ("budget", "start", "rows"))
+            )
+        elif schema == _STEPSIZE_SCHEMA_RUN:
+            previous = records[-1]
+            valid = (
+                sampling
+                and record["kind"] == records[0]["kind"]
+                and record["phase"] == _STEPSIZE_PHASE
+                and not seen_posterior
+                and record["budget"] == record["rows"] == 0
+                and record["start"] == previous["start"] + previous["rows"]
+                and _valid_stepsize_cursors(record["stepsize_cursors"], previous, record["kind"])
             )
         elif schema in {_LEAPFROG_SCHEMA_RUN, _MULTI_LEAPFROG_SCHEMA_RUN}:
             previous = records[-1]
@@ -339,6 +471,13 @@ def _records(root):
                 and record["start"] == previous["start"] + previous["rows"]
                 and not (seen_posterior and record["phase"] == "warmup_leapfrog")
                 and (
+                    previous["phase"] != _STEPSIZE_PHASE
+                    or (
+                        record["phase"] == "warmup_leapfrog"
+                        and not any(c[3] for c in previous["stepsize_cursors"])
+                    )
+                )
+                and (
                     previous["phase"] not in _LEAPFROG_PHASES
                     or previous["phase"] == record["phase"]
                 )
@@ -351,11 +490,21 @@ def _records(root):
                     )
                 )
             )
+        elif schema == _MULTI_SEARCH_SCHEMA_RUN:
+            previous = records[-1]
+            valid = (
+                record["kind"] == records[0]["kind"] == "pathfinder_collection"
+                and record["phase"] == _SEARCH_PHASE
+                and record["budget"] == record["rows"] == record["start"] == 0
+                and _valid_evaluation_cursors(
+                    record["evaluation_cursors"], previous.get("evaluation_cursors")
+                )
+            )
         elif schema == _SEARCH_SCHEMA_RUN:
             previous = records[-1]
             valid = (
                 record["kind"] == records[0]["kind"]
-                and record["kind"] in _SEARCH_KINDS
+                and record["kind"] in _SEARCH_KINDS - {"pathfinder_collection"}
                 and record["phase"] == _SEARCH_PHASE
                 and record["budget"] == record["rows"] == record["start"] == 0
                 and type(record["evaluation_cursor"]) is int
@@ -388,6 +537,7 @@ def _records(root):
                     == ("warmup" if records[-1]["phase"] == "warmup_leapfrog" else "posterior")
                 )
                 and (records[-1]["phase"] != _SEARCH_PHASE or record["phase"] == "advance")
+                and (records[-1]["phase"] != _STEPSIZE_PHASE or record["phase"] == "warmup")
                 and not (record["phase"] == "adapt" and record["kind"] != "variational")
                 and not (record["phase"] == "adapt" and records[-1]["phase"] == "advance")
                 and (
@@ -511,17 +661,30 @@ class CheckpointRun:
                 warmup = sum(r["rows"] for r in self._records if r["phase"] == "warmup")
                 if any(s.iteration != total or s.warmup_completed != warmup for s in states):
                     raise ValueError("Checkpoint run draw count does not match native state")
-                if record["phase"] in _LEAPFROG_PHASES:
+                if record["phase"] == _STEPSIZE_PHASE:
+                    if _stepsize_cursors(state) != record["stepsize_cursors"] or any(
+                        not s.adapting or not s.supports_stepsize_search for s in states
+                    ):
+                        raise ValueError(
+                            "Checkpoint run step-size cursor does not match native state"
+                        )
+                elif record["phase"] in _LEAPFROG_PHASES:
                     expected = record.get("leapfrog_cursors", [record.get("leapfrog_cursor")])
                     if _leapfrog_cursors(state) != expected or any(
                         not s.trajectory_in_flight
+                        or s.pending_warmup_draw
+                        or s.stepsize_search_active
                         or s.adapting != (record["phase"] == "warmup_leapfrog")
                         for s in states
                     ):
                         raise ValueError(
                             "Checkpoint run leapfrog cursor does not match native state"
                         )
-                elif any(s.trajectory_in_flight for s in states):
+                elif any(
+                    s.trajectory_in_flight
+                    or (s.stepsize_search_active and record["phase"] != "initial")
+                    for s in states
+                ):
                     raise ValueError("Unexpected in-flight sampler checkpoint")
             elif self._kind == "variational":
                 updates = sum(r["budget"] for r in self._records if r["phase"] == "advance")
@@ -542,6 +705,17 @@ class CheckpointRun:
                         )
                 elif state.update_in_flight:
                     raise ValueError("Unexpected in-flight ADVI checkpoint")
+            elif self._kind == "pathfinder_collection":
+                if record["phase"] == _SEARCH_PHASE:
+                    if (
+                        not _in_flight(state)
+                        or _evaluation_cursors(state) != record["evaluation_cursors"]
+                    ):
+                        raise ValueError(
+                            "Checkpoint run multipath search cursor does not match native state"
+                        )
+                elif _in_flight(state):
+                    raise ValueError("Unexpected in-flight multipath checkpoint")
             elif self._kind in _SEARCH_KINDS:
                 if record["phase"] == _SEARCH_PHASE:
                     if (
@@ -594,7 +768,18 @@ class CheckpointRun:
                 states = snapshot if isinstance(snapshot, tuple) else (snapshot,)
                 if rows != budget or any(s.iteration != record["start"] + rows for s in states):
                     raise RuntimeError("Incomplete checkpoint run sampler block")
-                if phase in _LEAPFROG_PHASES:
+                if phase == _STEPSIZE_PHASE:
+                    cursors = _stepsize_cursors(snapshot)
+                    if (
+                        rows
+                        or budget
+                        or any(not s.adapting or not s.supports_stepsize_search for s in states)
+                        or not _valid_stepsize_cursors(cursors, previous, self.kind)
+                    ):
+                        raise RuntimeError("Invalid checkpoint run step-size block")
+                    record["schema"] = _STEPSIZE_SCHEMA_RUN
+                    record["stepsize_cursors"] = cursors
+                elif phase in _LEAPFROG_PHASES:
                     cursors = _leapfrog_cursors(snapshot)
                     prior = previous.get(
                         "leapfrog_cursors",
@@ -604,7 +789,10 @@ class CheckpointRun:
                         rows
                         or budget
                         or any(
-                            s.adapting != (phase == "warmup_leapfrog") or not s.trajectory_in_flight
+                            s.adapting != (phase == "warmup_leapfrog")
+                            or not s.trajectory_in_flight
+                            or s.pending_warmup_draw
+                            or s.stepsize_search_active
                             for s in states
                         )
                         or not _valid_cursors(cursors, prior)
@@ -616,7 +804,10 @@ class CheckpointRun:
                     else:
                         record["schema"] = _LEAPFROG_SCHEMA_RUN
                         record["leapfrog_cursor"] = cursors[0]
-                elif any(s.trajectory_in_flight for s in states):
+                elif any(
+                    s.trajectory_in_flight or (s.stepsize_search_active and phase != "initial")
+                    for s in states
+                ):
                     raise RuntimeError("Incomplete checkpoint run sampler transition")
                 traces = ()
             elif phase in _MC_PHASES:
@@ -636,6 +827,17 @@ class CheckpointRun:
                 record["schema"] = _MC_SCHEMA_RUN
                 record["mc_cursor"] = snapshot.evaluation_attempts
                 traces = ()  # No completed-update observation has occurred.
+            elif phase == _SEARCH_PHASE and self.kind == "pathfinder_collection":
+                cursors = _evaluation_cursors(snapshot)
+                if (
+                    budget
+                    or rows
+                    or not _valid_evaluation_cursors(cursors, previous.get("evaluation_cursors"))
+                ):
+                    raise RuntimeError("Invalid checkpoint run multipath evaluation block")
+                record["schema"] = _MULTI_SEARCH_SCHEMA_RUN
+                record["evaluation_cursors"] = cursors
+                traces = ()
             elif phase == _SEARCH_PHASE:
                 if (
                     self.kind not in _SEARCH_KINDS
@@ -650,7 +852,7 @@ class CheckpointRun:
                 record["evaluation_cursor"] = snapshot.evaluation_attempts
                 traces = ()
             else:
-                if self.kind in _SEARCH_KINDS | {"variational"} and snapshot.update_in_flight:
+                if self.kind in _SEARCH_KINDS | {"variational"} and _in_flight(snapshot):
                     raise RuntimeError("Incomplete checkpoint run algorithm update")
                 resolution = "step" if observations is not None else "block"
                 if observations is None:
@@ -820,7 +1022,7 @@ class CheckpointRun:
                     snapshot, evaluations = self._evaluate_block(
                         evaluation_block_size, native_trace_limit
                     )
-                    if snapshot.update_in_flight:
+                    if _in_flight(snapshot):
                         count = 0
                         record_phase = (
                             "mc_" + phase if self.kind == "variational" else _SEARCH_PHASE
@@ -829,6 +1031,14 @@ class CheckpointRun:
                     elif trace_steps:
                         observations = {}
                         _observe(self.kind, snapshot, observations)
+                elif (
+                    leapfrog_block_size is not None
+                    and phase == "warmup"
+                    and _stepsize_needed(self._snapshot)
+                ):
+                    _, evaluations = self._stepsize_block(leapfrog_block_size, native_trace_limit)
+                    count = 0
+                    record_phase = _STEPSIZE_PHASE
                 elif leapfrog_block_size is not None and not _ready(self._snapshot):
                     if native_trace_limit is None:
                         self._session.advance_leapfrogs(leapfrog_block_size)
@@ -930,7 +1140,9 @@ class CheckpointRun:
         leapfrog_block_size opts a NUTS or static HMC sampler or collection
         into durable substeps. Every completed draw is then committed separately
         (block_size does not apply); partial generations consume no draw budget.
-        evaluation_block_size opts ADVI, BFGS/LBFGS or single-path Pathfinder into evaluation-attempt checkpoints.
+        With defer_stepsize_search=True, the leapfrog block size also bounds
+        initial and metric-window adaptation probes.
+        evaluation_block_size opts ADVI, optimizers or Pathfinder into evaluation-attempt checkpoints.
         It applies to both deferred eta adaptation and main ascent, and partial
         generations do not consume the completed-update budget.
         """
@@ -1027,7 +1239,7 @@ class CheckpointRun:
         if limit is None:
             return self._session.advance_evaluations(n), ()
         snapshot, trace = self._session.advance_evaluations_traced(n, max_events=limit)
-        return snapshot, (trace,)
+        return snapshot, trace if isinstance(trace, tuple) else (trace,)
 
     def advance_evaluations(self, n=1, *, native_trace_limit=None):
         """Commit at most n evaluation attempts, stopping at one completed update.
@@ -1048,7 +1260,7 @@ class CheckpointRun:
             phase = "adapt" if self.kind == "variational" and before.adapting else "advance"
             try:
                 after, evaluations = self._evaluate_block(n, native_trace_limit)
-                count = int(not after.update_in_flight)
+                count = int(not _in_flight(after))
                 record_phase = (
                     phase
                     if count
@@ -1057,6 +1269,30 @@ class CheckpointRun:
                 evaluations = tuple(replace(t, phase=record_phase) for t in evaluations)
                 self._phase, self._requested, self._budget = phase, 1, 0
                 self._commit(record_phase, count, None, evaluations=evaluations)
+            except BaseException:
+                self._failed = True
+                raise
+            return self.state
+
+    def _stepsize_block(self, n, limit):
+        if limit is None:
+            return self._session.advance_stepsize_evaluations(n), ()
+        state, trace = self._session.advance_stepsize_evaluations_traced(n, max_events=limit)
+        return state, trace if isinstance(trace, tuple) else (trace,)
+
+    def advance_stepsize_evaluations(self, n=1, *, native_trace_limit=None):
+        """Publish a deferred initial or metric-window step-size probe block."""
+        n = _int(n, "n", 1)
+        if native_trace_limit is not None:
+            native_trace_limit = _limit(native_trace_limit)
+        with self._lock:
+            self._require_idle()
+            if self.kind not in _SAMPLERS or not _stepsize_needed(self._snapshot):
+                raise ValueError("No deferred step-size search or ready warmup trajectory")
+            try:
+                _, evaluations = self._stepsize_block(n, native_trace_limit)
+                self._phase, self._requested, self._budget = "warmup", 0, 0
+                self._commit(_STEPSIZE_PHASE, 0, None, evaluations=evaluations)
             except BaseException:
                 self._failed = True
                 raise
@@ -1077,6 +1313,8 @@ class CheckpointRun:
             if self.kind not in _SAMPLERS:
                 raise ValueError("Leapfrog blocks require an explicit sampler")
             before = self._session._leapfrog_state()
+            if any(s.pending_warmup_draw and s.stepsize_search_active for s in _states(before)):
+                raise ValueError("Continue the pending step-size search first")
             if _ready(before):
                 return self.state
             try:

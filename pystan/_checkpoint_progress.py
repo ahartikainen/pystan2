@@ -98,6 +98,12 @@ def _state_metrics(kind, state):
                 trajectory_in_flight=int(state.trajectory_in_flight),
                 trajectory_ready=int(state.trajectory_ready),
             )
+        if state.supports_stepsize_search:
+            row.update(
+                stepsize_search_active=int(state.stepsize_search_active),
+                stepsize_probes=state.stepsize_probes,
+                pending_warmup_draw=int(state.pending_warmup_draw),
+            )
     elif kind == "variational":
         row.update(
             elbo=state.elbo,

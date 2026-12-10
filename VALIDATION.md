@@ -1435,3 +1435,42 @@ handling, the actual worker RSS/timeout guards and a real-Stan isolated
 smoke profile with warmup, partial restoration, durable commits and both
 assembly backings. Ruff 0.17.6 lint/format checks passed. There were no
 production numerical or ABI changes.
+
+### Stage 9.6–9.8: remaining internal continuation algorithms
+
+Linux x86-64, Python 3.13.5, Clang 17 `-O2`, Stan 2.40.0 / Math 5.4.0,
+pybind11 3.1.0. The independent ordinary Stan paths are the numerical reference.
+The focused native runs passed all **18 tests**:
+
+- Six initial/metric-window search configurations (static HMC and NUTS,
+  each of unit, diagonal and dense metrics) compare every one of 240 warmup
+  and 30 posterior transitions, including restoration at every initial and
+  metric-window probe and the pending warmup draw boundary. Completed payloads,
+  draw bytes and the original trajectory event sequences match the reference.
+  The explicit step-size probe events are additional observations.
+- Four multipath Pathfinder cases exercise unequal-length coordinated rounds,
+  restoring the executing collection, ordinary completion of a partial round,
+  raw and PSIS-resampled draws, publication failure recovery and detection of a
+  forged journal cursor. The comparison uses three paths with distinct RNG IDs.
+- Five Newton cases compare every trial across four initial point/Jacobian
+  configurations, including rejected trials, and restore a persistent journal.
+- Three further step-size journal tests exercise single-chain static HMC and
+  parallel NUTS, injected pre-publication I/O failures, pausing in a pending
+  metric-window search, rolling retention and a deliberately forged cursor.
+
+The initial focused test fixtures were adjusted to exercise unequal path
+lengths and a valid Newton starting point. The synthetic C++ Newton fixture
+was extended for the Hessian/direction API and now tests partial restoration
+under GCC and Clang; it deliberately uses synthetic arithmetic, not an
+independent implementation of Stan's Newton solve. The full non-native
+regression passed: **506 passed, 2 intentional skips** (70.97 s). Ruff 0.17.6
+lint and formatting passed. The full native cold-cache regression was also
+started; the focused comparisons above establish the new algorithm behavior,
+not universal bitwise equality across arbitrary models and platforms.
+
+The native ABI is 22; the Python bridge and model binaries must be rebuilt
+for deferred step-size searches. New partial journal generations use schemas
+8 (multipath) and 9 (step-size search). Completed native payload layouts
+remain unchanged. Newton Hessian/solve, Pathfinder proposal generation and
+final PSIS output, model evaluations and NUTS merges remain atomic. Windows
+and macOS validation is outstanding.

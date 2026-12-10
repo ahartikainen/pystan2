@@ -11,7 +11,7 @@ constexpr double missing = std::numeric_limits<double>::quiet_NaN();
 enum Event { optimizer_evaluation = 1, advi_gradient = 2, advi_elbo = 3,
              pathfinder_density = 4, pathfinder_candidate = 5,
              advi_gradient_sample = 6, advi_density_sample = 7,
-             leapfrog = 8, nuts_subtree = 9, nuts_criterion = 10, nuts_expansion = 11 };
+             leapfrog = 8, nuts_subtree = 9, nuts_criterion = 10, nuts_expansion = 11, stepsize_probe = 12 };
 struct Sink {
   ps_history_fn write;
   void* arg;
