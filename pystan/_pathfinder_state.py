@@ -8,7 +8,13 @@ from threading import RLock
 import numpy as np
 
 from . import _checkpoint
-from ._optimizer_state import _CODES, _check_model, _ExplicitSession
+from ._optimizer_state import (
+    _CODES,
+    _check_model,
+    _ExplicitSession,
+    _settings_keys,
+    _thread_settings,
+)
 from ._sampler_collection import _pack, _TaskPool, _unpack
 from ._stream import allocate_draws, complete_draws
 from .fit import PATHFINDER_COLUMNS, _Layout
@@ -25,8 +31,10 @@ def _settings(
     tol_grad,
     tol_rel_grad,
     tol_param,
+    threads=1,
 ):
     return {
+        **_thread_settings(threads),
         **_optimizer_options(
             history_size, init_alpha, tol_obj, tol_rel_obj, tol_grad, tol_rel_grad, tol_param
         ),
@@ -149,6 +157,7 @@ class PathfinderSession(_ExplicitSession):
         tol_grad=1e-8,
         tol_rel_grad=1e7,
         tol_param=1e-8,
+        threads=1,
     ):
         _check_model(model)
         settings = _settings(
@@ -161,6 +170,7 @@ class PathfinderSession(_ExplicitSession):
             tol_grad,
             tol_rel_grad,
             tol_param,
+            threads=threads,
         )
         library, bound, encoded, initial, metadata = self._initial_context(
             "pathfinder", "pathfinder", model, data, seed, settings, initial
@@ -188,7 +198,7 @@ class PathfinderSession(_ExplicitSession):
             "tol_rel_grad",
             "tol_param",
         }
-        if not isinstance(s, dict) or set(s) != keys or s["algorithm"] != 8:
+        if not _settings_keys(s, keys) or s["algorithm"] != 8:
             raise ValueError("Invalid Pathfinder checkpoint settings")
         settings = _settings(
             s["chain"],
@@ -200,6 +210,7 @@ class PathfinderSession(_ExplicitSession):
             s["tol_grad"],
             s["tol_rel_grad"],
             s["tol_param"],
+            threads=s.get("threads_per_chain", 1),
         )
         if settings != s:
             raise ValueError("Invalid Pathfinder checkpoint settings")
@@ -382,6 +393,7 @@ def _fit(
         "max_lbfgs_iters": max(s.iteration for s in states),
         "stateful": True,
         "search_seed": meta["seed"],
+        "threads": meta["settings"].get("threads_per_chain", 1),
         "path_ids": [s.path_id for s in states],
         "best_iterations": [s.best_iteration for s in states],
         "best_elbos": [s.best_elbo for s in states],
@@ -419,8 +431,10 @@ class PathfinderCollection:
         )
         if len(ids) != count or len(set(ids)) != count:
             raise ValueError("Expected distinct path IDs, one per path")
+        threads = _int(options.get("threads", 1), "threads", 1)
+        available = getattr(os, "process_cpu_count", os.cpu_count)() or 1
         workers = (
-            min(count, os.cpu_count() or 1)
+            min(count, max(1, available // threads))
             if parallel_paths is None
             else _int(parallel_paths, "parallel_paths", 1, count)
         )

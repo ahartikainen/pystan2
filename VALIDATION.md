@@ -1606,3 +1606,19 @@ now separates Ruff formatting, lint, dependency imports, non-native tests,
 and native tests in all three platform job definitions; local YAML checks
 passed. Cross-platform execution of this patch is still pending. The local
 patch base is `ee0d593`; the supplied CI run checked out `0fa7b68f`.
+
+
+### Explicit inference thread budgets
+
+- Recovered source snapshot plus 21 development patches through the async race fix.
+- Optional ABI-22 explicit state thread capacity; default one thread and old
+  checkpoint settings unchanged. Unsupported multi-thread requests fail closed.
+- Real Stan 2.40.0 / Math 5.4.0, Linux x86-64, Clang 17, -O1, Python 3.13.5:
+  five real-Stan cases passed on a `reduce_sum_static` model, including exact
+  mid-trajectory NUTS restoration, multichain native-batched durable journal
+  continuation, and optimizer/ADVI/Pathfinder checkpoint equality.
+- Focused non-native regression: 136 passed. Includes six method-specific old
+  library rejection cases and one automatic parallel worker-budget test.
+- No throughput claim, no cross-platform validation, and no new portable
+  checkpoint guarantees. OpenCL and standalone Stan-function exposure remain
+  separate development targets.

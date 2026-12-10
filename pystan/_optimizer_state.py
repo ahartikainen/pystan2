@@ -97,6 +97,7 @@ def _settings(
     tol_grad,
     tol_rel_grad,
     tol_param,
+    threads=1,
 ):
     algorithm = algorithm.upper()
     if algorithm not in _ALGORITHMS:
@@ -115,6 +116,7 @@ def _settings(
             "Newton uses only tol_obj; quasi-Newton options must retain their defaults"
         )
     return {
+        **_thread_settings(threads),
         **_optimizer_options(
             history_size, init_alpha, tol_obj, tol_rel_obj, tol_grad, tol_rel_grad, tol_param
         ),
@@ -122,6 +124,22 @@ def _settings(
         "algorithm": _ALGORITHMS[algorithm],
         "jacobian": int(bool(jacobian)),
     }
+
+
+def _thread_settings(value):
+    threads = _int(value, "threads", 1)
+    return {"threads_per_chain": threads} if threads != 1 else {}
+
+
+def _check_threads(library, settings):
+    if settings.get("threads_per_chain", 1) != 1 and not getattr(
+        library, "supports_state_threads", False
+    ):
+        raise ValueError("Rebuild the model and native bridge for explicit-state threading")
+
+
+def _settings_keys(settings, keys):
+    return isinstance(settings, dict) and set(settings) - {"threads_per_chain"} == keys
 
 
 class _ExplicitSession:
@@ -156,6 +174,8 @@ class _ExplicitSession:
             raise ValueError("Checkpoint data fingerprint does not match")
         seed = _int(metadata["seed"], "seed", 0, 2**32 - 1)
         library = model._service_library(service)
+        if isinstance(metadata["settings"], dict):
+            _check_threads(library, metadata["settings"])
         if _checkpoint.library_digest(library) != metadata["library_sha256"]:
             raise ValueError("Checkpoint requires the exact compiled model binary")
         encoded = _checkpoint.canonical_json(data).decode("utf-8")
@@ -182,6 +202,7 @@ class _ExplicitSession:
         data = _json_mapping(data)
         seed = _seed(seed)
         library = model._service_library(service)
+        _check_threads(library, settings)
         encoded = _checkpoint.canonical_json(data).decode("utf-8")
         # The auxiliary context is not the minimizer's model. Binding with the
         # same seed reproduces transformed data, including its RNG operations.
@@ -328,6 +349,7 @@ class OptimizerSession(_ExplicitSession):
         tol_grad=1e-8,
         tol_rel_grad=1e7,
         tol_param=1e-8,
+        threads=1,
     ):
         _check_model(model)
         settings = _settings(
@@ -340,6 +362,7 @@ class OptimizerSession(_ExplicitSession):
             tol_grad,
             tol_rel_grad,
             tol_param,
+            threads=threads,
         )
         library, bound, encoded, initial, metadata = self._initial_context(
             "optimizer", "optimize", model, data, seed, settings, initial
@@ -356,17 +379,20 @@ class OptimizerSession(_ExplicitSession):
     def _restore(cls, model, metadata, state):
         library, bound, encoded = cls._restore_context(model, metadata, "optimizer", "optimize")
         settings = metadata["settings"]
-        if not isinstance(settings, dict) or set(settings) != {
-            "algorithm",
-            "jacobian",
-            "history_size",
-            "init_alpha",
-            "tol_obj",
-            "tol_rel_obj",
-            "tol_grad",
-            "tol_rel_grad",
-            "tol_param",
-        }:
+        if not _settings_keys(
+            settings,
+            {
+                "algorithm",
+                "jacobian",
+                "history_size",
+                "init_alpha",
+                "tol_obj",
+                "tol_rel_obj",
+                "tol_grad",
+                "tol_rel_grad",
+                "tol_param",
+            },
+        ):
             raise ValueError("Invalid checkpoint optimizer settings")
         algorithms = {code: name for name, code in _ALGORITHMS.items()}
         if settings["algorithm"] not in algorithms or settings["jacobian"] not in (0, 1):
@@ -381,6 +407,7 @@ class OptimizerSession(_ExplicitSession):
             settings["tol_grad"],
             settings["tol_rel_grad"],
             settings["tol_param"],
+            threads=settings.get("threads_per_chain", 1),
         )
         if normalized != settings:
             raise ValueError("Invalid checkpoint optimizer settings")
@@ -497,7 +524,7 @@ class OptimizerSession(_ExplicitSession):
                 "iter": snapshot.iteration,
                 "stateful": True,
                 "evaluations": snapshot.evaluations,
-                "threads": 1,
+                "threads": self._metadata_value["settings"].get("threads_per_chain", 1),
                 "include_generated": include_generated,
                 "generated_seed": seed,
             }

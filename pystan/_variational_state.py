@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from . import _checkpoint
-from ._optimizer_state import _check_model, _ExplicitSession
+from ._optimizer_state import _check_model, _ExplicitSession, _settings_keys, _thread_settings
 from ._stream import allocate_draws
 from .fit import VI_COLUMNS, _Layout
 from .model import _int, _real, _seed
@@ -23,6 +23,7 @@ def _settings(
     elbo_samples,
     eval_elbo,
     defer_adaptation=False,
+    threads=1,
 ):
     if not isinstance(algorithm, str) or algorithm.lower() not in _ALGORITHMS:
         raise ValueError("Explicit ADVI supports meanfield and fullrank")
@@ -33,6 +34,7 @@ def _settings(
     ):
         raise ValueError("defer_adaptation requires adapt_engaged=True")
     return {
+        **_thread_settings(threads),
         "algorithm": _ALGORITHMS[algorithm.lower()],
         "eta": _real(eta, "eta", strict=True),
         "adapt": 2 if defer_adaptation else int(adapt_engaged),
@@ -195,6 +197,7 @@ class VariationalSession(_ExplicitSession):
         grad_samples=1,
         elbo_samples=100,
         eval_elbo=100,
+        threads=1,
     ):
         _check_model(model)
         settings = _settings(
@@ -206,6 +209,7 @@ class VariationalSession(_ExplicitSession):
             elbo_samples,
             eval_elbo,
             defer_adaptation,
+            threads=threads,
         )
         library, bound, encoded, initial, metadata = self._initial_context(
             "variational", "variational", model, data, seed, settings, initial
@@ -224,15 +228,18 @@ class VariationalSession(_ExplicitSession):
             model, metadata, "variational", "variational"
         )
         settings = metadata["settings"]
-        if not isinstance(settings, dict) or set(settings) != {
-            "algorithm",
-            "eta",
-            "adapt",
-            "adapt_iterations",
-            "grad_samples",
-            "elbo_samples",
-            "eval_elbo",
-        }:
+        if not _settings_keys(
+            settings,
+            {
+                "algorithm",
+                "eta",
+                "adapt",
+                "adapt_iterations",
+                "grad_samples",
+                "elbo_samples",
+                "eval_elbo",
+            },
+        ):
             raise ValueError("Invalid checkpoint ADVI settings")
         algorithms = {code: name for name, code in _ALGORITHMS.items()}
         if settings["algorithm"] not in algorithms or settings["adapt"] not in (0, 1, 2):
@@ -246,6 +253,7 @@ class VariationalSession(_ExplicitSession):
             settings["elbo_samples"],
             settings["eval_elbo"],
             settings["adapt"] == 2,
+            threads=settings.get("threads_per_chain", 1),
         )
         if normalized != settings:
             raise ValueError("Invalid checkpoint ADVI settings")
@@ -451,6 +459,6 @@ class VariationalSession(_ExplicitSession):
                 "elbo_iteration": snapshot.elbo_iteration,
                 "training_seed": meta["seed"],
                 "stateful": True,
-                "threads": 1,
+                "threads": self._metadata_value["settings"].get("threads_per_chain", 1),
             }
             return self._model._record_result_provenance(fit.set_labels(coords=coords, dims=dims))

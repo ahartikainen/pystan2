@@ -74,9 +74,10 @@ class _TaskPool:
             self._pool = None
 
 
-def _workers(value, count):
+def _workers(value, count, threads=1):
+    available = getattr(os, "process_cpu_count", os.cpu_count)() or 1
     return (
-        min(count, os.cpu_count() or 1)
+        min(count, max(1, available // threads))
         if value is None
         else _int(value, "parallel_chains", 1, count)
     )
@@ -133,7 +134,8 @@ class SamplerCollection(_SamplerBlocks):
         **options,
     ):
         ids = _ids(chains, chain_ids)
-        workers = _workers(parallel_chains, len(ids))
+        threads = _int(options.get("threads_per_chain", 1), "threads_per_chain", 1)
+        workers = _workers(parallel_chains, len(ids), threads)
         if initials is not None:
             if initial is not None or len(initials) != len(ids):
                 raise ValueError("Supply initial or one of initials for each chain")

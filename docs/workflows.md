@@ -565,8 +565,9 @@ metric and nominal step size. Posterior blocks carry the final tuning.
 These APIs are experimental. Checkpoints require the exact compiled model
 binary, compatible runtime, original settings and trusted input, as described
 above. Cross-process continuation has been tested with a synthetic native
-plugin; real Stan numerical equivalence is a separate CI requirement. Each explicit chain is single-threaded. Independent chains can run in parallel
-through `samplers()`. In-flight cancellation, ordinary service history callbacks,
+plugin; real Stan numerical equivalence is a separate CI requirement. Explicit
+chains default to one thread. Use `threads_per_chain` with `sampler()` or
+`samplers()` to enable within-chain parallelism (see below). In-flight cancellation, ordinary service history callbacks,
 and checkpoints inside a line search or a Hamiltonian transition
 are not supported. Use ordinary inference services for those existing features
 that do not require explicit checkpoints. Native ABI 22 includes checkpointable deferred ADVI adaptation and explicit
@@ -2081,3 +2082,52 @@ These are warm-filesystem measurements, not cold-disk or power-loss tests.
 Allocated draw bytes are reported when the filesystem exposes POSIX block
 counts; directory and other filesystem metadata are not included. The
 `journal-history` comparison is also selectable in the performance workflow.
+
+
+### Within-chain threading in explicit sessions
+
+Ordinary sampling already uses `threads_per_chain` and independent parallel
+chains. Explicit sampling, including persistent journals, also accepts a
+positive `threads_per_chain` with a rebuilt bridge and model plugin:
+
+```python
+with model.checkpoint_run(
+    "threaded-run",
+    data,
+    chains=4,
+    parallel_chains=4,
+    threads_per_chain=2,
+    num_warmup=500,
+    seed=42,
+) as run:
+    run.warmup(leapfrog_block_size=4, checkpoint_interval=0.1)
+    run.advance(1000, leapfrog_block_size=4, checkpoint_interval=0.1)
+    fit = run.fit()
+
+with model.resume_run("threaded-run") as run:
+    run.advance(500)
+```
+
+`optimizer()`, `variational_session()`, `pathfinder_session()` and
+`pathfinders()` use `threads=2` (per optimizer, variational session or path).
+Each native state creation, step, evaluation batch and stateful draw runs
+inside its own TBB arena with that capacity. This is a capacity, not a
+reservation of CPU cores. Additional within-task threads only help Stan
+programs using parallelizable operations such as `reduce_sum` or `map_rect`.
+Auxiliary bound-model evaluation is unchanged.
+
+When `parallel_chains` or `parallel_paths` is omitted, the collection uses
+at most `max(1, available_cpus // threads_per_task)` workers, bounded by the
+number of tasks. Explicit worker counts can oversubscribe the machine.
+The thread count is fixed for the session and recorded in checkpoints and
+result metadata. One-thread settings retain their existing checkpoint metadata
+representation. An older model plugin or Python bridge cannot silently accept
+a multi-threaded explicit session. Rebuild both before enabling it. Checkpoints
+still require the exact original compatible binary; do not rebuild an in-use
+model and expect to resume its older checkpoints.
+
+Parallel reductions can change the numerical trajectory, including across
+scheduling choices or thread budgets. Prefer `reduce_sum_static` where
+reproducibility matters; this does not establish general bitwise equality for
+all parallel models or platforms. The original same-binary and runtime
+compatibility checks are unchanged.

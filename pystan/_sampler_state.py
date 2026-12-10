@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from . import _build, _checkpoint
-from ._optimizer_state import _check_model, _ExplicitSession
+from ._optimizer_state import _check_model, _ExplicitSession, _settings_keys, _thread_settings
 from ._stream import allocate_draws, complete_draws
 from ._tuning import METRICS, SamplingTuning, metric_array
 from .fit import NUTS_COLUMNS, STATIC_COLUMNS, StanMCMC, _Layout
@@ -33,6 +33,7 @@ def _settings(
     algorithm="nuts",
     int_time=None,
     defer_stepsize_search=False,
+    threads_per_chain=1,
 ):
     if algorithm not in {"nuts", "hmc", "static"}:
         raise ValueError("Explicit sampler algorithm must be nuts or static/hmc")
@@ -59,6 +60,7 @@ def _settings(
     if static and integration / step >= 2**31 - 1:
         raise ValueError("Static HMC integration time / step size exceeds integer range")
     return {
+        **_thread_settings(threads_per_chain),
         "algorithm": 9 if static else 0,
         **({"defer_stepsize_search": True} if defer_stepsize_search else {}),
         **({"int_time": integration} if static else {}),
@@ -325,6 +327,7 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
         algorithm="nuts",
         int_time=None,
         defer_stepsize_search=False,
+        threads_per_chain=1,
     ):
         _check_model(model)
         settings = _settings(
@@ -344,6 +347,7 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
             algorithm=algorithm,
             int_time=int_time,
             defer_stepsize_search=defer_stepsize_search,
+            threads_per_chain=threads_per_chain,
         )
         library, bound, encoded, initial, metadata = self._initial_context(
             "sampler", _service(settings), model, data, seed, settings, initial
@@ -400,7 +404,7 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
             expected.add("int_time")
         if isinstance(settings, dict) and "defer_stepsize_search" in settings:
             expected.add("defer_stepsize_search")
-        if not isinstance(settings, dict) or set(settings) != expected:
+        if not _settings_keys(settings, expected):
             raise ValueError("Invalid sampler checkpoint settings")
         names = {code: name for name, code in METRICS.items()}
         if settings["algorithm"] not in (0, 9) or settings["metric"] not in names:
@@ -422,6 +426,7 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
             algorithm="static" if settings["algorithm"] == 9 else "nuts",
             int_time=settings.get("int_time"),
             defer_stepsize_search=settings.get("defer_stepsize_search", False),
+            threads_per_chain=settings.get("threads_per_chain", 1),
         )
         library, bound, encoded = cls._restore_context(
             model, metadata, "sampler", _service(settings)
@@ -803,7 +808,7 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
                 if static
                 else {"max_depth": settings["max_depth"]}
             ),
-            "threads_per_chain": 1,
+            "threads_per_chain": settings.get("threads_per_chain", 1),
             "save_generated": True,
             "save_transformed": True,
             "stateful": True,

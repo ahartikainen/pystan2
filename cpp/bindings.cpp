@@ -687,6 +687,9 @@ class Library {
   Library& operator=(const Library&) = delete;
 
   const std::string& path() const { return path_; }
+  bool supports_state_threads() {
+    return optional_symbol<decltype(&ps_state_threads)>("ps_state_threads") != nullptr;
+  }
 
   py::tuple pathfinder_resample(const Vector& ratios, uint32_t seed, size_t draws) {
     if (ratios.ndim() != 1 || ratios.size() == 0 || !draws ||
@@ -714,6 +717,11 @@ class Library {
 #define PS_STATE_FIELD(x) o.x = settings[#x].cast<decltype(o.x)>()
     std::string metric_json;
     o.seed = seed; o.chain = 1;
+    o.threads_per_chain = 1;
+    if (settings.contains("threads_per_chain")) { PS_STATE_FIELD(threads_per_chain); }
+    if (o.threads_per_chain < 1) throw py::value_error("threads_per_chain must be positive");
+    if (o.threads_per_chain > 1 && !supports_state_threads())
+      throw py::value_error("Rebuild the model for explicit-state threading");
     PS_STATE_FIELD(algorithm);
     if (o.algorithm == 0 || o.algorithm == 9) {
       if (o.algorithm == 9) { PS_STATE_FIELD(int_time); }
@@ -772,6 +780,10 @@ class Library {
     std::unique_ptr<void, decltype(destroy)> state(
         create(m.get(), &o, xp, n, bp, bytes.size(), error.data(), error.size()), destroy);
     if (!state) throw std::runtime_error(error.data());
+    if (auto threads = optional_symbol<decltype(&ps_state_threads)>("ps_state_threads")) {
+      if (threads(state.get()) != o.threads_per_chain)
+        throw std::runtime_error("Native state thread configuration mismatch");
+    }
     auto result = std::make_unique<NativeAlgorithm>(std::move(m), state.get(), destroy,
                                                      step, inspect, save, details, draw, n,
                                                      optional_symbol<decltype(&ps_state_step_trace)>("ps_state_step_trace"),
@@ -1103,6 +1115,7 @@ PYBIND11_MODULE(_native, m) {
       .def("batch", &NativeAlgorithm::batch);
   py::class_<Library>(m, "Library")
       .def(py::init<const py::str&>()).def_property_readonly("path", &Library::path)
+      .def_property_readonly("supports_state_threads", &Library::supports_state_threads)
       .def("optimizer", &Library::algorithm_state, py::keep_alive<0,1>())
       .def("algorithm_state", &Library::algorithm_state, py::keep_alive<0,1>())
       .def("pathfinder_resample", &Library::pathfinder_resample)

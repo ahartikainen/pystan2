@@ -594,24 +594,29 @@ extern "C" void* ps_state_create(void* ptr, const ps_options* o,
     if (!ptr || !o || (bytes && x) || (!bytes && (!x || length)) ||
         (bytes && (!length || length > (size_t(1) << 30))))
       throw std::invalid_argument("Invalid algorithm state creation arguments");
-    tbb::task_arena arena(1);
-    return arena.execute([&]() -> void* {
+    // ABI-22 bridges predating explicit threading pass zero.
+    if (o->threads_per_chain < 0) throw std::invalid_argument("Invalid thread count");
+    const int threads = std::max(1, o->threads_per_chain);
+    tbb::task_arena arena(threads);
+    auto state = arena.execute([&]() -> std::unique_ptr<ps::AlgorithmState> {
       stan::math::ChainableStack stack;
       auto& model = *static_cast<State*>(ptr)->model;
       if (o->algorithm == 9)
-        return ps::make_sampler_static(model, *o, x, n, bytes, length).release();
+        return ps::make_sampler_static(model, *o, x, n, bytes, length);
       if (o->algorithm == 0) {
-        if (o->metric == 0) return ps::make_sampler_diag(model, *o, x, n, bytes, length).release();
-        if (o->metric == 1) return ps::make_sampler_unit(model, *o, x, n, bytes, length).release();
-        if (o->metric == 2) return ps::make_sampler_dense(model, *o, x, n, bytes, length).release();
+        if (o->metric == 0) return ps::make_sampler_diag(model, *o, x, n, bytes, length);
+        if (o->metric == 1) return ps::make_sampler_unit(model, *o, x, n, bytes, length);
+        if (o->metric == 2) return ps::make_sampler_dense(model, *o, x, n, bytes, length);
         throw std::invalid_argument("Invalid explicit NUTS metric");
       }
       if (o->algorithm == 8)
-        return ps::make_pathfinder(model, *o, x, n, bytes, length).release();
+        return ps::make_pathfinder(model, *o, x, n, bytes, length);
       if (o->algorithm == 5 || o->algorithm == 6)
-        return ps::make_variational(model, *o, x, n, bytes, length).release();
-      return ps::make_optimizer(model, *o, x, n, bytes, length).release();
+        return ps::make_variational(model, *o, x, n, bytes, length);
+      return ps::make_optimizer(model, *o, x, n, bytes, length);
     });
+    state->threads = threads;
+    return state.release();
   } catch (const std::exception& e) { message(err, cap, e.what()); }
   catch (...) { message(err, cap, "Unknown native state creation error"); }
   return nullptr;
@@ -619,10 +624,13 @@ extern "C" void* ps_state_create(void* ptr, const ps_options* o,
 extern "C" void ps_state_destroy(void* ptr) noexcept {
   delete static_cast<ps::AlgorithmState*>(ptr);
 }
+extern "C" int32_t ps_state_threads(void* ptr) noexcept {
+  return ptr ? static_cast<ps::AlgorithmState*>(ptr)->threads : 0;
+}
 extern "C" int ps_state_step(void* ptr, size_t n, char* err, size_t cap) noexcept {
   try {
     if (!ptr || !n) throw std::invalid_argument("Invalid step request");
-    tbb::task_arena arena(1);
+    tbb::task_arena arena(static_cast<ps::AlgorithmState*>(ptr)->threads);
     arena.execute([&]() {
       stan::math::ChainableStack stack;
       static_cast<ps::AlgorithmState*>(ptr)->step(n);
@@ -636,7 +644,7 @@ extern "C" int ps_state_step_trace(void* ptr, size_t n, ps_history_fn sink, void
     char* err, size_t cap) noexcept {
   try {
     if (!ptr || !n || !sink) throw std::invalid_argument("Invalid traced step request");
-    tbb::task_arena arena(1);
+    tbb::task_arena arena(static_cast<ps::AlgorithmState*>(ptr)->threads);
     arena.execute([&]() {
       stan::math::ChainableStack stack;
       // Set TLS inside the arena, where the actual algorithm executes.
@@ -654,7 +662,7 @@ extern "C" int ps_state_evaluate_steps(void* ptr, size_t n, ps_history_fn sink, 
   try {
     if (!ptr || !n || n > static_cast<size_t>(std::numeric_limits<int>::max()))
       throw std::invalid_argument("Invalid Monte Carlo step request");
-    tbb::task_arena arena(1);
+    tbb::task_arena arena(static_cast<ps::AlgorithmState*>(ptr)->threads);
     arena.execute([&]() {
       stan::math::ChainableStack stack;
       ps_state_trace::Scope scope(sink, arg);
@@ -704,7 +712,7 @@ extern "C" int ps_state_batch(void* ptr, int32_t mode, size_t n, double interval
     }
     const auto iteration = cursor.iteration;
     const auto started = Clock::now();
-    tbb::task_arena arena(1);
+    tbb::task_arena arena(static_cast<ps::AlgorithmState*>(ptr)->threads);
     arena.execute([&]() {
       stan::math::ChainableStack stack;
       // Each chunk uses a fresh trace context, exactly as the individual ABI
@@ -796,7 +804,7 @@ extern "C" int ps_state_draw(void* ptr, uint32_t seed, double* out, size_t rows,
     if (!ptr || !out || !rows || !cols || stride < rows ||
         (cols-1) > ((std::numeric_limits<size_t>::max)()-rows)/stride)
       throw std::invalid_argument("Invalid state draw request");
-    tbb::task_arena arena(1);
+    tbb::task_arena arena(static_cast<ps::AlgorithmState*>(ptr)->threads);
     arena.execute([&]() {
       stan::math::ChainableStack stack;
       static_cast<ps::AlgorithmState*>(ptr)->draw(seed, out, rows, cols, stride);
@@ -813,7 +821,7 @@ extern "C" int ps_state_draw_trace(void* ptr, uint32_t phase, double* out, size_
     if (!ptr || !sink || !out || !rows || !cols || stride < rows ||
         (cols-1) > ((std::numeric_limits<size_t>::max)()-rows)/stride)
       throw std::invalid_argument("Invalid traced state draw request");
-    tbb::task_arena arena(1);
+    tbb::task_arena arena(static_cast<ps::AlgorithmState*>(ptr)->threads);
     arena.execute([&]() {
       stan::math::ChainableStack stack;
       ps_state_trace::Scope scope(sink, arg);

@@ -25,6 +25,7 @@ int pathfinder_multi(Model&, Context&, const ps_options&, Interrupt&, Logger&, W
 int fixed(Model&, Context&, const ps_options&, Interrupt&, Logger&, Writer&, Writer&, Writer&);
 // Shared interface for explicitly owned algorithms.
 struct AlgorithmState {
+  int32_t threads = 1;
   virtual ~AlgorithmState() = default;
   virtual void step(size_t n) = 0;
   virtual void inspect(ps_state_info&, double*, double*, size_t) const = 0;
