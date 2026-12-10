@@ -1430,6 +1430,15 @@ draw archives and commit records are retained. `retained_checkpoints`, `state_at
 `storage()`, and `verify()` inspect the compacted journal. A retired native state
 cannot be recovered; the latest state is always retained. Journals written without
 retention remain readable; older PyStan versions cannot reopen a pruned journal.
+`on_progress` accepts a callback on construction, resume, or an individual job;
+`CheckpointEvent` publishes each committed generation's per-task `ProgressEvent`
+objects and `CheckpointTrace` batches. `iter_diagnostics()`, `diagnostics_at()` and
+`diagnostic_tail()` read committed scalar traces. Sampler traces reuse existing
+native draw diagnostics; non-sampling traces record one observation per block by
+default or each completed step with `trace_steps=True`. Their separate, checksummed
+archives survive native-state compaction. `CheckpointTrace.to_xarray()` exposes
+labeled observations. New non-sampling journal commits use schema 2; schema-1
+journals remain readable, but retired old snapshots cannot be reconstructed.
 No native ABI or standalone checkpoint format changes are needed. See
 [Persistent explicit inference runs](workflows.md#persistent-explicit-inference-runs)
 for the full lifecycle, persistence contract, and limitations.

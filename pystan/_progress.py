@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class ProgressEvent:
-    """Progress published on the calling thread.
+    """Progress published on the calling thread (checkpoint worker for explicit runs).
 
     MCMC completion counts iterations; other services count saved rows when
     a reliable iteration count is unavailable. An unknown total is None.

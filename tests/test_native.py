@@ -1617,13 +1617,20 @@ def test_native_checkpoint_run_sampling(models, tmp_path, algorithm, rolling):
     with model.resume_run(directory) as run:
         run.warmup(block_size=7)
         run.advance(3, block_size=2)
-    with model.resume_run(directory) as run:
+    events = []
+    with model.resume_run(directory, on_progress=events.append) as run:
         run.advance(5, block_size=3)
         fit = run.fit()
         assert fit.chain_ids == (3, 5)
         assert fit.num_draws_warmup == 40
         np.testing.assert_array_equal(fit.draws(inc_warmup=True), np.concatenate((warmup, posterior)))
         assert read_checkpoint(run.checkpoint_path)[1] == expected
+        assert [event.phase for event in events] == ["posterior", "posterior"]
+        for j, chain in enumerate(fit.chain_ids):
+            traces = [t for t in run.iter_diagnostics(phase="posterior") if t.task_id == chain]
+            rows = np.concatenate([t.values for t in traces])
+            np.testing.assert_array_equal(rows[:, 0], np.arange(41, 49))
+            np.testing.assert_array_equal(rows[:, 1:], posterior[:, j, : rows.shape[1] - 1])
         if rolling:
             assert run.retained_checkpoints == (run.status.committed_blocks,)
             assert run.verify() == run.status.committed_blocks + 1
@@ -1631,7 +1638,8 @@ def test_native_checkpoint_run_sampling(models, tmp_path, algorithm, rolling):
 
 @pytest.mark.parametrize("method", ["optimizer", "vi", "pathfinder", "pathfinders"])
 @pytest.mark.parametrize("rolling", [False, True])
-def test_native_checkpoint_run_other_methods(models, tmp_path, method, rolling):
+@pytest.mark.parametrize("trace_steps", [False, True])
+def test_native_checkpoint_run_other_methods(models, tmp_path, method, rolling, trace_steps):
     """Compare checkpointed blocks against an uninterrupted explicit algorithm."""
     from pystan import CheckpointRetention
     from pystan._checkpoint import read_checkpoint
@@ -1668,16 +1676,21 @@ def test_native_checkpoint_run_other_methods(models, tmp_path, method, rolling):
     policy = CheckpointRetention(keep_last=1, keep_initial=False) if rolling else None
     with model.checkpoint_run(directory, data, method=method, retention=policy, **options) as run:
         if method == "vi":
-            run.adapt(7, block_size=3)
+            run.adapt(7, block_size=3, trace_steps=trace_steps)
         else:
-            run.advance(1)
+            run.advance(1, trace_steps=trace_steps)
     with model.resume_run(directory) as run:
         if method == "vi":
-            run.adapt(block_size=17)
-            run.advance(6, block_size=2)
+            run.adapt(block_size=17, trace_steps=trace_steps)
+            run.advance(6, block_size=2, trace_steps=trace_steps)
         else:
-            run.advance(5, block_size=2)
+            run.advance(5, block_size=2, trace_steps=trace_steps)
         assert read_checkpoint(run.checkpoint_path)[1] == expected
+        traces = list(run.iter_diagnostics(phase="advance"))
+        assert traces
+        assert all(t.resolution == ("step" if trace_steps else "block") for t in traces)
+        assert run.storage().diagnostic_bytes > 0
+        assert run.verify() == run.status.committed_blocks + 1
         if rolling:
             assert run.retained_checkpoints == (run.status.committed_blocks,)
             assert run.verify() == run.status.committed_blocks + 1

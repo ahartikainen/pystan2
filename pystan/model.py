@@ -1537,11 +1537,11 @@ class StanModel:
 
         return CheckpointRun(self, directory, data, method=method, **kwargs)
 
-    def resume_run(self, directory):
+    def resume_run(self, directory, *, on_progress=None):
         """Resume a trusted checkpoint run from its latest committed generation."""
         from ._checkpoint_run import CheckpointRun
 
-        return CheckpointRun.restore(self, directory)
+        return CheckpointRun.restore(self, directory, on_progress=on_progress)
 
     def optimize(
         self,

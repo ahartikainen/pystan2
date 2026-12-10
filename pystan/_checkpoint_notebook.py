@@ -3,37 +3,19 @@
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict, deque
 from contextlib import suppress
 from copy import deepcopy
 from html import escape
 from pathlib import Path
 
+from ._checkpoint_progress import _METHOD as _TRACE_METHOD
+from ._checkpoint_progress import _state_metrics, _states, _task_id, _trace_metrics
 from ._checkpoint_run import _METHODS, _SAMPLERS
 from ._notebook import _close_widgets, _trace_html
 from .model import _int
 
-_TRACE_METHOD = {
-    "sampler": "sample",
-    "sampler_collection": "sample",
-    "optimizer": "optimize",
-    "variational": "variational",
-    "pathfinder": "pathfinder",
-    "pathfinder_collection": "pathfinder",
-}
 _TERMINATING = {"optimizer", "pathfinder", "pathfinder_collection"}
-_STATE_COLUMNS = {
-    "optimizer": {"lp", "lp__", "evaluations"},
-    "variational": {"elbo", "eta"},
-    "pathfinder": {"lp", "lp__", "best_elbo", "last_elbo", "evaluations", "elbo_evaluations"},
-    "pathfinder_collection": {
-        "lp", "lp__", "best_elbo", "last_elbo", "evaluations", "elbo_evaluations"
-    },
-}
-
-
-def _states(state):
-    return state if isinstance(state, tuple) else (state,)
+_TRACE_PHASES = ("auto", "warmup", "posterior", "advance", "adapt", "initial")
 
 
 def _terminal(kind, states):
@@ -50,34 +32,20 @@ def _result_ready(kind, states):
     return states[0].iteration > 0 or states[0].termination_code != 0
 
 
-def _task_id(state, index):
-    return getattr(state, "chain_id", getattr(state, "path_id", index + 1))
-
-
-def _progress_rows(kind, states):
+def _progress_rows(kind, states, traces=()):
     rows = {}
+    metrics = {trace.task_id: _trace_metrics(trace) for trace in traces}
     for index, state in enumerate(states):
-        row = {"iteration": state.iteration}
+        task = _task_id(state, index)
+        row = _state_metrics(kind, state)
         if kind in _SAMPLERS:
-            row.update(
-                warmup=f"{state.warmup_completed}/{state.num_warmup}",
-                posterior=state.sampling_iteration,
-                lp=state.lp,
-                step_size=state.step_size,
-                accept_stat=state.accept_stat,
-            )
-        elif kind == "variational":
-            row.update(elbo=state.elbo, eta=state.eta)
-            if state.adapting:
-                row.update(
-                    eta_trials=state.adaptation.trials_completed,
-                    eta_candidate_iteration=state.adaptation.candidate_iteration,
-                )
-        else:
-            row.update(lp=state.lp, evaluations=state.evaluations, status=state.status)
-            if kind != "optimizer":
-                row.update(best_elbo=state.best_elbo, last_elbo=state.last_elbo)
-        rows[_task_id(state, index)] = row
+            row["warmup"] = f"{state.warmup_completed}/{state.num_warmup}"
+            row.update(metrics.get(task, {}))
+        elif kind in _TERMINATING:
+            row["status"] = state.status
+        # Keep the table readable; less common/absent scalar values remain
+        # accessible through the diagnostic trace column selector.
+        rows[task] = {key: value for key, value in row.items() if value is not None}
     return rows
 
 
@@ -130,6 +98,9 @@ class CheckpointNotebookInference:
         block_size=25,
         trace=None,
         trace_points=250,
+        trace_phase="auto",
+        trace_steps=False,
+        on_progress=None,
         auto_result=True,
         result_options=None,
         **options,
@@ -150,6 +121,13 @@ class CheckpointNotebookInference:
                 options.setdefault("defer_adaptation", True)
         if trace is not None and (not isinstance(trace, str) or not trace.strip()):
             raise ValueError("trace must be a nonempty scalar column name or None")
+        if trace_phase not in _TRACE_PHASES:
+            raise ValueError("Invalid trace_phase")
+        if type(trace_steps) is not bool:
+            raise TypeError("trace_steps must be a bool")
+        if on_progress is not None and not callable(on_progress):
+            raise TypeError("on_progress must be callable or None")
+        self._on_progress = on_progress
         self.directory = Path(directory).expanduser().absolute()
         self._model, self._data, self._method = model, data, method
         self._options, self._reopen = dict(options), resume
@@ -166,9 +144,9 @@ class CheckpointNotebookInference:
         self._terminated = False
         self._rows_generation = None
         self._rows, self._tails = {}, {}
-        self._state_tails = defaultdict(lambda: deque(maxlen=self._trace_points))
         self._trace_key = None
         self._trace_name = None
+        self._trace_phase = None
         self._missing = False
         self.state, self.result, self.error = "idle", None, None
         self.monitor_error = None
@@ -179,6 +157,10 @@ class CheckpointNotebookInference:
             value=_int(block_size, "block_size", 1), min=1, max=2**31 - 1, description="Block size"
         )
         self.trace_field = widgets.Text(value=trace or "", description="Trace column")
+        self.trace_phase = widgets.Dropdown(
+            options=_TRACE_PHASES, value=trace_phase, description="Trace phase"
+        )
+        self.trace_steps = widgets.Checkbox(value=trace_steps, description="Record each step")
         self.checkpoint_field = widgets.Text(value="", description="Export path")
         self.start_button = widgets.Button(
             description="Open run" if resume else "Start run", button_style="primary"
@@ -200,7 +182,7 @@ class CheckpointNotebookInference:
         self.more_button.on_click(lambda _: self._action(self.more_steps))
         self.save_button.on_click(lambda _: self._action(self._start_export))
         self._controls = widgets.HBox(
-            [self.steps_field, self.block_field, self.trace_field],
+            [self.steps_field, self.block_field, self.trace_field, self.trace_phase, self.trace_steps],
             layout=widgets.Layout(flex_flow="row wrap"),
         )
         self._buttons = widgets.HBox(
@@ -266,6 +248,7 @@ class CheckpointNotebookInference:
     def _buttons_state(self, busy):
         if self._closed:
             return
+        self.trace_steps.disabled = busy
         attached = self._run is not None
         self.start_button.disabled = busy or attached
         self.pause_button.disabled = not busy or self.state != "running"
@@ -283,7 +266,7 @@ class CheckpointNotebookInference:
         )
         self.steps_field.disabled = busy or bool(self._remaining)
         self.block_field.disabled = busy
-        self.trace_field.disabled = busy
+        self.trace_field.disabled = False
 
     def _launch(self, steps):
         self._require_idle()
@@ -345,7 +328,13 @@ class CheckpointNotebookInference:
         # no pause request can be lost when crossing a phase boundary.
         if self._pause_requested:
             return
-        future = self._run.submit(n, phase=phase, block_size=size)
+        future = self._run.submit(
+            n,
+            phase=phase,
+            block_size=size,
+            trace_steps=self.trace_steps.value,
+            on_progress=self._on_progress,
+        )
         self._active_phase = phase
         try:
             await asyncio.wrap_future(future)
@@ -430,46 +419,43 @@ class CheckpointNotebookInference:
             status = run.status
             # A dense metric or fullrank ADVI state can be large. Do not copy
             # numerical state on every timer tick when no block has committed.
-            changed = trace != self._trace_name
+            phase = self.trace_phase.value
+            if phase == "auto":
+                phase = "posterior" if run.kind in _SAMPLERS else "advance"
+            changed = (trace, phase) != (self._trace_name, self._trace_phase)
             if self._rows_generation != status.committed_blocks or changed:
                 status, state = await asyncio.to_thread(run.snapshot)
                 states = _states(state)
-                rows = _progress_rows(run.kind, states)
+                traces = (
+                    await asyncio.to_thread(run.diagnostics_at, status.committed_blocks)
+                    if run.kind in _SAMPLERS
+                    else ()
+                )
+                rows = _progress_rows(run.kind, states, traces)
             else:
                 states = ()
                 rows = self._rows
-            key = (trace, status.committed_blocks)
+            key = (trace, phase, status.committed_blocks)
             if changed:
-                self._state_tails.clear()
                 self._tails, self._missing = {}, False
-                self._trace_name = trace
+                self._trace_name, self._trace_phase = trace, phase
                 self._trace_key = None
             if trace and key != self._trace_key:
-                if run.kind in _SAMPLERS:
-                    try:
-                        tails = await asyncio.to_thread(
-                            run.posterior_tail, trace, self._trace_points
-                        )
-                    except KeyError:
-                        tails, self._missing = {}, True
+                try:
+                    if run.kind in _SAMPLERS and phase == "posterior":
+                        tails = await asyncio.to_thread(run.posterior_tail, trace, self._trace_points)
                     else:
-                        self._missing = False
+                        if run.kind not in _SAMPLERS and states:
+                            column = "lp" if trace == "lp__" else trace
+                            if column not in _state_metrics(run.kind, states[0]):
+                                raise KeyError(trace)
+                        tails = await asyncio.to_thread(
+                            run.diagnostic_tail, trace, self._trace_points, phase=phase
+                        )
+                except KeyError:
+                    tails, self._missing = {}, True
                 else:
-                    self._missing = trace not in _STATE_COLUMNS[run.kind]
-                    if not self._missing:
-                        for index, item in enumerate(states):
-                            value = getattr(item, "lp" if trace == "lp__" else trace)
-                            coordinate = (
-                                item.elbo_iteration if trace == "elbo" else item.iteration
-                            )
-                            if value is not None and coordinate is not None:
-                                tail = self._state_tails[_task_id(item, index)]
-                                point = (coordinate, float(value))
-                                if tail and tail[-1][0] == coordinate:
-                                    tail[-1] = point
-                                else:
-                                    tail.append(point)
-                    tails = {k: tuple(v) for k, v in self._state_tails.items()}
+                    self._missing = False
                 self._tails, self._trace_key = tails, key
             if self._closed:
                 return
@@ -482,8 +468,12 @@ class CheckpointNotebookInference:
                 note = (
                     ""
                     if run.kind in _SAMPLERS
-                    else "<p>Observed committed states, not every native evaluation.</p>"
+                    else "<p>Observed committed states (block or step resolution), not every native evaluation.</p>"
                 )
+                if phase != ("posterior" if run.kind in _SAMPLERS else "advance"):
+                    note += f"<p>Trace phase: {escape(phase)}.</p>"
+                if phase == "adapt":
+                    note += "<p>Horizontal axis: eta-search update counter.</p>"
                 self.trace_view.value = note + _trace_html(
                     trace, self._tails, self._missing, method=_TRACE_METHOD[run.kind]
                 )
@@ -500,6 +490,14 @@ class CheckpointNotebookInference:
         if self._task is None:
             raise RuntimeError("No inference job has been started")
         return await asyncio.shield(self._task)
+
+    async def refresh_chart(self):
+        """Refresh selected trace columns/phases after changing them on an idle dashboard."""
+        self._require_idle()
+        if self._run is None:
+            raise RuntimeError("No open checkpoint run")
+        await self._refresh(final=True)
+        return self.trace_snapshot()
 
     def progress_snapshot(self):
         """Detached scalar progress rows from the last UI refresh."""
@@ -561,6 +559,8 @@ class CheckpointNotebookInference:
                 self.steps_field,
                 self.block_field,
                 self.trace_field,
+                self.trace_phase,
+                self.trace_steps,
                 self.checkpoint_field,
                 self.start_button,
                 self.pause_button,

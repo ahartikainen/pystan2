@@ -820,8 +820,9 @@ returns the current approximation/estimate; separate approximation draws are
 not concatenated into a synthetic MCMC chain.
 
 Each new generation directory contains a native `state.zip`, a checksummed
-`commit.json`, and (for sampling) a non-pickle NumPy `draws.npz` file. A
-numbered generation becomes visible only after all of its files are written
+`commit.json`, and (for sampling) a non-pickle NumPy `draws.npz` file.
+New non-sampling generations instead store a checksummed `diagnostics.json`
+with scalar observations. A numbered generation becomes visible only after all of its files are written
 and the staging directory is atomically renamed. Abandoned `.pending-*`
 directories are ignored on resume. A failed block poisons the live run;
 `recover()` discards its uncommitted state, or close and reopen using
@@ -884,8 +885,9 @@ interrupted cleanup; an explicit argument applies that policy once, without
 changing the stored automatic policy. Retiring a state is irreversible. Only
 `state.zip` files are removed; the numbered generation directories, commit
 records, and all warmup/posterior draw archives stay byte-for-byte unchanged.
-For optimizer, ADVI and Pathfinder, retired native states also remove the ability
-to inspect those historical algorithm snapshots. The latest result is unaffected.
+For optimizer, ADVI and Pathfinder, retired native states remove the ability
+to reconstruct the full historical algorithm snapshots. The new scalar diagnostic
+archives remain intact. The latest result is unaffected.
 No approximation outputs are synthesized or saved by compaction.
 
 Before removing a state the writer verifies its hash and publishes a retirement
@@ -901,8 +903,9 @@ retired ones. A path from `checkpoint_path` may be retired by the next commit;
 use `export_checkpoint()` for an independent stable copy. Do not read historical
 native states from an old closed run concurrently with another writer's compaction.
 
-`storage()` reports logical file sizes in bytes for native states, draw archives
-and metadata (not filesystem allocation, locks, or abandoned staging files).
+`storage()` reports logical file sizes in bytes for native states, draw archives,
+scalar diagnostic archives (`diagnostic_bytes`) and metadata (not filesystem
+allocation, locks, or abandoned staging files).
 Compaction does not merge or compress draw blocks or reduce generation count.
 Keep in mind that writing each complete state is still required for transactional
 recovery; retention reduces storage, not necessarily execution time.
@@ -920,6 +923,103 @@ compaction and logical storage. Add `--rss-interval 0.02` with optional `psutil`
 to sample process RSS; short-lived peaks can be missed, memory maps can still
 consume RAM, and same-process allocator caching affects measurements. Select
 `checkpoints` in the manually triggered performance workflow to run on CI.
+
+### Committed progress events and diagnostic traces
+
+Pass `on_progress` when creating or reopening a run, or override it on an
+individual `submit`, `advance`, `warmup` or `adapt` call. The callback receives
+one `CheckpointEvent` per successfully committed block, with a generation,
+phase, requested and committed job budget, per-task `ProgressEvent` objects and
+detached `CheckpointTrace` batches. No callback is sent for generation zero or
+an uncommitted block.
+
+```python
+from pystan import CheckpointRetention
+
+
+def progress(event):
+    for task in event.tasks:
+        print(event.generation, task.run_id, task.phase, task.metrics)
+
+
+with model.checkpoint_run(
+    "telemetry", data, chains=4, num_warmup=500, seed=42,
+    retention=CheckpointRetention(keep_last=2), on_progress=progress,
+) as run:
+    run.warmup(block_size=25)
+    run.advance(1000, block_size=50)
+    for trace in run.iter_diagnostics(phase="posterior"):
+        print(trace.task_id, trace.columns, trace.values.shape)
+```
+
+Callbacks run on the Python checkpoint worker, outside the journal lock, even
+when called through a synchronous method. A callback may inspect the committed
+state or request `run.pause()`. It must not synchronously wait for or submit
+another job on the same run. For notebook/UI work, dispatch to the owning event
+loop instead of directly touching widgets. A slow callback slows the run; an
+exception from a callback stops the job and propagates through the future (or
+synchronous call), but does **not** invalidate the committed checkpoint. Resume
+with a working callback. Callbacks are not persisted across processes and are
+not a durable delivery queue: the journal is authoritative if a process exits
+or post-commit retention fails before notification.
+
+Sampling diagnostics include every committed warmup/posterior transition, using
+exactly the existing Stan output columns. NUTS supplies acceptance, tree depth,
+leapfrog counts, divergence and energy. Static HMC supplies its actual output
+columns, including integration time and energy; no trajectory energy error or
+per-transition leapfrog count is synthesized from those values. The last native
+static integration settings and leapfrog count appear in the task metrics.
+Block summaries are computed only over the corresponding block, not over the
+whole run. `CheckpointTrace` uses an absolute one-based transition counter
+(including warmup); `posterior_tail` retains its posterior-only draw index.
+
+Non-sampling runs default to recording one scalar observation per task per
+committed block. Set `trace_steps=True` on a job to observe each completed native
+step, without changing its transaction boundaries:
+
+```python
+with model.checkpoint_run(
+    "vi-telemetry", data, method="vi", seed=42, defer_adaptation=True,
+    retention=CheckpointRetention(keep_last=2),
+) as run:
+    run.adapt(block_size=20, trace_steps=True)
+    run.advance(500, block_size=50, trace_steps=True)
+    for trace in run.iter_diagnostics(phase="advance"):
+        print(trace.to_xarray())
+    print(run.diagnostic_tail("elbo", max_points=20))
+    print(run.diagnostic_tail("eta_updates", phase="adapt"))
+```
+
+Optimizer observations include objective (`lp`), gradient norm, cumulative
+native evaluation count and termination code. ADVI records the most recent
+ELBO and its actual evaluation iteration, eta, gradient norms outside adaptation,
+and deferred eta-search candidate counters/outcomes. Pathfinder records objective,
+gradient norm, evaluation counts, best/last ELBO and best iteration, separately
+for each path. An already terminated path is skipped on subsequent individual
+steps. Missing numeric observations are NaN. `diagnostic_tail` collapses repeated
+ELBO observations at the same actual evaluation iteration, and uses the eta-search
+update counter during adaptation (which can jump when a candidate fails).
+
+The `trace_steps` option can cost additional Python/native calls and state copies,
+particularly for fullrank ADVI and parallel Pathfinder. It records scalar rows,
+not full historical parameter/covariance arrays or all gradient calls, line-search
+trials, ELBO draws or leapfrog substeps. No additional density or RNG evaluations
+are requested. It is not a checkpoint inside a native step. Memory used for
+publishing/reading diagnostics is bounded by the chosen block and task count, not
+the entire run; retain batches yourself only if needed. Sampling journal reads
+still decode one full saved draw block at a time.
+
+`diagnostics_at(generation)` and `iter_diagnostics(phase=..., include_initial=True)`
+read the durable batches, even after a new-format journal is closed. Each batch
+has a `resolution` of `transition`, `step` or `block`, a numeric array of shape
+`(observation, column)` and `to_xarray()` for optional labeled analysis. Sampling
+initialization does not have a draw row. The schema-2 non-sampling commit binds
+its diagnostic archive hash to the native state in the same atomic publication.
+Schema-1 journals remain readable, including mixed old and new generations.
+Legacy non-sampling observations can be reconstructed from retained native states
+while the run is open, but retired legacy states have no recoverable history.
+New non-sampling commits cannot be read by older versions of the journal reader.
+No native ABI or standalone native checkpoint schema change is required.
 
 ## Persistent notebook dashboard
 
@@ -1007,10 +1107,16 @@ that can terminate early. `result_options` supplies keyword arguments to the
 explicit `result()` method, e.g. `{"draws": 1000, "seed": 13}` for ADVI or
 Pathfinder. Approximation draws use separate result RNGs, not an appended MCMC
 history. MCMC traces show the most recent committed posterior rows per original
-chain ID, including after reopening. Other traces (`lp`, `elbo`, `eta`,
-`best_elbo`, `last_elbo`, where applicable) are observed committed state values;
-fast intermediate commits may be skipped by display polling. These are not
-complete optimization or ADVI evaluation histories.
+chain ID, including after reopening. Other traces (`lp`, `gradient_norm`, `elbo`,
+`eta`, `best_elbo`, `last_elbo`, where applicable) are reconstructed from durable
+scalar observations, not the UI polling cadence. Use `trace_steps=True` (or the
+**Record each step** checkbox) to record individual completed steps in future
+blocks. **Trace phase** selects warmup, posterior, advance, adaptation or initial
+observations. `trace_phase="auto"` selects posterior for sampling and advance for
+other methods. Change the column/phase during an active run to update the chart;
+when idle, call `await dashboard.refresh_chart()` after changing the selection.
+For example, `trace="eta_updates", trace_phase="adapt"` displays saved deferred
+eta adaptation. These are not complete within-step evaluation histories.
 
 For large MCMC runs, disable automatic combined-fit construction. The journal
 continues to preserve all draws, and a manual fit can be assembled out of core

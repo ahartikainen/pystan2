@@ -15,6 +15,16 @@ import numpy as np
 from filelock import FileLock
 
 from . import _checkpoint
+from ._checkpoint_progress import (
+    CheckpointTrace,
+    _METHOD,
+    _event,
+    _observe,
+    _sampling_traces,
+    _state_traces,
+    _states,
+    _task_id,
+)
 from ._checkpoint_retention import (
     CheckpointStorage,
     _is_retired,
@@ -44,6 +54,7 @@ _METHODS = {
 _SAMPLERS = {"sampler", "sampler_collection"}
 _KINDS = _SAMPLERS | {"optimizer", "variational", "pathfinder", "pathfinder_collection"}
 _SCHEMA_RUN = 1
+_TRACE_SCHEMA_RUN = 2
 
 
 @dataclass(frozen=True)
@@ -116,6 +127,55 @@ def _read_fit(path, record):
     return manifest, raw
 
 
+def _write_traces(path, traces):
+    payload = [
+        {"task_id": t.task_id, "resolution": t.resolution, "columns": t.columns, "values": t.values}
+        for t in traces
+    ]
+    _write_file(path, _checkpoint.canonical_json(_encode(payload)))
+
+
+def _read_traces(path, record):
+    _verify(path, record["trace_sha256"])
+    rows = _decode(json.loads(path.read_bytes()))
+    traces = []
+    ids = set()
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Invalid checkpoint diagnostic archive")
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"task_id", "resolution", "columns", "values"}:
+            raise ValueError("Invalid checkpoint diagnostic fields")
+        task, resolution, columns, values = (
+            row[k] for k in ("task_id", "resolution", "columns", "values")
+        )
+        if (
+            type(task) is not int
+            or task < 1
+            or task in ids
+            or resolution not in {"block", "step"}
+            or not isinstance(columns, tuple)
+            or not columns
+            or columns[0] != "iteration"
+            or not all(isinstance(c, str) for c in columns)
+            or len(set(columns)) != len(columns)
+            or not isinstance(values, np.ndarray)
+            or values.dtype != np.float64
+            or values.ndim != 2
+            or values.shape[1] != len(columns)
+            or not len(values)
+            or len(values) > (max(1, record["budget"]) if resolution == "step" else 1)
+        ):
+            raise ValueError("Invalid checkpoint diagnostic rows")
+        ids.add(task)
+        values.setflags(write=False)
+        traces.append(
+            CheckpointTrace(
+                record["index"], record["phase"], _METHOD[record["kind"]], task, resolution, columns, values
+            )
+        )
+    return tuple(traces)
+
+
 def _folder(root, index):
     return root / f"{index:012d}"
 
@@ -145,8 +205,8 @@ def _records(root):
                 "state_sha256",
                 "output_sha256",
                 "previous",
-            }
-            or record["schema"] != _SCHEMA_RUN
+            } | ({"trace_sha256"} if record.get("schema") == _TRACE_SCHEMA_RUN else set())
+            or record["schema"] not in {_SCHEMA_RUN, _TRACE_SCHEMA_RUN}
             or record["index"] != i
             or record["kind"] not in _KINDS
             or not all(
@@ -176,6 +236,9 @@ def _records(root):
             not valid
             or bool(record["output_sha256"]) != bool(record["rows"])
             or bool(record["rows"]) != (folder / "draws.npz").is_file()
+            or (record["schema"] == _TRACE_SCHEMA_RUN) != bool(record.get("trace_sha256"))
+            or bool(record.get("trace_sha256")) != (folder / "diagnostics.json").is_file()
+            or (sampling and record["schema"] == _TRACE_SCHEMA_RUN)
         ):
             raise ValueError("Invalid checkpoint run generation contents")
         record["sha256"] = checksum
@@ -199,11 +262,13 @@ class CheckpointRun:
     is a local filesystem journal, not a distributed or power-loss-safe DB.
     """
 
-    def __init__(self, model, directory, data=None, *, method="sample", retention=None, **options):
+    def __init__(
+        self, model, directory, data=None, *, method="sample", retention=None, on_progress=None, **options
+    ):
         if method not in _METHODS:
             raise ValueError(f"Unsupported checkpoint run method: {method}")
         policy = _policy(retention)
-        self._setup(model, directory, create=True)
+        self._setup(model, directory, create=True, on_progress=on_progress)
         try:
             self._retention = policy
             if retention is not None:
@@ -216,7 +281,10 @@ class CheckpointRun:
             self.close()
             raise
 
-    def _setup(self, model, directory, *, create):
+    def _setup(self, model, directory, *, create, on_progress=None):
+        if on_progress is not None and not callable(on_progress):
+            raise TypeError("on_progress must be callable or None")
+        self._on_progress = on_progress
         self.directory = Path(directory).expanduser().absolute()
         if create:
             self.directory.mkdir(parents=True, exist_ok=False)
@@ -238,10 +306,10 @@ class CheckpointRun:
         self._requested = self._budget = 0
 
     @classmethod
-    def restore(cls, model, directory):
+    def restore(cls, model, directory, *, on_progress=None):
         """Restore the most recent committed generation of a trusted run."""
         run = cls.__new__(cls)
-        run._setup(model, directory, create=False)
+        run._setup(model, directory, create=False, on_progress=on_progress)
         try:
             run._records = _records(run.directory)
             run._retention = _load_policy(run.directory)
@@ -276,7 +344,7 @@ class CheckpointRun:
         self._session = session
         self._snapshot = state
 
-    def _commit(self, phase, budget, fit):
+    def _commit(self, phase, budget, fit, observations=None):
         # One atomic directory publication is the transaction boundary. Never
         # publish output ahead of its corresponding native RNG state (or vice versa).
         index = len(self._records)
@@ -302,8 +370,6 @@ class CheckpointRun:
                 "output_sha256": output_hash,
                 "previous": previous["sha256"] if previous else None,
             }
-            record["sha256"] = _checkpoint.digest(_checkpoint.canonical_json(record))
-            _write_file(stage / "commit.json", _checkpoint.canonical_json(record))
             # Snapshot before publication, so native inspection failure cannot
             # leave a successfully published generation marked as uncommitted.
             snapshot = self._session.state
@@ -311,6 +377,18 @@ class CheckpointRun:
                 states = snapshot if isinstance(snapshot, tuple) else (snapshot,)
                 if rows != budget or any(s.iteration != record["start"] + rows for s in states):
                     raise RuntimeError("Incomplete checkpoint run sampler block")
+                traces = ()
+            else:
+                resolution = "step" if observations is not None else "block"
+                if observations is None:
+                    observations = {}
+                    _observe(self.kind, snapshot, observations)
+                traces = _state_traces(self.kind, record, observations, resolution)
+                _write_traces(stage / "diagnostics.json", traces)
+                record["schema"] = _TRACE_SCHEMA_RUN
+                record["trace_sha256"] = _hash_file(stage / "diagnostics.json")
+            record["sha256"] = _checkpoint.digest(_checkpoint.canonical_json(record))
+            _write_file(stage / "commit.json", _checkpoint.canonical_json(record))
             with self._lock:
                 target = _folder(self.directory, index)
                 if target.exists():
@@ -326,6 +404,7 @@ class CheckpointRun:
                     old = index - keep
                     if not self._retention.keeps(old, index):
                         self._retire_state(self._records[old])
+            return record, traces
         finally:
             if stage.exists():
                 shutil.rmtree(stage)
@@ -406,24 +485,64 @@ class CheckpointRun:
             return all(s.termination_code != 0 for s in states)
         return False
 
-    def _work(self, future, n, size, phase):
+    def _step_observations(self, count, phase):
+        observations = {}
+        snapshot = self._snapshot
+        for _ in range(count):
+            done = {
+                _task_id(state, i)
+                for i, state in enumerate(_states(snapshot))
+                if getattr(state, "termination_code", 0) != 0
+            }
+            if phase == "adapt":
+                if not snapshot.adapting:
+                    break
+                snapshot = self._session.adapt(1)
+            else:
+                if len(done) == len(_states(snapshot)):
+                    break
+                snapshot = self._session.advance(1)
+            _observe(self.kind, snapshot, observations, skip=done)
+        return observations
+
+    def _work(self, future, n, size, phase, callback, trace_steps):
         try:
             remaining = n
             while remaining and not self._stop.is_set() and not self._terminal(phase):
                 count = min(remaining, size)
                 fit = None
+                observations = None
                 if phase == "warmup":
                     fit = self._session._warmup(count, raw_fit=True)
+                elif trace_steps and self.kind not in _SAMPLERS:
+                    observations = self._step_observations(count, phase)
                 elif phase == "adapt":
                     self._session.adapt(count)
                 else:
                     result = self._session.advance(count)
                     if self.kind in _SAMPLERS:
                         fit = result
-                self._commit(
-                    "posterior" if phase == "advance" and fit is not None else phase, count, fit
+                record, traces = self._commit(
+                    "posterior" if phase == "advance" and fit is not None else phase,
+                    count,
+                    fit,
+                    observations=observations,
                 )
                 remaining -= count
+                if callback is not None:
+                    try:
+                        if fit is not None:
+                            traces = _sampling_traces(
+                                record, fit.chain_ids, fit._layout.diagnostics, fit.draws()
+                            )
+                        event = _event(self.kind, self.status, self._snapshot, traces)
+                        callback(event)
+                    except BaseException as exc:
+                        # Observers cannot roll back an already committed block.
+                        # Stop this job, but leave the journal usable without recovery.
+                        self.pause()
+                        future.set_exception(exc)
+                        return
             with self._lock:
                 status = RunStatus("paused", len(self._records) - 1, phase, n, self._budget)
         except BaseException as exc:
@@ -433,13 +552,20 @@ class CheckpointRun:
         else:
             future.set_result(status)
 
-    def submit(self, n=None, *, block_size=100, phase="advance"):
+    def submit(self, n=None, *, block_size=100, phase="advance", on_progress=None, trace_steps=False):
         """Start a background job; returns a concurrent.futures.Future[RunStatus].
 
         Use asyncio.wrap_future in an async application. Future.cancel() cannot
         stop a running job; call pause() to stop at the next committed boundary.
+        on_progress receives a CheckpointEvent per committed block on the worker.
+        trace_steps records each completed non-sampler step within the block.
         """
         size = _int(block_size, "block_size", 1)
+        callback = self._on_progress if on_progress is None else on_progress
+        if callback is not None and not callable(callback):
+            raise TypeError("on_progress must be callable or None")
+        if type(trace_steps) is not bool:
+            raise TypeError("trace_steps must be a bool")
         with self._lock:
             self._require_idle()
             n = self._budget_for(n, phase)
@@ -449,7 +575,9 @@ class CheckpointRun:
             future.set_running_or_notify_cancel()
             self._future = future
             self._thread = Thread(
-                target=self._work, args=(future, n, size, phase), name="pystan-checkpoint-run"
+                target=self._work,
+                args=(future, n, size, phase, callback, trace_steps),
+                name="pystan-checkpoint-run",
             )
             try:
                 self._thread.start()
@@ -466,17 +594,29 @@ class CheckpointRun:
             self.pause()
             raise
 
-    def advance(self, n=1, *, block_size=100):
+    def advance(self, n=1, *, block_size=100, on_progress=None, trace_steps=False):
         """Synchronously advance up to n main-phase steps in committed blocks."""
-        return self._wait(self.submit(n, block_size=block_size))
+        return self._wait(
+            self.submit(
+                n, block_size=block_size, phase="advance", on_progress=on_progress, trace_steps=trace_steps
+            )
+        )
 
-    def warmup(self, n=None, *, block_size=100):
+    def warmup(self, n=None, *, block_size=100, on_progress=None, trace_steps=False):
         """Synchronously commit up to n adaptive sampler transitions per chain."""
-        return self._wait(self.submit(n, block_size=block_size, phase="warmup"))
+        return self._wait(
+            self.submit(
+                n, block_size=block_size, phase="warmup", on_progress=on_progress, trace_steps=trace_steps
+            )
+        )
 
-    def adapt(self, n=None, *, block_size=100):
+    def adapt(self, n=None, *, block_size=100, on_progress=None, trace_steps=False):
         """Synchronously commit deferred ADVI eta-search updates."""
-        return self._wait(self.submit(n, block_size=block_size, phase="adapt"))
+        return self._wait(
+            self.submit(
+                n, block_size=block_size, phase="adapt", on_progress=on_progress, trace_steps=trace_steps
+            )
+        )
 
     def pause(self):
         """Request a stop between committed blocks; does not wait or discard output."""
@@ -560,7 +700,7 @@ class CheckpointRun:
     def storage(self):
         """Report logical bytes, including any not-yet-unlinked retired states."""
         with self._lock:
-            retained = state_bytes = draw_bytes = metadata_bytes = 0
+            retained = state_bytes = draw_bytes = metadata_bytes = diagnostic_bytes = 0
             policy = self.directory / "retention.json"
             if policy.exists():
                 metadata_bytes += policy.stat().st_size
@@ -577,10 +717,12 @@ class CheckpointRun:
                     state_bytes += path.stat().st_size
                 if record["rows"]:
                     draw_bytes += (folder / "draws.npz").stat().st_size
+                if record.get("trace_sha256"):
+                    diagnostic_bytes += (folder / "diagnostics.json").stat().st_size
                 metadata_bytes += (folder / "commit.json").stat().st_size
             count = len(self._records)
             return CheckpointStorage(
-                count, retained, count - retained, state_bytes, draw_bytes, metadata_bytes
+                count, retained, count - retained, state_bytes, draw_bytes, metadata_bytes, diagnostic_bytes
             )
 
     @property
@@ -648,7 +790,7 @@ class CheckpointRun:
             yield state
 
     def verify(self):
-        """Check commit records, retirement markers, retained states and all draws.
+        """Check commits, retirement markers, retained states, draws and diagnostics.
 
         Returns the number of committed generations, including retired states.
         The bytes of deleted checkpoints cannot be verified retrospectively.
@@ -663,7 +805,83 @@ class CheckpointRun:
                     _verify(path, record["state_sha256"])
                 if record["rows"]:
                     _verify(folder / "draws.npz", record["output_sha256"])
+                if record.get("trace_sha256"):
+                    _read_traces(folder / "diagnostics.json", record)
             return len(records)
+
+    def diagnostics_at(self, generation):
+        """Return detached diagnostic batches for one committed generation.
+
+        Legacy non-sampling records can be reconstructed only while their native
+        state is retained and the run is open. Retired legacy states yield no rows.
+        """
+        generation = _int(generation, "generation", 0)
+        with self._lock:
+            record = self._records[generation]
+            folder = _folder(self.directory, generation)
+            if record.get("trace_sha256"):
+                return _read_traces(folder / "diagnostics.json", record)
+            if self.kind not in _SAMPLERS:
+                if self._closed or _is_retired(folder, record):
+                    return ()
+                observations = {}
+                _observe(self.kind, self.state_at(generation), observations)
+                return _state_traces(self.kind, record, observations, "block")
+        if not record["rows"]:
+            return ()
+        manifest, raw = _read_fit(folder / "draws.npz", record)
+        return _sampling_traces(record, manifest["chain_ids"], manifest["layout"]["diagnostics"], raw)
+
+    def iter_diagnostics(self, *, phase=None, include_initial=False):
+        """Stream one task batch at a time from a snapshot of committed generations."""
+        with self._lock:
+            records = tuple(self._records if include_initial else self._records[1:])
+        for record in records:
+            if phase is None or record["phase"] == phase:
+                yield from self.diagnostics_at(record["index"])
+
+    def diagnostic_tail(self, column, max_points=250, *, phase=None):
+        """Read bounded recent scalar observations per task, newest blocks first.
+
+        ADVI ELBO points use the last actual ELBO evaluation iteration, not the
+        ascent iteration; repeated observations of that evaluation are collapsed.
+        Adaptation uses eta-search updates as its coordinate.
+        """
+        limit = _int(max_points, "max_points", 1)
+        column = "lp" if column == "lp__" and self.kind not in _SAMPLERS else column
+        if phase is None:
+            phase = "posterior" if self.kind in _SAMPLERS else "advance"
+        with self._lock:
+            records = tuple(r for r in self._records if r["phase"] == phase)
+            tasks = {_task_id(state, i) for i, state in enumerate(_states(self._snapshot))}
+        tails = {task: [] for task in tasks}
+        for record in reversed(records):
+            for trace in self.diagnostics_at(record["index"]):
+                if column not in trace.columns:
+                    raise KeyError(column)
+                points = tails[trace.task_id]
+                if len(points) >= limit:
+                    continue
+                coordinate = (
+                    "eta_updates"
+                    if phase == "adapt"
+                    else "elbo_iteration"
+                    if column == "elbo"
+                    else "iteration"
+                )
+                x = trace.values[:, trace.columns.index(coordinate)]
+                y = trace.values[:, trace.columns.index(column)]
+                for index, value in zip(reversed(x), reversed(y), strict=True):
+                    if not np.isfinite(index):
+                        continue
+                    point = (int(index), float(value))
+                    if not points or points[-1][0] != point[0]:
+                        points.append(point)
+                    if len(points) >= limit:
+                        break
+            if all(len(points) >= limit for points in tails.values()):
+                break
+        return {task: tuple(reversed(points)) for task, points in tails.items() if points}
 
     def _sampling_records(self):
         if self.kind not in _SAMPLERS:

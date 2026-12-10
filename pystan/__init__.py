@@ -4,6 +4,7 @@ from ._arviz import inference_tree, to_arviz
 from ._build import MATH_VERSION, STAN_VERSION, BuildError, install_stan, prepare_stan, stanc
 from ._cancel import CancellationToken, InferenceCancelled
 from ._checkpoint_notebook import CheckpointNotebookInference
+from ._checkpoint_progress import CheckpointEvent, CheckpointTrace
 from ._checkpoint_retention import CheckpointRetention, CheckpointStorage
 from ._checkpoint_run import CheckpointRun, RunStatus
 from ._csv import load_csv
@@ -12,7 +13,7 @@ from ._notebook import NotebookInference
 from ._optimizer_state import OptimizerSession, OptimizerState, load_checkpoint
 from ._partial import PartialInference, PartialStream, read_partial
 from ._pathfinder_state import PathfinderCollection, PathfinderSession, PathfinderState
-from ._progress import HistoryBatch
+from ._progress import HistoryBatch, ProgressEvent
 from ._restarts import InferenceRuns
 from ._result_io import FitArchive, load_fit, open_fit
 from ._sampler_collection import SamplerCollection
@@ -49,6 +50,9 @@ __all__ = [
     "InferenceCancelled",
     "NotebookInference",
     "HistoryBatch",
+    "ProgressEvent",
+    "CheckpointEvent",
+    "CheckpointTrace",
     "InferenceRuns",
     "InferenceSession",
     "CheckpointRun",

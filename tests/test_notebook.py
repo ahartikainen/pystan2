@@ -136,6 +136,7 @@ def widget_stub(monkeypatch):
                 name: Widget
                 for name in (
                     "BoundedIntText",
+                    "Dropdown",
                     "Text",
                     "Button",
                     "Layout",
