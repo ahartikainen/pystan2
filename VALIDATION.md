@@ -1212,3 +1212,57 @@ CMake/Ninja still build the Python extension.
   interruptible. The full native suite, GCC-optimized Stan build, Windows,
   macOS, pinned pybind11 3.1.0 and actual widget frontend were not validated
   locally. The standard native CI job includes the 26 new cases.
+
+## Wolfe searches, Pathfinder candidates, NUTS trees and chain collections
+
+- Opt-in BFGS/LBFGS Wolfe trial continuation preserves the expansion/zoom
+  bracket, interpolation, trial vectors, counters and reset/retry state.
+  The ordinary Stan optimizer remains the numerical reference. Single-path
+  Pathfinder uses the same continuation and stores its generated proposal
+  matrix, candidate factors and evaluated density prefix; the remaining
+  proposals do not need to be generated again. The last completed iterate
+  and best approximation remain visible during a partial update. The
+  evaluation-attempt API and persistent notebook use schema-7 journal
+  generations (`evaluation_advance`) with zero completed-update budget.
+- Opt-in NUTS continuation replaces the live recursion stack with a depth-first
+  stack of pending merges, phase-space endpoints, proposal weights, acceptance
+  sums, cursor and direction. It runs all merges and RNG decisions reached
+  after each leaf atomically. Fixed tuning and adaptive warmup support unit,
+  diagonal and dense metrics; ordinary Stan remains the reference. Single
+  chains use existing schema-4 partial commits. Collections commit all
+  members together using schema 6 and an ordered cursor vector. Finished
+  trajectories wait without additional model/RNG calls, and all chains
+  publish one completed transition together. The original complete-step
+  payloads remain unchanged. The ABI is still 22; rebuilt model binaries and
+  the optional evaluation entry point introduced with ADVI are required.
+- Native verification on Linux x86-64, Python 3.13.5, Clang 17 `-O2`, Stan
+  2.40.0 / Stan Math 5.4.0, existing ABI-22 bridge: **64 passed** (45.75 s,
+  warm compilation cache) in `test_wolfe_substeps.py`,
+  `test_pathfinder_substeps.py`, `test_nuts_substeps.py`,
+  `test_advi_mc_substeps.py`, and `test_adaptive_static_hmc_substeps.py`.
+  The new 26 tests cover six Wolfe configurations, dense/sparse Pathfinder
+  with and without rejected densities, six fixed-tuning NUTS configurations,
+  adaptive NUTS for all three metrics, different per-chain trajectory lengths,
+  synchronized warmup/posterior draws, retention, journal publication and
+  reopening, and a forced subprocess exit during a Wolfe commit. They compare
+  completed native checkpoint bytes, numerical outputs and (where traced)
+  native event arrays against the ordinary Stan path. An initial NUTS test
+  fixture used a list instead of the required service-selection string;
+  another test called the keyword-only journal result API positionally.
+  Both fixture errors were corrected before the successful combined run.
+- Local targeted non-native regression: **320 passed, 8 skipped** (40.43 s),
+  covering the bridge, journal, progress, notebook, trace, explicit state,
+  RNG/trajectory/state codecs, public interface and documentation tests.
+  Two additional focused synthetic multichain tests passed (1.84 s):
+  forced process termination before publishing the joint partial checkpoint,
+  cursor corruption detection, and a second-member failure after another
+  chain had advanced. Recovery preserves the last synchronized checkpoint
+  and reproduces the reference draws. Pinned Ruff 0.17.6 lint and formatting
+  pass. Notebook tests use the widget stub, not a live frontend.
+- Scope limitations: Newton and multipath Pathfinder do not support
+  evaluation-level continuation. Candidate factor construction and Gaussian
+  batch generation, individual model evaluations, initialization, sampler
+  step-size searches, NUTS merges between leaves and final result generation
+  remain atomic. Synchronization waits for the longest active trajectory in
+  a collection. Full native regression, GCC-optimized Stan, Windows/macOS,
+  pinned pybind11 3.1.0, and a live notebook frontend are not validated here.

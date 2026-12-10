@@ -35,6 +35,13 @@ class OptimizerState:
     position: np.ndarray
     gradient: np.ndarray
     parameter_names: tuple[str, ...]
+    evaluation_attempts: int = 0
+    search_number: int = 0
+    supports_evaluations: bool = False
+
+    @property
+    def update_in_flight(self):
+        return self.evaluation_attempts > 0
 
     @property
     def status(self):
@@ -58,7 +65,12 @@ class OptimizerState:
                 "termination_code": self.termination_code,
             },
             coords={"unconstrained_parameter": list(self.parameter_names)},
-            attrs={"status": self.status},
+            attrs={
+                "status": self.status,
+                "evaluation_attempts": self.evaluation_attempts,
+                "search_number": self.search_number,
+                "update_in_flight": self.update_in_flight,
+            },
         )
 
 
@@ -365,7 +377,16 @@ class OptimizerSession(_ExplicitSession):
             iteration, evaluations, code, lp, x, g = self._native.inspect()
             x.setflags(write=False)
             g.setflags(write=False)
-            return OptimizerState(iteration, evaluations, code, lp, x, g, self._names)
+            details = (
+                self._native.details() if self._metadata_value["settings"]["algorithm"] != 4 else []
+            )
+            supported = (
+                len(details) == 2 and getattr(self._native, "supports_evaluations", lambda: False)()
+            )
+            attempts, search = (int(details[0]), int(details[1])) if supported else (0, 0)
+            return OptimizerState(
+                iteration, evaluations, code, lp, x, g, self._names, attempts, search, supported
+            )
 
     def advance(self, n=1):
         """Perform up to n additional native steps; stop early on termination."""
@@ -374,6 +395,37 @@ class OptimizerSession(_ExplicitSession):
             self._require_open()
             self._native.step(n)
             return self.state
+
+    def _evaluation_state(self):
+        state = self.state
+        if not state.supports_evaluations:
+            raise ValueError("Line-search continuation requires a rebuilt BFGS or LBFGS model")
+        if state.termination_code:
+            raise ValueError("Optimizer has terminated")
+        return state
+
+    def advance_evaluations(self, n=1):
+        """Advance at most n Wolfe trial evaluations, stopping at one completed step."""
+        return self._advance_evaluations(n, None)
+
+    def advance_evaluations_traced(self, n=1, *, max_events=10000):
+        """Return the state and just the newly evaluated line-search trials."""
+        from ._evaluation_trace import _limit
+
+        return self._advance_evaluations(n, _limit(max_events))
+
+    def _advance_evaluations(self, n, limit):
+        from ._evaluation_trace import EvaluationTrace
+
+        n = _int(n, "n", 1)
+        with self._lock:
+            self._evaluation_state()
+            rows = self._native.evaluate_steps(n, 0 if limit is None else limit)
+            state = self.state
+            if limit is None:
+                return state
+            values, seen = rows
+            return state, EvaluationTrace(1, "advance", values, seen, limit)
 
     def iter_states(self, n, *, block_size=1):
         """Yield detached states after each completed block; stop on convergence."""

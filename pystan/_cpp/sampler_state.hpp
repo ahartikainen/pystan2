@@ -4,6 +4,7 @@
 #include "state_codec.hpp"
 #include "state_trace.hpp"
 #include "static_trajectory.hpp"
+#include "nuts_trajectory.hpp"
 #include "adaptation_state.hpp"
 #include "rng_state.hpp"
 #include <stan/services/util/create_rng.hpp>
@@ -68,7 +69,8 @@ template<class Sampler, int MetricKind, bool Adaptive, bool Static = false> clas
   Logger logger_;
   size_t iteration_ = 0;
   bool poisoned_ = false;
-  StaticTrajectory<Sampler, stan::mcmc::ps_point> flight_;
+  std::conditional_t<Static, StaticTrajectory<Sampler, stan::mcmc::ps_point>,
+      NutsTrajectory<Sampler, stan::mcmc::ps_point>> flight_;
   void require_valid() const {
     if (poisoned_) throw std::runtime_error("Sampler state failed during a transition");
   }
@@ -151,9 +153,7 @@ template<class Sampler, int MetricKind, bool Adaptive, bool Static = false> clas
     current_ = stan::mcmc::sample(point, lp, accept);
     restore_adaptation(d);
     ps_state::restore_rng(d, rng_);
-    if constexpr (Static) {
-      if (d.remaining) flight_.restore(d, sampler_, current_, n_);
-    }
+    if (d.remaining) flight_.restore(d, sampler_, current_, n_);
     d.done();
   }
  public:
@@ -203,23 +203,21 @@ template<class Sampler, int MetricKind, bool Adaptive, bool Static = false> clas
   }
   void step(size_t count) override {
     require_valid();
-    if constexpr (Static) {
-      if (!count || iteration_ == (std::numeric_limits<size_t>::max)())
-        throw std::invalid_argument("Invalid leapfrog step request");
-      try {
-        ps_state_trace::context(iteration_+1);
-        flight_.advance(sampler_, current_, logger_, rng_, count);
-      } catch (...) { poisoned_ = true; throw; }
-    } else {
-      throw std::runtime_error("Substeps require static HMC");
-    }
+    if (!count || iteration_ == (std::numeric_limits<size_t>::max)())
+      throw std::invalid_argument("Invalid leapfrog step request");
+    try {
+      ps_state_trace::context(iteration_+1);
+      flight_.advance(sampler_,current_,logger_,rng_,count);
+    } catch (...) { poisoned_=true; throw; }
   }
   void inspect(ps_state_info& info, double* x, double* g, size_t n) const override {
     require_valid();
     if (n != n_ || !x || !g) throw std::invalid_argument("Wrong sampler inspection shape");
     // Sampler-specific interpretation of the existing ABI-22 inspect fields.
     // Old models report code 0; code 1 advertises static trajectory continuation.
-    info = {iteration_, flight_.cursor(), Static ? 1 : 0, current_.log_prob()};
+    int code=1;
+    if constexpr (!Static) code=flight_.ready()?3:2;
+    info = {iteration_, flight_.cursor(), code, current_.log_prob()};
     std::copy_n(current_.cont_params().data(), n_, x);
     std::fill_n(g, n_, std::numeric_limits<double>::quiet_NaN());
   }
@@ -239,7 +237,7 @@ template<class Sampler, int MetricKind, bool Adaptive, bool Static = false> clas
     settings(e);
     e.u64(iteration_); e.real(current_.log_prob()); e.real(current_.accept_stat());
     e.vector(current_.cont_params()); save_adaptation(e); ps_state::save_rng(e, rng_);
-    if constexpr (Static) flight_.save(e, sampler_);
+    flight_.save(e, sampler_);
     return std::move(e.bytes);
   }
   void draw(uint32_t phase, double* out, size_t rows, size_t cols, size_t stride) override {
@@ -256,13 +254,10 @@ template<class Sampler, int MetricKind, bool Adaptive, bool Static = false> clas
     try {
       for (size_t i = 0; i < rows; ++i) {
         ps_state_trace::context(iteration_+1);
-        if constexpr (Static) {
-          if (flight_.active()) {
-            current_ = flight_.finish(sampler_, current_, logger_, rng_);
-            if constexpr (Adaptive)
-              StaticStateAccess<Sampler>::template adapt_after_transition<MetricKind>(sampler_, current_, logger_);
-          }
-          else current_ = sampler_.transition(current_, logger_);
+        if (flight_.active()) {
+          current_ = flight_.finish(sampler_, current_, logger_, rng_);
+          if constexpr (Adaptive)
+            StaticStateAccess<Sampler>::template adapt_after_transition<MetricKind, Static>(sampler_, current_, logger_);
         } else current_ = sampler_.transition(current_, logger_);
         // Include generated quantities in the same RNG stream as Stan's service.
         mcmc.write_sample_params(rng_, current_, sampler_, model_);

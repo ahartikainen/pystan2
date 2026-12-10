@@ -187,7 +187,7 @@ class CheckpointNotebookInference:
             else _int(evaluation_block_size, "evaluation_block_size", 1),
             min=0,
             max=2**31 - 1,
-            description="MC block",
+            description="Evaluation block",
         )
         self.checkpoint_field = widgets.Text(value="", description="Export path")
         self.start_button = widgets.Button(

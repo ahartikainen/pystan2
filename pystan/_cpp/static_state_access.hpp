@@ -19,13 +19,13 @@ template<class Base> struct StaticStateAccess : Base {
   // Mirror the post-transition tail of Stan 2.40's adapt_*_static_hmc.
   // Ordinary transitions still use the upstream implementation independently.
   // Run only after acceptance, before generated quantities, and only once.
-  template<int MetricKind, class Sample, class Logger>
+  template<int MetricKind, bool Static = true, class Sample, class Logger>
   static void adapt_after_transition(Base& s, const Sample& sample, Logger& logger) {
     if (!s.adapting()) return;
     auto& adaptation = s.get_stepsize_adaptation();
     auto& nominal = s.*&StaticStateAccess::nom_epsilon_;
     adaptation.learn_stepsize(nominal, sample.accept_stat());
-    (s.*&StaticStateAccess::update_L_)();
+    if constexpr (Static) (s.*&StaticStateAccess::update_L_)();
     if constexpr (MetricKind != 1) {
       bool update;
       if constexpr (MetricKind == 0)
@@ -34,7 +34,7 @@ template<class Base> struct StaticStateAccess : Base {
         update = s.get_covar_adaptation().learn_covariance(s.z().inv_e_metric_, s.z().q);
       if (update) {
         s.init_stepsize(logger);
-        (s.*&StaticStateAccess::update_L_)();
+        if constexpr (Static) (s.*&StaticStateAccess::update_L_)();
         adaptation.set_mu(std::log(10 * nominal));
         adaptation.restart();
       }

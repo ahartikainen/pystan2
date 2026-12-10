@@ -248,6 +248,58 @@ class SamplerCollection(_SamplerBlocks):
     def checkpoint(self, path, *, overwrite=False):
         return self.save(path, overwrite=overwrite)
 
+    def _leapfrog_state(self):
+        with self._lock:
+            self._require_open()
+            return tuple(s._leapfrog_state() for s in self._sessions)
+
+    def advance_leapfrogs(self, n=1):
+        """Advance each unfinished chain by at most n leapfrogs of its next draw.
+
+        Ready chains wait at their trajectory boundary. No draws are published
+        until the collection's next synchronized warmup or sampling operation.
+        """
+        return self._advance_leapfrogs(n, None)
+
+    def advance_leapfrogs_traced(self, n=1, *, max_events=10000):
+        from ._evaluation_trace import _limit
+
+        return self._advance_leapfrogs(n, _limit(max_events))
+
+    def _advance_leapfrogs(self, n, limit):
+        n = _int(n, "n", 1)
+        with self._lock:
+            before = self._leapfrog_state()  # Validate all members before mutation.
+            if limit is not None and not all(
+                s._native.supports_trace(False) for s in self._sessions
+            ):
+                raise RuntimeError("Model binary lacks explicit sampler tracing; rebuild it")
+
+            def run(session):
+                if limit is None:
+                    return session.advance_leapfrogs(n)
+                return session.advance_leapfrogs_traced(n, max_events=limit)
+
+            try:
+                if self.parallel_chains == 1:
+                    results = tuple(map(run, self._sessions))
+                else:
+                    with ThreadPoolExecutor(max_workers=self.parallel_chains) as pool:
+                        results = tuple(pool.map(run, self._sessions))
+                if limit is None:
+                    states, traces = results, None
+                else:
+                    states, traces = tuple(s for s, _ in results), tuple(t for _, t in results)
+                if any(
+                    a.iteration != b.iteration or not a.trajectory_in_flight
+                    for a, b in zip(states, before, strict=True)
+                ):
+                    raise RuntimeError("Incomplete collection leapfrog block")
+                return states if traces is None else (states, traces)
+            except BaseException:
+                self._failed = True
+                raise
+
     def warmup(self, n=None, *, coords=None, dims=None, draws_path=None):
         """Advance each chain by n warmup transitions (or all remaining)."""
         return self._warmup(n, coords=coords, dims=dims, draws_path=draws_path)

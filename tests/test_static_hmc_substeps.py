@@ -69,10 +69,10 @@ def test_ready_trajectory_is_idempotent(fake_model):
 
 
 @pytest.mark.parametrize("kw", [{}, {"algorithm": "nuts", "num_warmup": 5}])
-def test_wrong_algorithms_do_not_mutate(fake_model, kw):
+def test_old_nuts_models_do_not_mutate(fake_model, kw):
     with fake_model.sampler(seed=1, **kw) as session:
         before = session._native.checkpoint()
-        with pytest.raises(ValueError, match="requires static HMC"):
+        with pytest.raises(RuntimeError, match="rebuild"):
             session.advance_leapfrogs()
         assert session._native.checkpoint() == before
 
@@ -266,13 +266,14 @@ with model.resume_run(sys.argv[2]) as run:
         assert read_checkpoint(run.checkpoint_path)[1] == end
 
 
-def test_invalid_journal_mode(fake_model, tmp_path):
-    with fake_model.checkpoint_run(tmp_path / "run", **_OPTIONS, chains=1) as run:
-        with pytest.raises(ValueError, match="single static HMC"):
+def test_old_collection_mode_does_not_mutate(fake_model, tmp_path):
+    with fake_model.checkpoint_run(tmp_path / "run", algorithm="nuts", chains=2) as run:
+        with pytest.raises(RuntimeError, match="rebuild"):
             run.advance(1, leapfrog_block_size=1)
-        with pytest.raises(ValueError, match="single static HMC"):
+        with pytest.raises(RuntimeError, match="rebuild"):
             run.advance_leapfrogs(1)
         assert run.status.committed_blocks == 0
+        assert all(state.iteration == 0 for state in run.state)
 
 
 def test_notebook_reopens_partial_trajectory(fake_model, widget_stub, tmp_path):
@@ -385,3 +386,80 @@ def test_adaptive_partial_journal_transport(fake_model, tmp_path):
             run.fit().draws(inc_warmup=True), np.concatenate([warm.draws(), posterior.draws()])
         )
         run.verify()
+
+
+def test_multichain_partial_process_exit_and_cursor(fake_model, tmp_path):
+    from pystan._sampler_collection import _pack
+
+    options = dict(_OPTIONS, chains=2, parallel_chains=2, stepsize=[0.1, 0.4])
+    with fake_model.samplers(**options) as baseline:
+        expected = baseline.advance(3)
+        final = _pack(baseline._sessions)
+    path = tmp_path / "run"
+    with fake_model.checkpoint_run(path, **options) as run:
+        run.advance(1)
+        first = run.advance_leapfrogs(2)
+        assert [s.trajectory_ready for s in first] == [False, True]
+        saved = read_checkpoint(run.checkpoint_path)[1]
+        assert run.state_at(2)[1].trajectory_ready
+    script = """
+import os, sys
+from pystan import StanModel, _native, _checkpoint_run
+model = object.__new__(StanModel)
+model.model_code = model.model_name = 'fixture'
+model._library = _native.Library(sys.argv[1])
+with model.resume_run(sys.argv[2]) as run:
+    write = _checkpoint_run._write_file
+    def fail(path, data):
+        if path.name == 'commit.json': os._exit(79)
+        write(path, data)
+    _checkpoint_run._write_file = fail
+    run.advance_leapfrogs(1)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, fake_model._library.path, str(path)],
+        cwd=Path(__file__).resolve().parents[1],
+        check=False,
+    )
+    assert result.returncode == 79
+    with fake_model.resume_run(path) as run:
+        assert read_checkpoint(run.checkpoint_path)[1] == saved
+        assert [s.leapfrogs_completed for s in run.state] == [2, 2]
+        run.advance(2, leapfrog_block_size=1)
+        np.testing.assert_array_equal(run.fit().draws(), expected.draws())
+        assert read_checkpoint(run.checkpoint_path)[1] == final
+        run.verify()
+        run.advance_leapfrogs(1)
+        record = path / f"{run.status.committed_blocks:012d}" / "commit.json"
+    value = json.loads(record.read_text())
+    value.pop("sha256")
+    value["leapfrog_cursors"][0] += 1
+    value["sha256"] = digest(canonical_json(value))
+    record.write_bytes(canonical_json(value))
+    with pytest.raises(ValueError, match="cursor does not match"):
+        fake_model.resume_run(path)
+
+
+def test_multichain_failed_member_rolls_back(fake_model, tmp_path, monkeypatch):
+    from pystan._sampler_collection import _pack
+
+    options = dict(_OPTIONS, chains=2, parallel_chains=1, stepsize=[0.1, 0.4])
+    with fake_model.samplers(**options) as baseline:
+        expected = baseline.advance(2)
+        final = _pack(baseline._sessions)
+    with fake_model.checkpoint_run(tmp_path / "run", **options) as run:
+        run.advance_leapfrogs(1)
+        saved = read_checkpoint(run.checkpoint_path)[1]
+
+        def fail(_):
+            raise RuntimeError("failed second member")
+
+        monkeypatch.setattr(run._session._sessions[1], "advance_leapfrogs", fail)
+        with pytest.raises(RuntimeError, match="failed second member"):
+            run.advance_leapfrogs(1)
+        assert run.status.lifecycle == "failed"
+        assert [s.leapfrogs_completed for s in run.recover()] == [1, 1]
+        assert read_checkpoint(run.checkpoint_path)[1] == saved
+        run.advance(2, leapfrog_block_size=2)
+        np.testing.assert_array_equal(run.fit().draws(), expected.draws())
+        assert read_checkpoint(run.checkpoint_path)[1] == final

@@ -59,8 +59,37 @@ _TRACE_SCHEMA_RUN = 2
 _EVALUATION_SCHEMA_RUN = 3
 _LEAPFROG_SCHEMA_RUN = 4
 _MC_SCHEMA_RUN = 5
+_MULTI_LEAPFROG_SCHEMA_RUN = 6
+_SEARCH_SCHEMA_RUN = 7
 _LEAPFROG_PHASES = {"leapfrog", "warmup_leapfrog"}
 _MC_PHASES = {"mc_advance", "mc_adapt"}
+_SEARCH_PHASE = "evaluation_advance"
+_SEARCH_KINDS = {"optimizer", "pathfinder"}
+_PARTIAL_PHASES = _LEAPFROG_PHASES | _MC_PHASES | {_SEARCH_PHASE}
+
+
+def _ready(snapshot):
+    return all(s.trajectory_ready for s in _states(snapshot))
+
+
+def _leapfrog_cursors(snapshot):
+    return [s.leapfrogs_completed for s in _states(snapshot)]
+
+
+def _valid_cursors(cursors, previous):
+    return (
+        isinstance(cursors, list)
+        and 1 <= len(cursors) <= 1024
+        and all(type(c) is int and 0 < c <= 2**31 - 1 for c in cursors)
+        and (
+            previous is None
+            or (
+                len(cursors) == len(previous)
+                and all(a >= b for a, b in zip(cursors, previous, strict=True))
+                and cursors != previous
+            )
+        )
+    )
 
 
 @dataclass(frozen=True)
@@ -242,8 +271,14 @@ def _records(root):
             extra.add("mc_cursor")
             if "evaluation_sha256" in record:
                 extra.add("evaluation_sha256")
-        if schema == _LEAPFROG_SCHEMA_RUN:
-            extra.add("leapfrog_cursor")
+        if schema in {_LEAPFROG_SCHEMA_RUN, _MULTI_LEAPFROG_SCHEMA_RUN, _SEARCH_SCHEMA_RUN}:
+            extra.add(
+                {
+                    _LEAPFROG_SCHEMA_RUN: "leapfrog_cursor",
+                    _MULTI_LEAPFROG_SCHEMA_RUN: "leapfrog_cursors",
+                    _SEARCH_SCHEMA_RUN: "evaluation_cursor",
+                }[schema]
+            )
             if "evaluation_sha256" in record:
                 extra.add("evaluation_sha256")
         if (
@@ -268,6 +303,8 @@ def _records(root):
                 _EVALUATION_SCHEMA_RUN,
                 _LEAPFROG_SCHEMA_RUN,
                 _MC_SCHEMA_RUN,
+                _MULTI_LEAPFROG_SCHEMA_RUN,
+                _SEARCH_SCHEMA_RUN,
             }
             or record["index"] != i
             or record["kind"] not in _KINDS
@@ -280,14 +317,23 @@ def _records(root):
         sampling = record["kind"] in _SAMPLERS
         if i == 0:
             valid = (
-                schema not in {_LEAPFROG_SCHEMA_RUN, _MC_SCHEMA_RUN}
+                schema
+                not in {
+                    _LEAPFROG_SCHEMA_RUN,
+                    _MC_SCHEMA_RUN,
+                    _MULTI_LEAPFROG_SCHEMA_RUN,
+                    _SEARCH_SCHEMA_RUN,
+                }
                 and record["phase"] == "initial"
                 and not any(record[k] for k in ("budget", "start", "rows"))
             )
-        elif schema == _LEAPFROG_SCHEMA_RUN:
+        elif schema in {_LEAPFROG_SCHEMA_RUN, _MULTI_LEAPFROG_SCHEMA_RUN}:
             previous = records[-1]
+            multi = schema == _MULTI_LEAPFROG_SCHEMA_RUN
             valid = (
-                record["kind"] == records[0]["kind"] == "sampler"
+                record["kind"]
+                == records[0]["kind"]
+                == ("sampler_collection" if multi else "sampler")
                 and record["phase"] in _LEAPFROG_PHASES
                 and record["budget"] == record["rows"] == 0
                 and record["start"] == previous["start"] + previous["rows"]
@@ -296,9 +342,24 @@ def _records(root):
                     previous["phase"] not in _LEAPFROG_PHASES
                     or previous["phase"] == record["phase"]
                 )
-                and type(record["leapfrog_cursor"]) is int
-                and 0 < record["leapfrog_cursor"] <= 2**31 - 1
-                and record["leapfrog_cursor"] > previous.get("leapfrog_cursor", 0)
+                and (
+                    _valid_cursors(record["leapfrog_cursors"], previous.get("leapfrog_cursors"))
+                    if multi
+                    else _valid_cursors(
+                        [record["leapfrog_cursor"]],
+                        [previous["leapfrog_cursor"]] if "leapfrog_cursor" in previous else None,
+                    )
+                )
+            )
+        elif schema == _SEARCH_SCHEMA_RUN:
+            previous = records[-1]
+            valid = (
+                record["kind"] == records[0]["kind"]
+                and record["kind"] in _SEARCH_KINDS
+                and record["phase"] == _SEARCH_PHASE
+                and record["budget"] == record["rows"] == record["start"] == 0
+                and type(record["evaluation_cursor"]) is int
+                and previous.get("evaluation_cursor", 0) < record["evaluation_cursor"] < 2**53
             )
         elif schema == _MC_SCHEMA_RUN:
             previous = records[-1]
@@ -326,6 +387,7 @@ def _records(root):
                     or record["phase"]
                     == ("warmup" if records[-1]["phase"] == "warmup_leapfrog" else "posterior")
                 )
+                and (records[-1]["phase"] != _SEARCH_PHASE or record["phase"] == "advance")
                 and not (record["phase"] == "adapt" and record["kind"] != "variational")
                 and not (record["phase"] == "adapt" and records[-1]["phase"] == "advance")
                 and (
@@ -450,10 +512,11 @@ class CheckpointRun:
                 if any(s.iteration != total or s.warmup_completed != warmup for s in states):
                     raise ValueError("Checkpoint run draw count does not match native state")
                 if record["phase"] in _LEAPFROG_PHASES:
-                    if (
-                        len(states) != 1
-                        or state.leapfrogs_completed != record["leapfrog_cursor"]
-                        or state.adapting != (record["phase"] == "warmup_leapfrog")
+                    expected = record.get("leapfrog_cursors", [record.get("leapfrog_cursor")])
+                    if _leapfrog_cursors(state) != expected or any(
+                        not s.trajectory_in_flight
+                        or s.adapting != (record["phase"] == "warmup_leapfrog")
+                        for s in states
                     ):
                         raise ValueError(
                             "Checkpoint run leapfrog cursor does not match native state"
@@ -479,6 +542,17 @@ class CheckpointRun:
                         )
                 elif state.update_in_flight:
                     raise ValueError("Unexpected in-flight ADVI checkpoint")
+            elif self._kind in _SEARCH_KINDS:
+                if record["phase"] == _SEARCH_PHASE:
+                    if (
+                        not state.update_in_flight
+                        or state.evaluation_attempts != record["evaluation_cursor"]
+                        or state.iteration
+                        != sum(r["budget"] for r in self._records if r["phase"] == "advance")
+                    ):
+                        raise ValueError("Checkpoint run search cursor does not match native state")
+                elif state.update_in_flight:
+                    raise ValueError("Unexpected in-flight search checkpoint")
         except BaseException:
             session.close()
             raise
@@ -521,17 +595,27 @@ class CheckpointRun:
                 if rows != budget or any(s.iteration != record["start"] + rows for s in states):
                     raise RuntimeError("Incomplete checkpoint run sampler block")
                 if phase in _LEAPFROG_PHASES:
+                    cursors = _leapfrog_cursors(snapshot)
+                    prior = previous.get(
+                        "leapfrog_cursors",
+                        [previous["leapfrog_cursor"]] if "leapfrog_cursor" in previous else None,
+                    )
                     if (
-                        self.kind != "sampler"
-                        or rows
+                        rows
                         or budget
-                        or snapshot.adapting != (phase == "warmup_leapfrog")
-                        or not snapshot.trajectory_in_flight
-                        or snapshot.leapfrogs_completed <= previous.get("leapfrog_cursor", 0)
+                        or any(
+                            s.adapting != (phase == "warmup_leapfrog") or not s.trajectory_in_flight
+                            for s in states
+                        )
+                        or not _valid_cursors(cursors, prior)
                     ):
                         raise RuntimeError("Invalid checkpoint run leapfrog block")
-                    record["schema"] = _LEAPFROG_SCHEMA_RUN
-                    record["leapfrog_cursor"] = snapshot.leapfrogs_completed
+                    if self.kind == "sampler_collection":
+                        record["schema"] = _MULTI_LEAPFROG_SCHEMA_RUN
+                        record["leapfrog_cursors"] = cursors
+                    else:
+                        record["schema"] = _LEAPFROG_SCHEMA_RUN
+                        record["leapfrog_cursor"] = cursors[0]
                 elif any(s.trajectory_in_flight for s in states):
                     raise RuntimeError("Incomplete checkpoint run sampler transition")
                 traces = ()
@@ -552,9 +636,22 @@ class CheckpointRun:
                 record["schema"] = _MC_SCHEMA_RUN
                 record["mc_cursor"] = snapshot.evaluation_attempts
                 traces = ()  # No completed-update observation has occurred.
+            elif phase == _SEARCH_PHASE:
+                if (
+                    self.kind not in _SEARCH_KINDS
+                    or budget
+                    or rows
+                    or not snapshot.update_in_flight
+                    or snapshot.evaluation_attempts <= previous.get("evaluation_cursor", 0)
+                    or snapshot.iteration != self._snapshot.iteration
+                ):
+                    raise RuntimeError("Invalid checkpoint run search block")
+                record["schema"] = _SEARCH_SCHEMA_RUN
+                record["evaluation_cursor"] = snapshot.evaluation_attempts
+                traces = ()
             else:
-                if self.kind == "variational" and snapshot.update_in_flight:
-                    raise RuntimeError("Incomplete checkpoint run ADVI update")
+                if self.kind in _SEARCH_KINDS | {"variational"} and snapshot.update_in_flight:
+                    raise RuntimeError("Incomplete checkpoint run algorithm update")
                 resolution = "step" if observations is not None else "block"
                 if observations is None:
                     observations = {}
@@ -572,7 +669,7 @@ class CheckpointRun:
                 } or len({t.task_id for t in evaluations}) != len(evaluations):
                     raise RuntimeError("Incomplete native evaluation tasks")
                 _write_evaluations(stage / "evaluations.json", evaluations)
-                if phase not in _LEAPFROG_PHASES and phase not in _MC_PHASES:
+                if phase not in _PARTIAL_PHASES:
                     record["schema"] = _EVALUATION_SCHEMA_RUN
                 record["evaluation_sha256"] = _hash_file(stage / "evaluations.json")
             record["sha256"] = _checkpoint.digest(_checkpoint.canonical_json(record))
@@ -725,19 +822,21 @@ class CheckpointRun:
                     )
                     if snapshot.update_in_flight:
                         count = 0
-                        record_phase = "mc_" + phase
+                        record_phase = (
+                            "mc_" + phase if self.kind == "variational" else _SEARCH_PHASE
+                        )
                         evaluations = tuple(replace(t, phase=record_phase) for t in evaluations)
                     elif trace_steps:
                         observations = {}
                         _observe(self.kind, snapshot, observations)
-                elif leapfrog_block_size is not None and not self._snapshot.trajectory_ready:
+                elif leapfrog_block_size is not None and not _ready(self._snapshot):
                     if native_trace_limit is None:
                         self._session.advance_leapfrogs(leapfrog_block_size)
                     else:
                         _, trace = self._session.advance_leapfrogs_traced(
                             leapfrog_block_size, max_events=native_trace_limit
                         )
-                        evaluations = (trace,)
+                        evaluations = trace if isinstance(trace, tuple) else (trace,)
                     count = 0  # In-flight generations do not consume the draw budget.
                     record_phase = "warmup_leapfrog" if phase == "warmup" else "leapfrog"
                 elif native_trace_limit is not None:
@@ -782,7 +881,7 @@ class CheckpointRun:
                                 record, fit.chain_ids, fit._layout.diagnostics, fit.draws()
                             )
                         status = self.status
-                        if record_phase in _LEAPFROG_PHASES or record_phase in _MC_PHASES:
+                        if record_phase in _PARTIAL_PHASES:
                             status = replace(status, phase=record_phase)
                         event = _event(self.kind, status, self._snapshot, traces)
                         if evaluations:
@@ -828,10 +927,10 @@ class CheckpointRun:
         trace_steps records each completed non-sampler step within the block.
         native_trace_limit records up to that many internal events per task and
         block (with an exact emitted-event count even when truncated).
-        leapfrog_block_size opts a single-chain static HMC run
+        leapfrog_block_size opts a NUTS or static HMC sampler or collection
         into durable substeps. Every completed draw is then committed separately
         (block_size does not apply); partial generations consume no draw budget.
-        evaluation_block_size opts ADVI into Monte Carlo attempt checkpoints.
+        evaluation_block_size opts ADVI, BFGS/LBFGS or single-path Pathfinder into evaluation-attempt checkpoints.
         It applies to both deferred eta adaptation and main ascent, and partial
         generations do not consume the completed-update budget.
         """
@@ -850,14 +949,20 @@ class CheckpointRun:
             n = self._budget_for(n, phase)
             if leapfrog_block_size is not None:
                 leapfrog_block_size = _int(leapfrog_block_size, "leapfrog_block_size", 1)
-                if phase not in {"advance", "warmup"} or self.kind != "sampler":
-                    raise ValueError("Leapfrog blocks require a single static HMC sampler")
+                if phase not in {"advance", "warmup"} or self.kind not in _SAMPLERS:
+                    raise ValueError("Leapfrog blocks require an explicit sampler")
                 self._session._leapfrog_state()
             if evaluation_block_size is not None:
                 evaluation_block_size = _int(evaluation_block_size, "evaluation_block_size", 1)
-                if self.kind != "variational" or phase not in {"advance", "adapt"}:
-                    raise ValueError("Evaluation blocks require an ADVI session")
-                self._session._evaluation_state()
+                if self.kind not in _SEARCH_KINDS | {"variational"} or phase not in {
+                    "advance",
+                    "adapt",
+                }:
+                    raise ValueError(
+                        "Evaluation blocks require an explicit optimizer, Pathfinder or ADVI session"
+                    )
+                if not self._terminal(phase):
+                    self._session._evaluation_state()
             self._stop.clear()
             self._phase, self._requested, self._budget = phase, n, 0
             future = Future()
@@ -925,7 +1030,7 @@ class CheckpointRun:
         return snapshot, (trace,)
 
     def advance_evaluations(self, n=1, *, native_trace_limit=None):
-        """Commit at most n ADVI attempts, stopping at one completed update.
+        """Commit at most n evaluation attempts, stopping at one completed update.
 
         A partial generation consumes no update budget. A completed update
         publishes its regular diagnostics. No background job callback is sent.
@@ -935,14 +1040,20 @@ class CheckpointRun:
             native_trace_limit = _limit(native_trace_limit)
         with self._lock:
             self._require_idle()
-            if self.kind != "variational":
-                raise ValueError("Evaluation blocks require an ADVI session")
+            if self.kind not in _SEARCH_KINDS | {"variational"}:
+                raise ValueError(
+                    "Evaluation blocks require an explicit optimizer, Pathfinder or ADVI session"
+                )
             before = self._session._evaluation_state()
-            phase = "adapt" if before.adapting else "advance"
+            phase = "adapt" if self.kind == "variational" and before.adapting else "advance"
             try:
                 after, evaluations = self._evaluate_block(n, native_trace_limit)
                 count = int(not after.update_in_flight)
-                record_phase = phase if count else "mc_" + phase
+                record_phase = (
+                    phase
+                    if count
+                    else ("mc_" + phase if self.kind == "variational" else _SEARCH_PHASE)
+                )
                 evaluations = tuple(replace(t, phase=record_phase) for t in evaluations)
                 self._phase, self._requested, self._budget = phase, 1, 0
                 self._commit(record_phase, count, None, evaluations=evaluations)
@@ -952,7 +1063,7 @@ class CheckpointRun:
             return self.state
 
     def advance_leapfrogs(self, n=1, *, native_trace_limit=None):
-        """Commit a partial static HMC trajectory, without committing any draws.
+        """Commit partial HMC/NUTS trajectories, without committing any draws.
 
         Use warmup(1) or advance(1) to finish the trajectory and publish the next draw, or
         use advance(..., leapfrog_block_size=k) to automate partial commits.
@@ -963,10 +1074,10 @@ class CheckpointRun:
             native_trace_limit = _limit(native_trace_limit)
         with self._lock:
             self._require_idle()
-            if self.kind != "sampler":
-                raise ValueError("Leapfrog blocks require a single static HMC sampler")
+            if self.kind not in _SAMPLERS:
+                raise ValueError("Leapfrog blocks require an explicit sampler")
             before = self._session._leapfrog_state()
-            if before.trajectory_ready:
+            if _ready(before):
                 return self.state
             try:
                 evaluations = ()
@@ -976,8 +1087,8 @@ class CheckpointRun:
                     _, trace = self._session.advance_leapfrogs_traced(
                         n, max_events=native_trace_limit
                     )
-                    evaluations = (trace,)
-                phase = "warmup_leapfrog" if before.adapting else "leapfrog"
+                    evaluations = trace if isinstance(trace, tuple) else (trace,)
+                phase = "warmup_leapfrog" if _states(before)[0].adapting else "leapfrog"
                 self._phase, self._requested, self._budget = phase, 0, 0
                 self._commit(phase, 0, None, evaluations=evaluations)
             except BaseException:
@@ -1263,7 +1374,7 @@ class CheckpointRun:
             folder = _folder(self.directory, generation)
             if record.get("trace_sha256"):
                 return _read_traces(folder / "diagnostics.json", record)
-            if record["phase"] in _MC_PHASES:
+            if record["phase"] in _PARTIAL_PHASES:
                 return ()
             if self.kind not in _SAMPLERS:
                 if self._closed or _is_retired(folder, record):

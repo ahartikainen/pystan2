@@ -98,7 +98,7 @@ def _native_settings(settings):
 
 @dataclass(frozen=True, eq=False)
 class SamplerState:
-    """Last completed transition, plus an optional in-flight static HMC cursor."""
+    """Last completed transition, plus an optional in-flight leapfrog cursor."""
 
     iteration: int
     lp: float
@@ -113,8 +113,9 @@ class SamplerState:
     algorithm: str = "nuts"
     integration_time: float | None = None
     leapfrog_steps: int | None = None
-    # None means the compiled model does not expose resumable static HMC.
+    # None means the compiled model does not expose leapfrog continuation.
     leapfrogs_completed: int | None = None
+    nuts_ready: bool = False
 
     @property
     def trajectory_in_flight(self):
@@ -124,7 +125,11 @@ class SamplerState:
     @property
     def trajectory_ready(self):
         """All leapfrogs are complete; acceptance and draw publication are pending."""
-        return self.trajectory_in_flight and self.leapfrogs_completed == self.leapfrog_steps
+        return self.trajectory_in_flight and (
+            self.nuts_ready
+            if self.algorithm == "nuts"
+            else self.leapfrogs_completed == self.leapfrog_steps
+        )
 
     @property
     def warmup_completed(self):
@@ -174,6 +179,11 @@ class SamplerState:
                         ),
                     }
                     if self.algorithm == "static"
+                    else {
+                        "leapfrogs_completed": self.leapfrogs_completed,
+                        "trajectory_ready": self.trajectory_ready,
+                    }
+                    if self.leapfrogs_completed is not None
                     else {}
                 ),
             },
@@ -427,6 +437,12 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
                 if not 0 <= evaluations <= steps:
                     raise RuntimeError("Wrong native static HMC trajectory cursor")
                 cursor = evaluations
+            if not static and code in (2, 3):
+                if not 0 <= evaluations < (1 << settings["max_depth"]) or (
+                    code == 3 and not evaluations
+                ):
+                    raise RuntimeError("Wrong native NUTS trajectory cursor")
+                cursor = evaluations
             values.setflags(write=False)
             return SamplerState(
                 iteration,
@@ -443,20 +459,20 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
                 settings.get("int_time"),
                 steps,
                 cursor,
+                not static and code == 3,
             )
 
     def _leapfrog_state(self):
         state = self.state
-        if state.algorithm != "static":
-            raise ValueError("Leapfrog stepping requires static HMC")
         if state.leapfrogs_completed is None:
-            raise RuntimeError("Model binary lacks resumable static HMC; rebuild it")
+            raise RuntimeError("Model binary lacks leapfrog continuation; rebuild it")
         return state
 
     def advance_leapfrogs(self, n=1):
-        """Advance at most n full leapfrogs of one static HMC transition.
+        """Advance at most n full leapfrogs of one NUTS or static HMC transition.
 
-        Never executes the Metropolis decision or emits a draw. ``state.position``
+        Never emits a draw. NUTS subtree merges and proposal selection are
+        processed as part of the leaf boundary; static HMC acceptance is deferred. ``state.position``
         remains the last completed transition's position. Once the trajectory is
         ready, further calls are no-ops; ``warmup(1)`` or ``advance(1)``
         commits the transition and any pending adaptation.
@@ -479,7 +495,15 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
             if trace_limit is not None and not self._native.supports_trace(False):
                 raise RuntimeError("Model binary lacks explicit state tracing; rebuild it")
             phase = "warmup_leapfrog" if before.adapting else "leapfrog"
-            count = min(n, before.leapfrog_steps - before.leapfrogs_completed)
+            count = (
+                0
+                if before.trajectory_ready
+                else (
+                    min(n, before.leapfrog_steps - before.leapfrogs_completed)
+                    if before.algorithm == "static"
+                    else n
+                )
+            )
             if not count:
                 if trace_limit is None:
                     return before
@@ -498,11 +522,13 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
                     values, seen = self._native.step_trace(count, trace_limit)
                     trace = EvaluationTrace(before.chain_id, phase, values, seen, trace_limit)
                 after = self._leapfrog_state()
+                progressed = after.leapfrogs_completed - before.leapfrogs_completed
                 if (
                     after.iteration != before.iteration
-                    or after.leapfrogs_completed != before.leapfrogs_completed + count
+                    or not 0 < progressed <= count
+                    or (progressed != count and not after.trajectory_ready)
                 ):
-                    raise RuntimeError("Incomplete native static HMC leapfrog block")
+                    raise RuntimeError("Incomplete native leapfrog block")
                 return after if trace is None else (after, trace)
             except BaseException:
                 self._failed = True

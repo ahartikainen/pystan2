@@ -5,6 +5,8 @@
 #include "state_trace.hpp"
 #include "trace_hooks.hpp"
 #include "state_codec.hpp"
+#include "wolfe_state.hpp"
+#include <optional>
 #include <stan/optimization/bfgs.hpp>
 #include <algorithm>
 #include <cmath>
@@ -81,7 +83,7 @@ inline bool valid_code(int32_t code) {
 
 // Own the model adaptor and minimizer, without using the service loop (whose
 // maxIts is fixed and whose output may draw generated-quantity random numbers).
-// Checkpoint only at completed steps, not inside a line search.
+// Ordinary steps remain upstream; opt-in WolfeState owns unfinished trials.
 template<class Update, bool Jacobian>
 class Optimizer final : public AlgorithmState,
     private BFGSMinimizer<ModelAdaptor<Model, Jacobian>, Update> {
@@ -91,6 +93,7 @@ class Optimizer final : public AlgorithmState,
   int code_ = TERM_SUCCESS;
   bool poisoned_ = false;
   size_t history_size_;
+  std::optional<WolfeState> flight_;
   // ModelAdaptor holds this pointer. No formatted logging is required here.
   // Use nullptr rather than a stream whose buffer can grow over a long run.
   void require_valid() const {
@@ -127,11 +130,58 @@ class Optimizer final : public AlgorithmState,
     d.vector(this->_xk_1, previous); d.vector(this->_gk_1, previous);
     d.vector(this->_pk_1, previous);
     this->_qn.restore(d, n_, this->_itNum);
+    if (d.remaining) {
+      if (code_ != TERM_SUCCESS) throw std::invalid_argument("Terminal optimizer has a Wolfe flight");
+      flight_.emplace(); flight_->restore(d, n_, this->_ls_opts);
+      if (flight_->attempts >= evaluations || (this->_itNum == 0 && flight_->reset != 1))
+        throw std::invalid_argument("Invalid Wolfe evaluation count");
+    }
     d.done();
     // _note is reset on the next step. The adaptor scratch vectors are
     // overwritten by the next density evaluation; they are not algorithm state.
     this->_note.clear();
   }
+  void start_search(int reset) {
+    auto& f = *flight_;
+    Eigen::VectorXd direction = this->_pk;
+    if (reset) direction.noalias() = -this->_gk;
+    double alpha;
+    if (this->_itNum && reset != 2)
+      alpha = std::min(1.0, 1.01 * CubicInterp(this->_gk_1.dot(this->_pk_1),
+          this->_alphak_1, this->_fk - this->_fk_1, this->_gk.dot(this->_pk_1),
+          this->_ls_opts.minAlpha, 1.0));
+    else alpha = this->_ls_opts.alpha0;
+    f.start(reset, alpha, direction, this->_fk, this->_gk, this->_ls_opts);
+    f.prepare(this->_ls_opts);
+  }
+  void complete_search() {
+    auto& f = *flight_;
+    ++this->_itNum;
+    this->_alpha0=f.guess; this->_alpha=f.alpha;
+    this->_pk=std::move(f.direction); this->_xk_1=std::move(f.trial_x);
+    this->_gk_1=std::move(f.trial_g); this->_fk_1=f.trial_f;
+    int reset=f.reset;
+    if (f.phase==WolfeState::failed) { code_=TERM_LSFAIL; flight_.reset(); return; }
+    std::swap(this->_fk,this->_fk_1);
+    this->_xk.swap(this->_xk_1); this->_gk.swap(this->_gk_1); this->_pk.swap(this->_pk_1);
+    Eigen::VectorXd sk,yk;
+    sk.noalias()=this->_xk-this->_xk_1; yk.noalias()=this->_gk-this->_gk_1;
+    double gradNorm=this->_gk.norm(), stepNorm=sk.norm();
+    if (reset) {
+      double B0fact=this->_qn.update(yk,sk,true);
+      this->_pk_1 /= B0fact; this->_alphak_1=this->_alpha*B0fact;
+    } else { this->_qn.update(yk,sk); this->_alphak_1=this->_alpha; }
+    this->_qn.search_direction(this->_pk,this->_gk);
+    if (std::fabs(this->_fk_1-this->_fk)<this->_conv_opts.tolAbsF) code_=TERM_ABSF;
+    else if (gradNorm<this->_conv_opts.tolAbsGrad) code_=TERM_ABSGRAD;
+    else if (stepNorm<this->_conv_opts.tolAbsX) code_=TERM_ABSX;
+    else if (this->_itNum>=this->_conv_opts.maxIts) code_=TERM_MAXIT;
+    else if (this->rel_obj_decrease()<this->_conv_opts.tolRelF*std::numeric_limits<double>::epsilon()) code_=TERM_RELF;
+    else if (this->rel_grad_norm()<this->_conv_opts.tolRelGrad*std::numeric_limits<double>::epsilon()) code_=TERM_RELGRAD;
+    else code_=TERM_SUCCESS;
+    flight_.reset();
+  }
+
  public:
   Optimizer(Model& model, const ps_options& o, const double* initial, size_t n,
             const uint8_t* bytes, size_t length)
@@ -174,7 +224,9 @@ class Optimizer final : public AlgorithmState,
       throw std::overflow_error("Optimizer iteration overflow");
     try {
       for (size_t i = 0; i < count && code_ == TERM_SUCCESS; ++i) {
-        if (ps_state_trace::enabled()) {
+        if (flight_) {
+          while (flight_) evaluate((std::numeric_limits<size_t>::max)());
+        } else if (ps_state_trace::enabled()) {
           size_t iteration = this->_itNum+1;
           ps_options trace{};
           trace.trace = [](void* arg, const double* row, size_t width) noexcept -> int {
@@ -197,6 +249,37 @@ class Optimizer final : public AlgorithmState,
       throw;
     }
   }
+  bool in_flight() const noexcept { return flight_.has_value(); }
+  size_t attempts() const noexcept { return flight_ ? flight_->attempts : 0; }
+  void evaluate(size_t count) override {
+    require_valid();
+    if (!count || this->_itNum == (std::numeric_limits<size_t>::max)()-1)
+      throw std::invalid_argument("Invalid optimizer evaluation budget");
+    if (code_ != TERM_SUCCESS) throw std::runtime_error("Optimizer has terminated");
+    try {
+      if (!flight_) {
+        flight_.emplace();
+        flight_->trial_x=this->_xk_1; flight_->trial_g=this->_gk_1;
+        flight_->trial_f=this->_fk_1;
+        start_search(this->_itNum ? 0 : 1);
+      }
+      while (count-- && flight_) {
+        auto& f=*flight_;
+        f.attempt(this->_func,this->_xk,this->_fk,this->_ls_opts,this->_itNum+1);
+        if (f.phase==WolfeState::failed && !f.reset) {
+          ++f.search; start_search(2);
+        } else if (f.phase==WolfeState::failed || f.phase==WolfeState::accepted) {
+          complete_search();
+        }
+      }
+      if (!this->_xk.allFinite() || !this->_gk.allFinite() || !std::isfinite(this->_fk))
+        throw std::runtime_error("Nonfinite explicit optimizer state");
+    } catch (...) { poisoned_=true; throw; }
+  }
+  std::vector<double> details() const override {
+    require_valid();
+    return {static_cast<double>(attempts()), flight_ ? static_cast<double>(flight_->search) : 0.0};
+  }
   void inspect(ps_state_info& info, double* x, double* g, size_t n) const override {
     require_valid();
     if (n != n_ || !x || !g) throw std::invalid_argument("Wrong optimizer inspection shape");
@@ -214,6 +297,7 @@ class Optimizer final : public AlgorithmState,
     e.vector(this->_xk); e.vector(this->_gk); e.vector(this->_pk);
     e.vector(this->_xk_1); e.vector(this->_gk_1); e.vector(this->_pk_1);
     this->_qn.save(e, n_);
+    if (flight_) flight_->save(e);
     return std::move(e.bytes);
   }
 };

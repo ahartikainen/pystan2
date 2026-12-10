@@ -1236,11 +1236,11 @@ Schema 1 and 2 journals remain readable.
 Native events are deliberately separate from continuation state. A scalar
 event, even without truncation, is insufficient to reconstruct the live C++
 stack, partially accumulated numerical objects, or random-number state.
-Static HMC (fixed tuning and adaptive warmup) supports durable boundaries between full leapfrogs,
-and explicit ADVI supports boundaries between Monte Carlo attempts (see below).
-Other algorithms retain the complete-block pause/save contract.
-Each further continuation must explicitly represent its in-flight phase and
-serialize the following state in addition to the completed-step state:
+Static HMC and multinomial NUTS (fixed tuning and adaptive warmup) support
+durable boundaries between full leapfrogs. Explicit ADVI supports Monte Carlo
+attempts; BFGS/LBFGS and single-path Pathfinder support line-search and proposal
+evaluations. Each continuation explicitly represents its in-flight phase and
+serializes state in addition to the completed-step state:
 
 | Algorithm | State needed at a proposed suspension boundary |
 | --- | --- |
@@ -1266,10 +1266,12 @@ operations as Stan 2.40 (dual averaging, metric-window updates, step-size search
 and restart). These operations and final warmup disengagement occur exactly
 once at transition completion, never at an intermediate leapfrog checkpoint.
 
-Pathfinder proposal evaluation is a subsequent candidate; NUTS requires an
-explicit representation of the recursive continuation stack. Checkpointing
-inside a model evaluation, a single half-kick/drift/kick operation or an
-adaptation step-size search is not supported.
+NUTS uses an explicit depth-first stack, preserving the original subtree
+proposal-selection RNG order and the three turning tests at every merge.
+Merges and expansion decisions after a leaf are atomic. Newton and multipath
+Pathfinder retain the complete-step checkpoint contract. Checkpointing inside
+a model evaluation, a single half-kick/drift/kick operation or an adaptation
+step-size search is not supported.
 
 ### Resumable static HMC leapfrogs
 
@@ -1304,8 +1306,8 @@ with model.load_checkpoint("partial-hmc.zip") as chain:
 ```
 
 The standalone checkpoint does not contain prior draws. For a durable journal,
-use the single-chain `method="sampler"` (not `method="sample"`, which creates a
-collection). `run.advance_leapfrogs(n)` publishes a state-only generation and
+use `method="sampler"` for a single chain or `method="sample"` for a
+collection. `run.advance_leapfrogs(n)` publishes a state-only generation and
 returns the committed snapshot. It does not dispatch job progress callbacks.
 To automate substep commits, pass `leapfrog_block_size` to `warmup()`,
 `advance()` or `submit()`. This option commits at most that many leapfrogs, pauses at the next
@@ -1362,7 +1364,7 @@ with model.checkpoint_run(
 When resuming manually, call `run.warmup()` if `run.state.warmup_remaining`
 is positive, then `run.advance()`. The notebook applies the leapfrog-block
 setting during both phases automatically. Warmup partial commits use the same
-schema-4 layout, with the distinct phase name `"warmup_leapfrog"`; this prevents
+schema-4 layout for a single chain (schema 6 for collections), with the distinct phase name `"warmup_leapfrog"`; this prevents
 an unfinished warmup trajectory from being interpreted as a posterior draw.
 
 Progress callbacks receive a `CheckpointEvent` with phase `"warmup_leapfrog"`
@@ -1403,10 +1405,10 @@ Resuming with ordinary `warmup()` or `advance()` also completes an in-flight tra
 This feature uses the existing ABI-22 state-step/inspect functions, but requires
 rebuilding the model binary. Checkpoints require their exact original model
 binary, so an already saved run cannot be upgraded by replacing that binary.
-Partial journal generations use schema 4; older readers cannot reopen such a
-journal. The original complete-block format and paths are unchanged. Only the
-opt-in single-chain static mode is supported, not chain collections or NUTS.
-Frequent commits cost
+Partial journal generations use schema 4 for a single chain and schema 6 for
+collections; older readers cannot reopen the newer journal schemas. The
+original complete-block format and paths are unchanged. NUTS and chain
+collections are described in the next section. Frequent commits cost
 additional filesystem operations and storage; the in-flight codec stores six
 parameter-sized vectors (roughly 48 extra bytes per unconstrained parameter
 before archive overhead). Use rolling retention for long runs. The local
@@ -1500,7 +1502,7 @@ progress metrics `mc_phase` (0 idle, 1 gradient, 2 ELBO), `mc_successes`,
 crash recovery apply to every committed attempt block.
 
 The persistent Jupyter dashboard accepts `evaluation_block_size` and displays
-an `MC block` control; zero disables further substep checkpoints. Its
+an `Evaluation block` control; zero disables further substep checkpoints. Its
 pause/resume controls retain the in-flight update and unspent update budget
 within the current kernel. Reopening retains the native state, not the UI job
 budget.
@@ -1533,3 +1535,118 @@ model binary. This feature does not checkpoint inside a single model gradient
 or log-density evaluation, eager adaptation, the initial deferred adaptation
 ELBO, or result generation. More frequent commits and fullrank matrix copies
 can be expensive; use larger attempt blocks and retention for large models.
+
+
+### Resumable Wolfe line searches and Pathfinder proposals
+
+Explicit BFGS and LBFGS optimizers support suspension after each model
+function/gradient trial in Stan's Wolfe search, including bracket expansion,
+zoom interpolation and Hessian reset/retry. The opt-in state machine saves the
+trial position/gradient, bracket, search counters and tentative direction.
+The ordinary optimizer path is retained for numerical comparison. The public
+position, gradient, objective and completed iteration remain at the previous
+accepted iterate; the evaluation count includes attempts already performed.
+
+```python
+with model.optimizer(data, algorithm="LBFGS", seed=42) as opt:
+    partial, events = opt.advance_evaluations_traced(1, max_events=100)
+    if partial.update_in_flight:
+        opt.save("partial-search.zip")
+```
+
+Single-path Pathfinder uses the same resumable LBFGS search. After a successful
+step, the candidate Gaussian factor and the complete generated proposal matrix
+are saved with the evaluated density prefix. The remaining density calls use
+these original proposals without drawing them again. The best approximation
+and completed iteration remain unchanged until the candidate is evaluated and
+selected. Candidate construction and batched Gaussian generation are atomic.
+Memory and checkpoint size grow with the number of proposals times the model
+dimension, plus the approximation factors.
+
+```python
+with model.pathfinder_session(data, num_elbo_draws=25, seed=42) as pf:
+    partial = pf.advance_evaluations(3)
+    if partial.update_in_flight:
+        print(partial.evaluation_phase, partial.proposals_evaluated)
+        pf.save("partial-candidate.zip")
+```
+
+`advance_evaluations(n)` consumes at most n trials or density calls of one
+update, stopping when that update completes. `state.update_in_flight` and
+`evaluation_attempts` describe the pending operation. Pathfinder additionally
+reports `evaluation_phase` (line_search or proposal) and `proposals_evaluated`;
+optimizer state reports `search_number` (one or two, including a retry).
+`advance(n)` finishes a pending update first, counting it in the requested n
+steps. State-only generations use journal schema 7 and phase
+`evaluation_advance`; completed steps retain the original commit layout.
+
+```python
+with model.checkpoint_run(
+    "pathfinder-run", data, method="pathfinder", num_elbo_draws=25, seed=42
+) as run:
+    run.advance(10, evaluation_block_size=4, native_trace_limit=100)
+
+with model.resume_run("pathfinder-run") as run:
+    run.advance(10, evaluation_block_size=4)
+    fit = run.result(draws=1000, seed=43)
+```
+
+The persistent notebook's Evaluation block control supports these two
+algorithms in addition to ADVI. Only completed updates enter the regular
+scalar diagnostic history. Newton and multipath Pathfinder do not support
+this substep API. A terminal optimizer line-search failure retains the
+existing native error/checkpoint contract, not a new successful update.
+
+### Resumable NUTS trees and synchronized chains
+
+`advance_leapfrogs(n)` also works for NUTS, including adaptive warmup. NUTS
+has no predetermined trajectory length; `leapfrog_steps` is None and
+`leapfrogs_completed` is the actual leaf count. After each full leapfrog, all
+reached subtree merges, turning/divergence tests and associated RNG selections
+are processed before returning. The in-flight state retains the pending
+recursion stack (storage scales with depth times parameter count, not the
+number of explored leaves), phase-space endpoints, proposal weights, acceptance
+sum and direction. Once `trajectory_ready` is true, the next warmup or
+posterior operation publishes the selected draw and applies any adaptation.
+There is no second Metropolis decision for NUTS.
+
+For `model.samplers()` and persistent `method="sample"` collections, each
+leapfrog block advances every unfinished chain by at most n leaves. A chain
+that has finished its trajectory waits, with no further integration or RNG
+calls, for its peers. Completed-transition counts stay synchronized. One
+collection checkpoint stores all the member states atomically; different
+per-chain cursors are normal. A failed block cannot publish a mixture of
+new and old chain states; restore the last committed checkpoint.
+
+```python
+with model.checkpoint_run(
+    "nuts-run",
+    data,
+    method="sample",
+    chains=4,
+    parallel_chains=2,
+    num_warmup=500,
+    max_depth=10,
+    seed=42,
+) as run:
+    run.warmup(leapfrog_block_size=10)
+    run.advance(1000, leapfrog_block_size=10, native_trace_limit=100)
+    fit = run.fit()
+```
+
+Collection substep generations use schema 6 and store an ordered cursor per
+chain; single-chain NUTS uses schema 4. Each draw commit contains one draw
+per chain, so the existing posterior and warmup arrays are unchanged.
+Progress and native event archives retain each chain's ID and partial cursor.
+`state` is a tuple for collections; `trajectory_ready` can differ among chains.
+Ordinary `warmup()` and `advance()` also finish in-flight trajectories, then
+continue by their original synchronized transition budgets.
+
+All these substep modes are opt-in. The native ABI remains 22; rebuilding
+model binaries is necessary, and evaluation continuation needs the optional
+bridge entry point introduced with ADVI. Existing complete-step calls remain
+supported with older model binaries. A checkpoint requires its exact original
+compiled binary. Only full leapfrog/evaluation boundaries are interruptible;
+initialization, adaptation step-size search, a single native model evaluation,
+final output generation, and NUTS merges between leaves are atomic. The
+filesystem and retention contract is unchanged.

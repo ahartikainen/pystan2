@@ -92,12 +92,12 @@ def _state_metrics(kind, state):
         )
         if state.algorithm == "static":
             row.update(integration_time=state.integration_time, leapfrog_steps=state.leapfrog_steps)
-            if state.leapfrogs_completed is not None:
-                row.update(
-                    leapfrogs_completed=state.leapfrogs_completed,
-                    trajectory_in_flight=int(state.trajectory_in_flight),
-                    trajectory_ready=int(state.trajectory_ready),
-                )
+        if state.leapfrogs_completed is not None:
+            row.update(
+                leapfrogs_completed=state.leapfrogs_completed,
+                trajectory_in_flight=int(state.trajectory_in_flight),
+                trajectory_ready=int(state.trajectory_ready),
+            )
     elif kind == "variational":
         row.update(
             elbo=state.elbo,
@@ -140,6 +140,15 @@ def _state_metrics(kind, state):
             gradient_norm=float(np.linalg.norm(state.gradient)),
             termination_code=state.termination_code,
         )
+        if getattr(state, "supports_evaluations", False):
+            row.update(evaluation_attempts=state.evaluation_attempts)
+            if kind == "optimizer":
+                row["search_number"] = state.search_number
+            else:
+                row["proposal_evaluations"] = state.proposals_evaluated
+                row["evaluation_phase"] = {None: 0, "line_search": 1, "proposal": 2}[
+                    state.evaluation_phase
+                ]
         if kind != "optimizer":
             row.update(
                 best_iteration=state.best_iteration,

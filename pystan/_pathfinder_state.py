@@ -59,6 +59,14 @@ class PathfinderState:
     best_factor: np.ndarray | None
     best_q: np.ndarray | None
     full: bool
+    evaluation_attempts: int = 0
+    evaluation_phase: str | None = None
+    proposals_evaluated: int = 0
+    supports_evaluations: bool = False
+
+    @property
+    def update_in_flight(self):
+        return self.evaluation_attempts > 0
 
     @property
     def status(self):
@@ -103,6 +111,9 @@ class PathfinderState:
                 "status": self.status,
                 "termination_code": self.termination_code,
                 "full": int(self.full),
+                "evaluation_attempts": self.evaluation_attempts,
+                "evaluation_phase": self.evaluation_phase or "idle",
+                "proposals_evaluated": self.proposals_evaluated,
             },
         )
         if self.has_approximation:
@@ -211,6 +222,22 @@ class PathfinderSession(_ExplicitSession):
             best, calls, rank = int(best), int(calls), int(rank)
             if not 0 <= best <= iteration or not 0 <= rank <= n or full not in (0, 1):
                 raise RuntimeError("Invalid native Pathfinder factors")
+            expected = 6 + (2 * n + rank * rank + (0 if full else n * rank) if best else 0)
+            supported = (
+                len(details) == expected + 3
+                and getattr(self._native, "supports_evaluations", lambda: False)()
+            )
+            attempts, phase, cursor = (0, 0, 0)
+            if supported:
+                attempts, phase, cursor = map(int, details[-3:])
+                details = details[:-3]
+                if (
+                    phase not in (0, 1, 2)
+                    or (attempts > 0) != (phase > 0)
+                    or not 0 <= cursor < self._metadata_value["settings"]["elbo_samples"]
+                    or (phase != 2 and cursor)
+                ):
+                    raise RuntimeError("Invalid native Pathfinder evaluation cursor")
             center = alpha = L = Q = None
             if best:
                 expected = 6 + 2 * n + rank * rank + (0 if full else n * rank)
@@ -245,6 +272,10 @@ class PathfinderSession(_ExplicitSession):
                 L,
                 Q,
                 bool(full),
+                attempts,
+                {0: None, 1: "line_search", 2: "proposal"}[phase],
+                cursor,
+                supported,
             )
 
     def advance(self, n=1):
@@ -253,6 +284,38 @@ class PathfinderSession(_ExplicitSession):
             self._require_open()
             self._native.step(n)
             return self.state
+
+    def _evaluation_state(self):
+        state = self.state
+        if not state.supports_evaluations:
+            raise RuntimeError(
+                "Model binary or Python bridge lacks Pathfinder continuation; rebuild both"
+            )
+        if state.termination_code:
+            raise ValueError("Pathfinder has terminated")
+        return state
+
+    def advance_evaluations(self, n=1):
+        """Advance at most n Wolfe trials or proposal density evaluations, within one step."""
+        return self._advance_evaluations(n, None)
+
+    def advance_evaluations_traced(self, n=1, *, max_events=10000):
+        from ._evaluation_trace import _limit
+
+        return self._advance_evaluations(n, _limit(max_events))
+
+    def _advance_evaluations(self, n, limit):
+        from ._evaluation_trace import EvaluationTrace
+
+        n = _int(n, "n", 1)
+        with self._lock:
+            before = self._evaluation_state()
+            rows = self._native.evaluate_steps(n, 0 if limit is None else limit)
+            state = self.state
+            if limit is None:
+                return state
+            values, seen = rows
+            return state, EvaluationTrace(before.path_id, "advance", values, seen, limit)
 
     def iter_states(self, n, *, block_size=1):
         n = _int(n, "n", 1)

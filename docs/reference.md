@@ -1447,7 +1447,7 @@ applicable, `warmup_traced()` or `adapt_traced()`. Native-event blocks use
 journal schema 3. The trace entry points require rebuilt native extensions
 and model binaries; the ABI number and standalone checkpoint format are
 unchanged. Internal observation batches are not themselves resumable state.
-For single-chain static HMC (including adaptive warmup), `SamplerSession.advance_leapfrogs(n)`
+For static HMC and NUTS (including adaptive warmup), `SamplerSession.advance_leapfrogs(n)`
 and `advance_leapfrogs_traced(n)` suspend between full leapfrogs without
 publishing a draw. `SamplerState.leapfrogs_completed`, `trajectory_in_flight`
 and `trajectory_ready` distinguish an unfinished trajectory from the last
@@ -1456,8 +1456,11 @@ completed transition. `save()` persists the in-flight state; ordinary
 `CheckpointRun.advance_leapfrogs()` commits a partial state, and
 `warmup(..., leapfrog_block_size=k)`, `advance(..., leapfrog_block_size=k)` or
 `submit(..., leapfrog_block_size=k)` commit automatically. Each finished draw is committed separately in this mode.
-Partial commits use journal schema 4 and require a rebuilt model binary. See
-[Resumable static HMC leapfrogs](workflows.md#resumable-static-hmc-leapfrogs).
+Partial commits use journal schema 4 for one chain or schema 6 for a
+`SamplerCollection`, which advances each unfinished chain and waits for
+synchronized draw publication. Rebuild model binaries. See [Resumable static
+HMC leapfrogs](workflows.md#resumable-static-hmc-leapfrogs) and [Resumable
+NUTS trees and synchronized chains](workflows.md#resumable-nuts-trees-and-synchronized-chains).
 For explicit meanfield/fullrank ADVI, `VariationalSession.advance_evaluations(n)`
 and `advance_evaluations_traced(n)` execute up to `n` Monte Carlo attempts of
 one main-phase or deferred eta-search update, including dropped evaluations.
@@ -1470,6 +1473,15 @@ restore the partial state with the same model binary. Ordinary `advance()` or
 `advance()`, `adapt()`, `submit()`, and the persistent notebook support
 schema-5 partial commits. Rebuild both the bridge and model binaries for the
 optional ABI-22 entry point. See [Resumable ADVI Monte Carlo evaluations](workflows.md#resumable-advi-monte-carlo-evaluations).
+
+`OptimizerSession` (BFGS/LBFGS) and `PathfinderSession` (single path) expose
+`advance_evaluations(n)` and `advance_evaluations_traced(n)` for partial
+line-search trials and Pathfinder proposal evaluations. Use the same
+`evaluation_block_size` journal/notebook option to publish schema-7 partial
+generations. `update_in_flight` and `evaluation_attempts` expose the cursor,
+with `search_number` for optimization and `evaluation_phase` and
+`proposals_evaluated` for Pathfinder. See [Resumable Wolfe line searches and
+Pathfinder proposals](workflows.md#resumable-wolfe-line-searches-and-pathfinder-proposals).
 
 See [Internal native evaluation events](workflows.md#internal-native-evaluation-events)
 and [Persistent explicit inference runs](workflows.md#persistent-explicit-inference-runs)

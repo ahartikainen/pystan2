@@ -3,6 +3,8 @@
 #pragma once
 #include "optimizer_state.hpp"
 #include "rng_state.hpp"
+#include "pathfinder_candidate.hpp"
+#include <optional>
 #include <stan/services/pathfinder/single.hpp>
 #include <stan/services/util/create_rng.hpp>
 #include <boost/circular_buffer.hpp>
@@ -37,6 +39,7 @@ class Pathfinder final : public AlgorithmState {
   double best_elbo_ = missing, last_elbo_ = missing;
   pf::taylor_approx_t best_{};
   bool poisoned_ = false;
+  std::optional<Candidate> candidate_;
 
   void require_valid() const {
     if (poisoned_) throw std::runtime_error("Pathfinder state failed during a step");
@@ -60,6 +63,87 @@ class Pathfinder final : public AlgorithmState {
       (a.use_full ? (rank == static_cast<Eigen::Index>(n_) && a.Qk.size() == 0) :
         (rank <= static_cast<Eigen::Index>(2 * memory_) &&
          a.Qk.rows() == static_cast<Eigen::Index>(n_) && a.Qk.cols() == rank && a.Qk.allFinite()));
+  }
+  template<class Buffer> Eigen::VectorXd curvature(const Eigen::VectorXd& x,
+      const Eigen::VectorXd& g, Buffer& steps, Buffer& changes) const {
+    steps.push_back(x-position_); changes.push_back(gradient_-g);
+    Eigen::VectorXd alpha=alpha_;
+    const auto& y=changes.back(); const auto& step=steps.back();
+    if (pf::check_curve(y,step)) alpha=pf::form_diag(alpha,y,step).matrix().eval();
+    if (!alpha.allFinite() || !(alpha.array()>0).all())
+      throw std::runtime_error("Invalid Pathfinder diagonal curvature");
+    return alpha;
+  }
+  void accept_search() {
+    Eigen::VectorXd x(n_),g(n_);
+    ps_state_info actual{}; search_->inspect(actual,x.data(),g.data(),n_);
+    if (actual.code<0) {
+      current_=actual; position_=std::move(x); gradient_=std::move(g);
+      last_elbo_=missing; search_.reset(); return;
+    }
+    alpha_=curvature(x,g,steps_,changes_);
+    current_=actual; position_=std::move(x); gradient_=std::move(g);
+  }
+  void begin_candidate() {
+    Eigen::VectorXd x(n_),g(n_);
+    ps_state_info actual{}; search_->inspect(actual,x.data(),g.data(),n_);
+    if (actual.code<0) { accept_search(); return; }
+    auto steps=steps_, changes=changes_;
+    Eigen::VectorXd alpha=curvature(x,g,steps,changes);
+    Eigen::MatrixXd y_matrix(n_,changes.size()), s_matrix(n_,steps.size());
+    for (size_t j=0;j<steps.size();++j) { y_matrix.col(j)=changes[j]; s_matrix.col(j)=steps[j]; }
+    Eigen::MatrixXd Rk=Eigen::MatrixXd::Zero(steps.size(),steps.size());
+    Rk.template triangularView<Eigen::Upper>()=s_matrix.transpose()*y_matrix;
+    Eigen::VectorXd Dk=Rk.diagonal();
+    Rk.triangularView<Eigen::Upper>().solveInPlace(s_matrix.transpose());
+    s_matrix=-s_matrix;
+    Eigen::VectorXd minimized_grad=-g;
+    auto factor=pf::taylor_approximation(y_matrix,alpha,Dk,s_matrix.transpose(),x,minimized_grad);
+    // Do not change the batched Gaussian generator or use scalar proposal
+    // generation: that can change both RNG and floating-point reduction order.
+    try {
+      auto unused=[](auto&&,auto&&) -> double { throw std::logic_error("Unexpected proposal density call"); };
+      auto batch=pf::est_approx_draws<false>(unused,rng_,factor,config_.elbo_samples,
+          alpha,std::string("Explicit Pathfinder: "),logger_,false);
+      candidate_.emplace(); candidate_->factor=std::move(factor);
+      candidate_->proposals=std::move(batch.repeat_draws); candidate_->lp=std::move(batch.lp_mat);
+    } catch (const std::domain_error&) {
+      accept_search(); select_candidate(-std::numeric_limits<double>::infinity(),0,pf::taylor_approx_t{});
+    }
+  }
+  void evaluate_proposals(size_t count) {
+    auto& c=*candidate_;
+    const size_t end=c.cursor+std::min(count,static_cast<size_t>(config_.elbo_samples)-c.cursor);
+    std::stringstream stream;
+    Eigen::VectorXd point;
+    while (c.cursor<end) {
+      size_t i=c.cursor++;
+      try {
+        point=c.proposals.col(i);
+        c.lp(i,1)=model_.template log_prob<false,true>(point,&stream);
+        ps_state_trace::emit(current_.iteration+1,ps_state_trace::pathfinder_density,
+            static_cast<double>(i+1),0,ps_state_trace::missing,ps_state_trace::missing,c.lp(i,1));
+      } catch (const std::domain_error&) {
+        c.lp(i,1)=-std::numeric_limits<double>::infinity();
+        ps_state_trace::emit(current_.iteration+1,ps_state_trace::pathfinder_density,static_cast<double>(i+1),1);
+      }
+      if (!stream.str().empty()) { logger_.info("Explicit Pathfinder: "+stream.str()); stream.str(std::string()); }
+    }
+    if (c.cursor==static_cast<size_t>(config_.elbo_samples)) {
+      // Same materialized array and Eigen mean as est_approx_draws<true>.
+      Eigen::Array<double,Eigen::Dynamic,1> ratio=c.lp.col(1)-c.lp.col(0);
+      double elbo=ratio.mean(); size_t calls=c.cursor;
+      auto factor=std::move(c.factor); candidate_.reset();
+      accept_search(); select_candidate(elbo,calls,std::move(factor));
+    }
+  }
+  bool in_flight() const { return candidate_.has_value() || (search_ && search_->in_flight()); }
+  size_t attempts() const {
+    if (!in_flight()) return 0;
+    if (!candidate_) return search_->attempts();
+    ps_state_info actual{}; Eigen::VectorXd x(n_),g(n_);
+    search_->inspect(actual,x.data(),g.data(),n_);
+    return actual.evaluations-current_.evaluations+candidate_->cursor;
   }
   void update() {
     const Eigen::VectorXd previous_x = position_, previous_g = gradient_;
@@ -104,19 +188,22 @@ class Pathfinder final : public AlgorithmState {
     };
     auto trial = pf::pathfinder_impl(rng_, lp, alpha_, position_, minimized_grad,
         y_matrix, s_matrix, config_.elbo_samples, std::string("Explicit Pathfinder: "), logger_);
-    if (trial.first.fn_calls > std::numeric_limits<size_t>::max() - elbo_evaluations_)
+    select_candidate(trial.first.elbo, trial.first.fn_calls, std::move(trial.second));
+  }
+  void select_candidate(double elbo, size_t calls, pf::taylor_approx_t factor) {
+    if (calls > std::numeric_limits<size_t>::max() - elbo_evaluations_)
       throw std::overflow_error("Pathfinder evaluation count overflow");
-    elbo_evaluations_ += trial.first.fn_calls;
-    last_elbo_ = std::isfinite(trial.first.elbo) && valid_factor(trial.second) ? trial.first.elbo : missing;
+    elbo_evaluations_ += calls;
+    last_elbo_ = std::isfinite(elbo) && valid_factor(factor) ? elbo : missing;
     const bool selected = last_elbo_ != missing && (!best_iteration_ || last_elbo_ > best_elbo_);
     ps_state_trace::emit(current_.iteration, ps_state_trace::pathfinder_candidate,
         ps_state_trace::missing, last_elbo_ == missing ? 1 : 0, selected ? 1 : 0,
         ps_state_trace::missing, last_elbo_ == missing ? ps_state_trace::missing : last_elbo_,
-        ps_state_trace::missing, static_cast<double>(trial.first.fn_calls));
+        ps_state_trace::missing, static_cast<double>(calls));
     if (selected) {
       best_iteration_ = current_.iteration;
       best_elbo_ = last_elbo_;
-      best_ = std::move(trial.second);
+      best_ = std::move(factor);
     }
     if (current_.code != 0) search_.reset();
   }
@@ -175,10 +262,16 @@ class Pathfinder final : public AlgorithmState {
       search_ = std::make_unique<Search>(model_, optimizer_options(config_), nullptr, n_, d.p, nested);
       ps_state_info actual{}; Eigen::VectorXd x(n_), g(n_);
       search_->inspect(actual, x.data(), g.data(), n_);
-      if (actual.iteration != current_.iteration || actual.evaluations != current_.evaluations ||
-          actual.code != current_.code || actual.lp != current_.lp || (x.array() != position_.array()).any() || (g.array() != gradient_.array()).any())
-        throw std::invalid_argument("Pathfinder optimizer payload mismatch");
       d.p += nested; d.remaining -= nested;
+      if (d.remaining) {
+        candidate_.emplace(); candidate_->restore(d,n_,config_.elbo_samples,memory_);
+        if (search_->in_flight() || actual.iteration != current_.iteration+1 || actual.code<0 ||
+            actual.evaluations<=current_.evaluations)
+          throw std::invalid_argument("Invalid Pathfinder candidate search state");
+      } else if (actual.iteration != current_.iteration || actual.code != current_.code ||
+          actual.lp != current_.lp || (x.array() != position_.array()).any() || (g.array() != gradient_.array()).any() ||
+          actual.evaluations != current_.evaluations + search_->attempts())
+        throw std::invalid_argument("Pathfinder optimizer payload mismatch");
     }
     d.done();
   }
@@ -197,8 +290,22 @@ class Pathfinder final : public AlgorithmState {
   void step(size_t count) override {
     require_valid();
     try {
-      for (size_t i = 0; i < count && search_; ++i) update();
+      for (size_t i = 0; i < count && search_; ++i) {
+        if (in_flight()) while (in_flight()) evaluate((std::numeric_limits<size_t>::max)());
+        else update();
+      }
     } catch (...) { poisoned_ = true; throw; }
+  }
+  void evaluate(size_t count) override {
+    require_valid();
+    if (!count || !search_) throw std::invalid_argument("Invalid Pathfinder evaluation budget");
+    try {
+      while (count && !candidate_) {
+        search_->evaluate(1); --count;
+        if (!search_->in_flight()) { begin_candidate(); break; }
+      }
+      if (candidate_ && count) evaluate_proposals(count);
+    } catch (...) { poisoned_=true; throw; }
   }
   void inspect(ps_state_info& info, double* x, double* g, size_t n) const override {
     require_valid();
@@ -217,6 +324,9 @@ class Pathfinder final : public AlgorithmState {
       auto append = [&](const auto& v) { if (v.size()) values.insert(values.end(), v.data(), v.data() + v.size()); };
       append(best_.x_center); append(best_.alpha); append(best_.L_approx); append(best_.Qk);
     }
+    values.push_back(static_cast<double>(attempts()));
+    values.push_back(candidate_ ? 2.0 : search_ && search_->in_flight() ? 1.0 : 0.0);
+    values.push_back(candidate_ ? static_cast<double>(candidate_->cursor) : 0.0);
     return values;
   }
   std::vector<uint8_t> checkpoint() const override {
@@ -231,6 +341,7 @@ class Pathfinder final : public AlgorithmState {
     e.u64(nested.size());
     if (nested.size() > ps_state::max_bytes - e.bytes.size()) throw std::length_error("Pathfinder checkpoint too large");
     e.bytes.insert(e.bytes.end(), nested.begin(), nested.end());
+    if (candidate_) candidate_->save(e);
     return std::move(e.bytes);
   }
   void draw(uint32_t seed, double* out, size_t rows, size_t cols, size_t stride) override {

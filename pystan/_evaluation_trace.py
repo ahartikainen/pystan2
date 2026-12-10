@@ -74,6 +74,7 @@ class EvaluationTrace:
                 "warmup_leapfrog",
                 "mc_advance",
                 "mc_adapt",
+                "evaluation_advance",
             }
             or type(self.limit) is not int
             or not 1 <= self.limit <= _MAX_EVENTS
