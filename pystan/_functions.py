@@ -292,7 +292,7 @@ class _Library:
         self.free.argtypes = [ct.c_void_p]
         self.free.restype = None
 
-    def evaluate(self, sig, args, seed, chain, threads):
+    def evaluate(self, sig, args, seed, chain, threads, *, secondary_result=None):
         output = ct.c_void_p()
         size = ct.c_size_t()
         error = ct.create_string_buffer(8192)
@@ -323,6 +323,8 @@ class _Library:
             if output.value:
                 self.free(output)
         result = _result(reader, sig.result)
+        if secondary_result is not None:
+            result = (result, _result(reader, secondary_result))
         messages = bytes(reader.take(reader.count())).decode("utf-8", errors="replace")
         reader.done()
         if messages:
@@ -396,6 +398,32 @@ class StanFunction:
         if self._gradient_compiler is None:
             raise RuntimeError("No standalone gradient compiler is attached to this callable")
         return self._gradient_compiler.evaluate(sig, values, wrt, threads)
+
+    def jacobian(self, *args, wrt=None, threads=1):
+        """Return (value, Jacobian) for a deterministic real-valued function.
+
+        Value retains its ordinary shape; Jacobian has shape (M, N) where M
+        is the number of real output elements (one for a scalar) and N is the
+        number of selected real input elements. Both axes use C order, with
+        input arguments concatenated in ``wrt`` order as in ``gradient``.
+        """
+        sig, values = self._resolve(args)
+        if self._gradient_compiler is None:
+            raise RuntimeError("No standalone derivative compiler is attached to this callable")
+        return self._gradient_compiler.jacobian(sig, values, wrt, threads)
+
+    def hessian(self, *args, wrt=None, threads=1):
+        """Return (value, gradient, Hessian) for a deterministic scalar-real function.
+
+        Uses Stan mixed forward-over-reverse AD, not numerical differences.
+        For N selected real input elements, gradient and Hessian have shapes
+        (N,) and (N, N), in the same argument/C order as ``gradient``.
+        A second-order native variant is compiled lazily.
+        """
+        sig, values = self._resolve(args)
+        if self._gradient_compiler is None:
+            raise RuntimeError("No standalone derivative compiler is attached to this callable")
+        return self._gradient_compiler.hessian(sig, values, wrt, threads)
 
     def __call__(self, *args, seed=None, chain=1, threads=1):
         sig, values = self._resolve(args)

@@ -605,11 +605,13 @@ budget) for functions using Stan's internal parallel operations, such as
 Current scope: functions with complex or tuple arguments/results or implicit
 model target/Jacobian accumulators (`_lp`, `_jacobian`) are not exposed. Their
 names and reasons are available in `functions.unsupported`; if no supported
-wrapper remains, compilation raises an error. Scalar-result reverse-mode gradients
-are available through [the standalone gradient API](function-gradients.md).
-Jacobians, second-order AD and batched evaluation are future extensions.
-This is a separate, versioned C ABI; inference model and checkpoint formats are unchanged. Only compile trusted
-code, as with `StanModel`.
+wrapper remains, compilation raises an error. The [standalone derivative API](function-gradients.md)
+provides `gradient` and mixed-mode `hessian` for scalar-real results, and
+`jacobian` for scalar or container real-valued results. All use ordered active
+argument selection and C-order flattened derivative axes. Hessian-vector
+products, non-scalar Hessian tensors and batched evaluation are future extensions.
+This is a separate, versioned C ABI; inference model and checkpoint formats are
+unchanged. Only compile trusted code, as with `StanModel`.
 
 ## External samplers (experimental)
 
@@ -633,7 +635,7 @@ been tested with real nutpie in this environment.
 
 Other current limitations: direct native
 CmdStan diagnostic file output, full reverse-AD/NUTS internal profiling, complex
-and tuple output, standalone function Jacobians and second-order derivatives,
+and tuple output, standalone function Hessian-vector products and native batching,
 and unsupported legacy options. Sampling uses current Stan algorithms, so results need not
 match old versions at identical seeds. ArviZ remains the analysis layer.
 

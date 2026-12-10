@@ -1703,3 +1703,40 @@ patch base is `ee0d593`; the supplied CI run checked out `0fa7b68f`.
   revalidated in this revision. Standalone Jacobians, Hessians, HVPs and
   batching remain out of scope. Native compiler errors for unsupported AD
   operations are reported without a finite-difference fallback.
+
+### Standalone Jacobians and scalar-result Hessians
+
+- Added `StanFunction.jacobian` and `StanFunction.hessian` with the existing
+  argument selection, overload resolution, thread arena and lazy derivative
+  cache. Jacobians preserve the ordinary value shape and return an output-by-
+  input matrix in C order; Hessians return value, gradient and dense input-by-
+  input curvature. Jacobians use repeated reverse sweeps on a shared tape;
+  Hessians instantiate Stan Math's mixed forward-over-reverse `hessian` functor.
+  No finite differences or forced Hessian symmetry. Unsupported native AD
+  instantiations raise a method-specific build error. The standalone ABI and
+  inference ABI, services and checkpoint formats are unchanged.
+- Native environment: Linux x86-64, Python 3.13.5, Clang 17, -O0 with PCH,
+  Make build backend, Stan 2.40.0 / Math 5.4.0. Restored the existing gradient
+  commit and offline sources. All seven new native test cases passed, covering
+  scalar, vector, row-vector, matrix and nested-array Jacobians, repeated output
+  variables, mixed partials with distinct C-order coordinates, selected and
+  passive arguments, normalized log density, empty dimensions, print messages,
+  rejection and error recovery. Also compared the mixed-mode gradient against
+  the independent first-order reverse-mode API. The final targeted native
+  suite passed 16 tests (seven new, three previous gradient and six previous
+  value-only function tests); the frozen-model-source integration test and
+  full native inference suite were not rerun. Final run: 8.89 seconds with
+  warm caches and the additional coordinate-order case compiled from scratch.
+- Targeted non-native regression (`test_function_gradient`,
+  `test_function_jacobian_hessian`, `test_functions`, `test_documentation`,
+  `test_public_interface`, excluding native markers): 32 passed, one skipped
+  (h5netcdf unavailable), 17 deselected. Ruff 0.17.6 lint and format passed
+  across 158 Python files. The full non-native suite, alternative build
+  backends/compilers/optimization levels, Windows/macOS execution and wheel
+  installation were not revalidated for this change.
+- Scope: deterministic real-valued outputs for Jacobians and scalar `real`
+  outputs for Hessians. Dense derivatives are subject to the 1 GiB transport
+  limit, not a memory guarantee. Higher-order AD is limited to the Stan
+  operations that support mixed-mode scalar types. Vector-output Hessian
+  tensors, Hessian-vector products, complex/tuple values and native batches
+  remain future extensions; no derivative throughput benchmark was run.
