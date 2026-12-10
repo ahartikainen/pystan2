@@ -7,6 +7,7 @@ import math
 import operator
 import re
 import struct
+import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cache
@@ -19,6 +20,7 @@ from . import _build, _bundle
 _ABI_LIMIT = 2**30
 _DEFAULT_CHUNK_BYTES = 64 * 2**20
 _DEFAULT_CHUNK_ROWS = 4096
+_MAX_SEGMENTS = 65536
 
 # Parse the concrete wrappers emitted by the pinned stanc3 compiler, not the
 # Stan language or its templated function definitions. Fail closed if its
@@ -229,6 +231,89 @@ def _encode_array(array, t):
     ).tobytes(order="C")
 
 
+class _Segment(ct.Structure):
+    _fields_ = [("data", ct.c_void_p), ("size", ct.c_size_t)]
+
+
+class _TooManySegments(Exception):
+    pass
+
+
+class _Segments:
+    """Keep borrowed NumPy storage alive and describe whole aligned wire words.
+
+    The native decoder reads bytes, so neither alignment nor native byte order
+    is assumed. Only the canonical dtype/layout is borrowed. Dtype conversion,
+    noncontiguous arrays and small dimension headers need their own storage.
+    """
+
+    def __init__(self, sig, rows):
+        self.owners = []
+        frames = []
+        offsets = [0]
+
+        def add(array, dest):
+            if array.nbytes:
+                if len(self.owners) >= _MAX_SEGMENTS:
+                    raise _TooManySegments
+                # The memoryview exports the buffer for the full native call.
+                self.owners.append(memoryview(array))
+                dest.append((array.ctypes.data, array.nbytes))
+
+        def header(dims, dest):
+            if dims:
+                add(np.asarray(dims, dtype="<u8"), dest)
+
+        def encode(value, t, dest):
+            if t.arrays and (t.base == "tuple" or t.rank > 1):
+                header((len(value),), dest)
+                for item in value:
+                    encode(item, t.inner, dest)
+            elif t.base == "tuple":
+                for item, field in zip(value, t.fields, strict=True):
+                    encode(item, field, dest)
+            else:
+                header(value.shape, dest)
+                add(np.asarray(value, dtype=_wire_dtype(t), order="C"), dest)
+
+        shared = {}
+        if isinstance(rows, _BatchRows):
+            for i in rows.shared:
+                dest = []
+                encode(rows.columns[i], sig.arguments[i], dest)
+                shared[i] = dest
+        for row in rows:
+            first = len(frames)
+            for i, (value, t) in enumerate(zip(row, sig.arguments, strict=True)):
+                if i in shared:
+                    frames.extend(shared[i])
+                else:
+                    encode(value, t, frames)
+                if len(frames) > _MAX_SEGMENTS:
+                    raise _TooManySegments
+            if sum(size for _, size in frames[first:]) > _ABI_LIMIT:
+                raise ValueError("Standalone function input exceeds the 1 GiB ABI limit")
+            offsets.append(len(frames))
+        self.frames = (_Segment * len(frames))(*(_Segment(*part) for part in frames))
+        self.offsets = (ct.c_size_t * len(offsets))(*offsets)
+        self.rows = len(offsets) - 1
+
+
+def _check_copy(copy):
+    if not isinstance(copy, bool):
+        raise TypeError("copy must be a boolean")
+    return copy
+
+
+def _readonly(value):
+    if isinstance(value, np.ndarray):
+        value.setflags(write=False)
+    elif isinstance(value, (tuple, list)):
+        for item in value:
+            _readonly(item)
+    return value
+
+
 def _wire_size(value, t):
     """Encoded size, without materializing another numerical payload."""
     if t.base == "tuple":
@@ -333,9 +418,10 @@ def _argument(value, t):
 
 
 class _Reader:
-    def __init__(self, data):
+    def __init__(self, data, *, copy=True):
         self.data = memoryview(data)
         self.offset = 0
+        self.copy = copy
 
     def take(self, n):
         if not 0 <= n <= len(self.data) - self.offset:
@@ -352,7 +438,7 @@ class _Reader:
             raise RuntimeError("Trailing standalone function result bytes")
 
 
-def _result(reader, t):
+def _result(reader, t, *, scalar_view=False):
     if t.base == "void":
         return None
     if t.base == "tuple":
@@ -361,26 +447,33 @@ def _result(reader, t):
             if n > (len(reader.data) - reader.offset) // 8:
                 raise RuntimeError("Invalid standalone tuple array result size")
             return [_result(reader, t.inner) for _ in range(n)]
-        return tuple(_result(reader, field) for field in t.fields)
+        return tuple(_result(reader, field, scalar_view=scalar_view) for field in t.fields)
     if t.arrays and t.rank > 1:
         n = reader.count()
         if n == 0:
             # An empty std::vector carries no dimensions of its children.
-            return np.empty((0,) * t.rank, dtype=t.dtype)
+            return _result_array(np.empty((0,) * t.rank, dtype=t.dtype), reader.copy)
         if n > (len(reader.data) - reader.offset) // 8:
             raise RuntimeError("Invalid standalone array result size")
         inner = t.inner
-        return np.stack([_result(reader, inner) for _ in range(n)]).astype(t.dtype, copy=False)
+        return _result_array(
+            np.stack([_result(reader, inner) for _ in range(n)]).astype(t.dtype, copy=False),
+            reader.copy,
+        )
     shape = tuple(reader.count() for _ in range(t.rank))
     size = 1
     for n in shape:
         size *= n
     result = np.frombuffer(
         reader.take(size * _wire_dtype(t).itemsize), dtype=_wire_dtype(t)
-    ).astype(t.dtype, copy=True)
-    if not shape:
+    ).astype(t.dtype, copy=reader.copy)
+    if not shape and not scalar_view:
         return result.item()
-    return result.reshape(shape)
+    return _result_array(result.reshape(shape), reader.copy)
+
+
+def _result_array(result, copy):
+    return result if copy else _readonly(result)
 
 
 def _coordinates(value, t):
@@ -455,16 +548,32 @@ class _Library:
             if call is not None:
                 call.argtypes = argtypes
                 call.restype = ct.c_int
+        self.segment_call = getattr(self.dll, "ps_functions_segments", None)
+        self.segment_free = getattr(self.dll, "ps_functions_segments_free", None)
+        if self.segment_call is not None and self.segment_free is not None:
+            self.segment_call.argtypes = [
+                ct.c_uint32,
+                ct.POINTER(_Segment),
+                ct.c_size_t,
+                ct.POINTER(ct.c_size_t),
+                ct.c_size_t,
+                ct.c_int32,
+                ct.c_int32,
+                *argtypes[3:],
+                ct.POINTER(ct.c_void_p),
+            ]
+            self.segment_call.restype = ct.c_int
+            self.segment_free.argtypes = [ct.c_void_p]
+            self.segment_free.restype = None
+        else:
+            self.segment_call = None
         self.free = self.dll.ps_functions_free
         self.free.argtypes = [ct.c_void_p]
         self.free.restype = None
 
-    def _invoke(self, call, sig, payload, seed, chain, threads):
+    def _invoke(self, call, sig, payload, seed, chain, threads, *, copy=True):
         if len(payload) > 2**30:
             raise ValueError("Standalone function input exceeds the 1 GiB ABI limit")
-        output = ct.c_void_p()
-        size = ct.c_size_t()
-        error = ct.create_string_buffer(8192)
         # bytearray owns contiguous writable storage. Pass it directly to the
         # synchronous native call rather than allocating another full bytes copy.
         if isinstance(payload, bytearray) and payload:
@@ -475,27 +584,60 @@ class _Library:
             pointer = ct.c_char_p(ct.addressof(backing))
         else:
             pointer = bytes(payload) if isinstance(payload, bytearray) else payload
+        return self._request(
+            call, (sig.index, pointer, len(payload), seed, chain, threads), copy=copy
+        )
+
+    def _request(self, call, args, *, copy, owner_free=None):
+        output = ct.c_void_p()
+        size = ct.c_size_t()
+        error = ct.create_string_buffer(8192)
+        owner = ct.c_void_p() if owner_free is not None else output
+        free = self.free if owner_free is None else owner_free
+        extra = (ct.byref(owner),) if owner_free is not None else ()
         try:
-            status = call(
-                sig.index,
-                pointer,
-                len(payload),
-                seed,
-                chain,
-                threads,
-                ct.byref(output),
-                ct.byref(size),
-                error,
-                len(error),
-            )
+            status = call(*args, ct.byref(output), ct.byref(size), error, len(error), *extra)
             if status:
                 raise RuntimeError(error.value.decode("utf-8", errors="replace"))
-            if not output.value or not 8 <= size.value <= 2**30:
+            if not output.value or not owner.value or not 8 <= size.value <= _ABI_LIMIT:
                 raise RuntimeError("Invalid standalone Stan function result")
-            return _Reader(ct.string_at(output, size.value))
+            # Native result memory survives exactly as long as any exported
+            # NumPy view. A finalizer holds the DLL/free function alive too.
+            # Never free this allocation in the finally block after transfer.
+            backing = (ct.c_ubyte * size.value).from_address(output.value)
+            finalizer = weakref.finalize(backing, free, owner.value)
+            finalizer.atexit = False  # OS reclaims live views at interpreter shutdown.
+            owner.value = None
+            return _Reader(memoryview(backing).cast("B").toreadonly(), copy=copy)
         finally:
-            if output.value:
-                self.free(output)
+            if owner.value:
+                free(owner)
+
+    def _borrow(self, sig, rows, seed, chain, threads, *, batch=False, workers=1):
+        if self.segment_call is None:
+            return None
+        try:
+            segments = _Segments(sig, rows)
+        except _TooManySegments:
+            # Highly nested input can cost more in descriptors than copying.
+            return None
+        return self._request(
+            self.segment_call,
+            (
+                sig.index,
+                segments.frames,
+                len(segments.frames),
+                segments.offsets,
+                segments.rows,
+                int(batch),
+                int(workers > 1),
+                seed,
+                chain,
+                workers if workers > 1 else threads,
+            ),
+            copy=False,
+            owner_free=self.segment_free,
+        )
 
     @staticmethod
     def _finish(reader, message_sink=None):
@@ -508,15 +650,17 @@ class _Library:
                 message_sink.append(messages)
 
     @staticmethod
-    def _read_row(reader, sig, secondary_result):
-        result = _result(reader, sig.result)
+    def _read_row(reader, sig, secondary_result, *, scalar_view=False):
+        result = _result(reader, sig.result, scalar_view=scalar_view)
         if secondary_result is not None:
-            result = (result, _result(reader, secondary_result))
+            result = (result, _result(reader, secondary_result, scalar_view=scalar_view))
         return result
 
-    def evaluate(self, sig, args, seed, chain, threads, *, secondary_result=None):
-        payload = _encode_arguments(sig, args)
-        reader = self._invoke(self.call, sig, payload, seed, chain, threads)
+    def evaluate(self, sig, args, seed, chain, threads, *, secondary_result=None, copy=True):
+        reader = None if copy else self._borrow(sig, [args], seed, chain, threads)
+        if reader is None:
+            payload = _encode_arguments(sig, args)
+            reader = self._invoke(self.call, sig, payload, seed, chain, threads, copy=copy)
         result = self._read_row(reader, sig, secondary_result)
         self._finish(reader)
         return result
@@ -535,14 +679,22 @@ class _Library:
         return call, compact
 
     def evaluate_batch(
-        self, sig, rows, threads, *, secondary_result=None, workers=1, message_sink=None
+        self, sig, rows, threads, *, secondary_result=None, workers=1, message_sink=None, copy=True
     ):
-        call, compact = self._batch_entry(rows, workers)
-        payload = _batch_payload(sig, rows, compact=compact)
-        reader = self._invoke(call, sig, payload, 0, 1, workers if workers > 1 else threads)
+        reader = (
+            None if copy else self._borrow(sig, rows, 0, 1, threads, batch=True, workers=workers)
+        )
+        if reader is None:
+            call, compact = self._batch_entry(rows, workers)
+            payload = _batch_payload(sig, rows, compact=compact)
+            reader = self._invoke(
+                call, sig, payload, 0, 1, workers if workers > 1 else threads, copy=copy
+            )
         if reader.count() != len(rows):
             raise RuntimeError("Invalid standalone function batch result count")
-        results = [self._read_row(reader, sig, secondary_result) for _ in rows]
+        results = [
+            self._read_row(reader, sig, secondary_result, scalar_view=not copy) for _ in rows
+        ]
         self._finish(reader, message_sink)
         return results
 
@@ -577,7 +729,47 @@ def _encode_arguments(sig, args):
     return b"".join(_encode_array(array, t) for array, t in zip(args, sig.arguments, strict=True))
 
 
-def _stack_batch(results, t=None):
+def _native_owner(array):
+    # Only trust our ctypes-backed native result views, not arbitrary NumPy
+    # stride-trick arrays. Read-only buffer protocol preserves the owner.
+    base = array
+    while isinstance(base, np.ndarray):
+        base = base.base
+    return base.obj if isinstance(base, memoryview) and isinstance(base.obj, ct.Array) else None
+
+
+def _view_batch(results):
+    """Strided view over same-shaped native rows, skipping per-row headers."""
+    first = results[0]
+    if not isinstance(first, np.ndarray) or not first.nbytes or not first.flags.c_contiguous:
+        return None
+    owner = _native_owner(first)
+    if owner is None or first.flags.writeable:
+        return None
+    if len(results) == 1:
+        return first[np.newaxis]
+    if not isinstance(results[1], np.ndarray):
+        return None
+    stride = results[1].ctypes.data - first.ctypes.data
+    if stride < first.nbytes or any(
+        not isinstance(row, np.ndarray)
+        or row.dtype != first.dtype
+        or row.shape != first.shape
+        or not row.flags.c_contiguous
+        or _native_owner(row) is not owner
+        or row.ctypes.data != first.ctypes.data + i * stride
+        for i, row in enumerate(results)
+    ):
+        return None
+    offset = first.ctypes.data - ct.addressof(owner)
+    if offset < 0 or offset + (len(results) - 1) * stride + first.nbytes > ct.sizeof(owner):
+        return None
+    return np.lib.stride_tricks.as_strided(
+        first, shape=(len(results), *first.shape), strides=(stride, *first.strides), writeable=False
+    )
+
+
+def _stack_batch(results, t=None, *, copy=True):
     if t is not None and t.base == "tuple":
         shape = _value_shape(results[0], t)
         if any(_value_shape(item, t) != shape for item in results):
@@ -586,12 +778,16 @@ def _stack_batch(results, t=None):
             # Keep array-of-tuples rows as lists, without coercion to object arrays.
             return results
         return tuple(
-            _stack_batch(list(items), field)
+            _stack_batch(list(items), field, copy=copy)
             for items, field in zip(zip(*results, strict=True), t.fields, strict=True)
         )
     try:
+        if not copy:
+            view = _view_batch(results)
+            if view is not None and (t is None or view.dtype == t.dtype):
+                return view
         out = np.stack(results)
-        return out if t is None else out.astype(t.dtype, copy=False)
+        return _result_array(out if t is None else out.astype(t.dtype, copy=False), copy)
     except ValueError as exc:
         raise ValueError("Standalone batch requires equal result shapes for every row") from exc
 
@@ -665,25 +861,48 @@ def _chunk_count(remaining, base, per_row, output_bytes, options):
     )
 
 
-def _execute_batch(
-    library, sig, rows, threads, options, *, secondary_result=None, output_bytes=None, validate=None
+@dataclass(frozen=True)
+class FunctionBatchChunk:
+    """A half-open range of batch rows and the usual batch result for them."""
+
+    start: int
+    stop: int
+    result: object
+
+
+def _iter_batch_chunks(
+    library,
+    sig,
+    rows,
+    threads,
+    options,
+    *,
+    secondary_result=None,
+    output_bytes=None,
+    validate=None,
+    copy=True,
+    messages=None,
+    materialized=False,
 ):
-    """Chunk a validated homogeneous batch and fill final arrays in row order."""
     size = len(rows)
     if output_bytes is None and secondary_result is None:
         output_bytes = _fixed_wire_size(sig.result)
-    if output_bytes is not None and size * output_bytes + 16 > _ABI_LIMIT:
-        raise ValueError(
-            "Standalone function materialized batch output exceeds the 1 GiB ABI limit"
-        )
+
+    def check_limit():
+        if materialized and output_bytes is not None and size * output_bytes + 16 > _ABI_LIMIT:
+            raise ValueError(
+                "Standalone function materialized batch output exceeds the 1 GiB ABI limit"
+            )
+
+    check_limit()
     _, compact = library._batch_entry(rows, options.workers)
     base, per_row = _batch_input_sizes(sig, rows, compact)
-    messages = []
-    primary, secondary, expected_shape = None, None, None
+    expected_shape = None
     start = 0
     while start < size:
         count = _chunk_count(size - start, base, per_row, output_bytes, options)
         stop = start + count
+        chunk_messages = []
         try:
             results = library.evaluate_batch(
                 sig,
@@ -691,7 +910,8 @@ def _execute_batch(
                 threads,
                 secondary_result=secondary_result,
                 workers=options.workers,
-                message_sink=messages,
+                message_sink=chunk_messages,
+                **({} if copy else {"copy": False}),
             )
         except RuntimeError as exc:
             match = re.match(r"Standalone batch row (\d+): (.*)", str(exc), re.S)
@@ -710,8 +930,6 @@ def _execute_batch(
             for row, value in enumerate(values):
                 validate(value, derivatives[row] if derivatives is not None else None)
             del value
-        # _stack_batch validates every shape inside a chunk, including tuple
-        # fields. Compare the first row against prior chunks as well.
         shape = (
             _value_shape(values[0], sig.result),
             _value_shape(derivatives[0], secondary_result)
@@ -726,31 +944,83 @@ def _execute_batch(
             output_bytes = _wire_size(values[0], sig.result)
             if secondary_result is not None:
                 output_bytes += _wire_size(derivatives[0], secondary_result)
-            if size * output_bytes + 16 > _ABI_LIMIT:
-                raise ValueError(
-                    "Standalone function materialized batch output exceeds the 1 GiB ABI limit"
-                )
-        value_chunk = _stack_batch(list(values), sig.result)
+            check_limit()
+        value_chunk = _stack_batch(list(values), sig.result, copy=copy)
         derivative_chunk = (
-            _stack_batch(derivatives, secondary_result) if secondary_result is not None else None
+            _stack_batch(derivatives, secondary_result, copy=copy)
+            if secondary_result is not None
+            else None
         )
-        if count == size:
-            primary, secondary = value_chunk, derivative_chunk
+        # Release row wrappers before publishing. Any zero-copy array itself
+        # retains the backing allocation, even after the iterator closes.
+        del results, values, derivatives
+        if messages is None:
+            for message in chunk_messages:
+                print(message, end="")
+        else:
+            messages.extend(chunk_messages)
+        del chunk_messages
+        yield start, stop, value_chunk, derivative_chunk
+        del value_chunk, derivative_chunk
+        start = stop
+
+
+def _execute_batch(
+    library,
+    sig,
+    rows,
+    threads,
+    options,
+    *,
+    secondary_result=None,
+    output_bytes=None,
+    validate=None,
+    copy=True,
+    stream=False,
+):
+    """Stream native chunks or fill final arrays in row order."""
+
+    def chunks(messages=None, materialized=False):
+        return _iter_batch_chunks(
+            library,
+            sig,
+            rows,
+            threads,
+            options,
+            secondary_result=secondary_result,
+            output_bytes=output_bytes,
+            validate=validate,
+            copy=copy,
+            messages=messages,
+            materialized=materialized,
+        )
+
+    if stream:
+        return (
+            FunctionBatchChunk(
+                start, stop, (value, derivative) if secondary_result is not None else value
+            )
+            for start, stop, value, derivative in chunks()
+        )
+    size = len(rows)
+    messages = []
+    primary, secondary = None, None
+    for start, stop, value, derivative in chunks(messages, True):
+        if stop - start == size:
+            primary, secondary = value, derivative
         else:
             if start == 0:
-                primary = _batch_storage(value_chunk, sig.result, size)
+                primary = _batch_storage(value, sig.result, size)
                 if secondary_result is not None:
-                    secondary = _batch_storage(derivative_chunk, secondary_result, size)
-            _store_batch(primary, value_chunk, sig.result, start, stop)
+                    secondary = _batch_storage(derivative, secondary_result, size)
+            _store_batch(primary, value, sig.result, start, stop)
             if secondary_result is not None:
-                _store_batch(secondary, derivative_chunk, secondary_result, start, stop)
-        # Drop decoded row objects and temporary stacked arrays before the
-        # next native invocation (the final arrays are already filled).
-        del results, values, derivatives, value_chunk, derivative_chunk
-        start = stop
+                _store_batch(secondary, derivative, secondary_result, start, stop)
+        del value, derivative
     for message in messages:
         print(message, end="")
-    return (primary, secondary) if secondary_result is not None else primary
+    result = (primary, secondary) if secondary_result is not None else primary
+    return result if copy else _readonly(result)
 
 
 def _empty_batch_result(t, shape):
@@ -895,6 +1165,25 @@ class StanFunction:
             )
         return StanFunction(self._library, selected, self._gradient_compiler)
 
+    def prepare(self, method="gradient", *, wrt=None):
+        """Compile a derivative variant without evaluating a function.
+
+        Select an exact overload first if this callable has multiple signatures.
+        The successfully built variant is recorded when its collection is saved.
+        """
+        from ._function_bundle import _METHODS
+        from ._function_gradient import _active_arguments
+
+        if method not in _METHODS:
+            raise ValueError("Unknown standalone derivative method")
+        if len(self._signatures) != 1:
+            raise TypeError("Select one Stan overload before preparing derivatives")
+        if self._gradient_compiler is None:
+            raise RuntimeError("No standalone derivative compiler is attached to this callable")
+        sig = self._signatures[0]
+        active = _active_arguments(sig, wrt, method)
+        self._gradient_compiler._library(sig, active, method)
+
     def _resolve(self, args):
         matches, errors = [], []
         for sig in self._signatures:
@@ -919,7 +1208,7 @@ class StanFunction:
             )
         return best[0]
 
-    def gradient(self, *args, wrt=None, threads=1):
+    def gradient(self, *args, wrt=None, threads=1, copy=True):
         """Return (value, gradient) for a deterministic scalar-real function.
 
         ``wrt`` is a zero-based argument index or an ordered sequence of
@@ -929,12 +1218,13 @@ class StanFunction:
         (real, imaginary). Keep data-only arguments passive by specifying ``wrt``.
         The first call compiles a separate native reverse-mode variant.
         """
+        _check_copy(copy)
         sig, values = self._resolve(args)
         if self._gradient_compiler is None:
             raise RuntimeError("No standalone gradient compiler is attached to this callable")
-        return self._gradient_compiler.evaluate(sig, values, wrt, threads)
+        return self._gradient_compiler.evaluate(sig, values, wrt, threads, copy=copy)
 
-    def jacobian(self, *args, wrt=None, threads=1):
+    def jacobian(self, *args, wrt=None, threads=1, copy=True):
         """Return (value, Jacobian) for a deterministic differentiable function.
 
         Value retains its ordinary shape; Jacobian has shape (M, N) where M
@@ -943,12 +1233,13 @@ class StanFunction:
         coordinates. Both axes use C order, with input arguments concatenated
         in ``wrt`` order as in ``gradient``.
         """
+        _check_copy(copy)
         sig, values = self._resolve(args)
         if self._gradient_compiler is None:
             raise RuntimeError("No standalone derivative compiler is attached to this callable")
-        return self._gradient_compiler.jacobian(sig, values, wrt, threads)
+        return self._gradient_compiler.jacobian(sig, values, wrt, threads, copy=copy)
 
-    def hessian(self, *args, wrt=None, threads=1):
+    def hessian(self, *args, wrt=None, threads=1, copy=True):
         """Return (value, gradient, Hessian) for a deterministic scalar-real function.
 
         Uses Stan mixed forward-over-reverse AD, not numerical differences.
@@ -956,44 +1247,52 @@ class StanFunction:
         (N,) and (N, N), in the same argument/C order as ``gradient``.
         A second-order native variant is compiled lazily.
         """
+        _check_copy(copy)
         sig, values = self._resolve(args)
         if self._gradient_compiler is None:
             raise RuntimeError("No standalone derivative compiler is attached to this callable")
-        return self._gradient_compiler.hessian(sig, values, wrt, threads)
+        return self._gradient_compiler.hessian(sig, values, wrt, threads, copy=copy)
 
-    def hvp(self, *args, direction, wrt=None, threads=1):
+    def hvp(self, *args, direction, wrt=None, threads=1, copy=True):
         """Return (value, gradient, Hessian @ direction), without a dense Hessian.
 
         ``direction`` is a flat real vector in the same argument/C order as
         ``gradient``. Uses a mixed-mode tape and two reverse sweeps.
         """
+        _check_copy(copy)
         sig, values = self._resolve(args)
         if self._gradient_compiler is None:
             raise RuntimeError("No standalone derivative compiler is attached to this callable")
-        return self._gradient_compiler.hvp(sig, values, direction, wrt, threads)
+        return self._gradient_compiler.hvp(sig, values, direction, wrt, threads, copy=copy)
 
-    def jvp(self, *args, direction, wrt=None, threads=1):
+    def jvp(self, *args, direction, wrt=None, threads=1, copy=True):
         """Return (value, J @ direction) using a single forward-mode call.
 
         The real direction has length N; the product has length M. Both
         use the same flattened real/complex/tuple coordinates as jacobian.
         No dense Jacobian is constructed by this method.
         """
+        _check_copy(copy)
         sig, values = self._resolve(args)
         if self._gradient_compiler is None:
             raise RuntimeError("No standalone derivative compiler is attached to this callable")
-        return self._gradient_compiler.product(sig, values, direction, wrt, threads, "jvp")
+        return self._gradient_compiler.product(
+            sig, values, direction, wrt, threads, "jvp", copy=copy
+        )
 
-    def vjp(self, *args, cotangent, wrt=None, threads=1):
+    def vjp(self, *args, cotangent, wrt=None, threads=1, copy=True):
         """Return (value, J.T @ cotangent) with a single reverse sweep.
 
         The real cotangent has length M in output coordinate order; the
         product has length N in selected argument order. No dense Jacobian.
         """
+        _check_copy(copy)
         sig, values = self._resolve(args)
         if self._gradient_compiler is None:
             raise RuntimeError("No standalone derivative compiler is attached to this callable")
-        return self._gradient_compiler.product(sig, values, cotangent, wrt, threads, "vjp")
+        return self._gradient_compiler.product(
+            sig, values, cotangent, wrt, threads, "vjp", copy=copy
+        )
 
     def _batch_rows(self, args, broadcast):
         if isinstance(broadcast, (int, np.integer)):
@@ -1094,6 +1393,8 @@ class StanFunction:
         chunk_bytes=_DEFAULT_CHUNK_BYTES,
         chunk_rows=_DEFAULT_CHUNK_ROWS,
         result_shape=None,
+        copy=True,
+        stream=False,
     ):
         """Evaluate a homogeneous deterministic batch in native chunks.
 
@@ -1108,7 +1409,14 @@ class StanFunction:
         materialized output retains the 1 GiB wire-size limit. Dynamic output
         shapes are learned from the first real row. No evaluation occurs for
         zero rows; ``result_shape`` then declares dynamic result dimensions.
+        ``copy=False`` opts into borrowed inputs and read-only outputs, using
+        views where layout permits. Do not modify input arrays during calls.
+        ``stream=True`` returns a chunk iterator instead of a full result;
+        prefer ``iter_batch`` to defer all work until iteration starts.
         """
+        _check_copy(copy)
+        if not isinstance(stream, bool):
+            raise TypeError("stream must be a boolean")
         if method not in ("value", "gradient", "jacobian", "hessian", "hvp", "jvp", "vjp"):
             raise ValueError("Unknown standalone batch method")
         if method not in {"hvp", "jvp"} and direction is not None:
@@ -1128,8 +1436,11 @@ class StanFunction:
             raise ValueError("result_shape is only supported for zero-row batches")
         if method == "value":
             if not len(rows):
-                return _empty_batch_result(sig.result, result_shape)[0]
-            return _execute_batch(self._library, sig, rows, threads, options)
+                value = _empty_batch_result(sig.result, result_shape)[0]
+                return iter(()) if stream else _result_array(value, copy)
+            return _execute_batch(
+                self._library, sig, rows, threads, options, copy=copy, stream=stream
+            )
         if self._gradient_compiler is None:
             raise RuntimeError("No standalone derivative compiler is attached to this callable")
         return self._gradient_compiler.batch(
@@ -1141,9 +1452,21 @@ class StanFunction:
             cotangent if method == "vjp" else direction,
             options,
             result_shape=result_shape,
+            copy=copy,
+            stream=stream,
         )
 
-    def __call__(self, *args, seed=None, chain=1, threads=1):
+    def iter_batch(self, *args, **kwargs):
+        """Lazily yield FunctionBatchChunk(start, stop, result) in row order.
+
+        Uses the same options as batch, but never allocates the full result.
+        Earlier chunks and their print messages remain visible if a later
+        chunk fails. Input columns are retained until iteration finishes.
+        """
+        yield from self.batch(*args, **kwargs, stream=True)
+
+    def __call__(self, *args, seed=None, chain=1, threads=1, copy=True):
+        _check_copy(copy)
         sig, values = self._resolve(args)
         if sig.rng and seed is None:
             raise ValueError("Stan RNG functions require an explicit seed")
@@ -1152,19 +1475,38 @@ class StanFunction:
         seed = 0 if seed is None else _integer(seed, "seed", 0, 2**32 - 1)
         chain = _integer(chain, "chain", 1, 2**32 - 1)
         threads = _integer(threads, "threads", 1, 2**31 - 1)
-        return self._library.evaluate(sig, values, seed, chain, threads)
+        return self._library.evaluate(
+            sig, values, seed, chain, threads, **({} if copy else {"copy": False})
+        )
 
 
 class StanFunctions(Mapping):
     """Read-only name-to-callable mapping with convenient attribute access."""
 
-    def __init__(self, path, signatures, unsupported, build_info, gradient_compiler=None):
+    def __init__(
+        self,
+        path,
+        signatures,
+        unsupported,
+        build_info,
+        gradient_compiler=None,
+        *,
+        source_files=None,
+        stanc_options=(),
+        build_options=None,
+    ):
+        self._source_files = None if source_files is None else dict(source_files)
+        self._stanc_options = tuple(stanc_options)
+        self._build_options = None if build_options is None else dict(build_options)
+        self._gradient_compiler = gradient_compiler
+        self._signatures = tuple(signatures)
+        self._saved_variants = ()
         self.library_path = Path(path)
         self.build_info = dict(build_info)
         self.unsupported = dict(unsupported)
         library = _loaded_library(str(self.library_path.resolve()))
         groups = {}
-        for sig in signatures:
+        for sig in self._signatures:
             groups.setdefault(sig.name, []).append(sig)
         self._functions = {
             name: StanFunction(library, group, gradient_compiler) for name, group in groups.items()
@@ -1185,12 +1527,108 @@ class StanFunctions(Mapping):
         except KeyError:
             raise AttributeError(name) from None
 
+    @property
+    def prepared_derivatives(self):
+        """Successfully loaded or compiled derivatives in this collection."""
+        if self._gradient_compiler is None:
+            return ()
+        by_index = {sig.index: sig for sig in self._signatures}
+        return tuple(
+            {
+                "name": by_index[i].name,
+                "types": list(by_index[i].types),
+                "method": method,
+                "wrt": list(active),
+            }
+            for i, active, method in self._gradient_compiler.prepared()
+        )
+
+    def save(self, path):
+        """Save frozen sources and derivative metadata to a portable ZIP.
+
+        Native binaries remain in the local build cache, not the archive.
+        Loading on a compatible prepared toolchain reuses that cache; a new
+        machine or cleared cache requires rebuilding trusted Stan sources.
+        """
+        from . import _function_bundle
+
+        if self._source_files is None or self._build_options is None:
+            raise ValueError("Standalone functions have no frozen source snapshot")
+        variants = {}
+        for variant in (*self._saved_variants, *self.prepared_derivatives):
+            key = (
+                variant["name"],
+                tuple(variant["types"]),
+                variant["method"],
+                tuple(variant["wrt"]),
+            )
+            variants[key] = variant
+        return _function_bundle.write(
+            path,
+            self._source_files,
+            self._stanc_options,
+            self._build_options,
+            [variants[k] for k in sorted(variants)],
+        )
+
+    @classmethod
+    def load(
+        cls,
+        path,
+        *,
+        stan_home=None,
+        build_jobs=None,
+        build_profile=None,
+        cpu_target=None,
+        lto=None,
+        warm=False,
+    ):
+        """Load a trusted source bundle, optionally preparing saved derivatives."""
+        from . import _function_bundle
+        from ._function_gradient import _active_arguments
+
+        if not isinstance(warm, bool):
+            raise TypeError("warm must be a boolean")
+        metadata, files = _function_bundle.read(path)
+        options = metadata["build_options"]
+        functions = _compile_snapshot(
+            files,
+            stan_home=stan_home,
+            stanc_options=metadata["stanc_options"],
+            build_jobs=build_jobs,
+            build_profile=options["build_profile"] if build_profile is None else build_profile,
+            cpu_target=options["cpu_target"] if cpu_target is None else cpu_target,
+            lto=options["lto"] if lto is None else lto,
+        )
+        variants = []
+        # Validate all saved derivative signatures before warming any of them.
+        for variant in metadata["derivatives"]:
+            try:
+                function = functions[variant["name"]].overload(*variant["types"])
+                active = _active_arguments(
+                    function._signatures[0], variant["wrt"], variant["method"]
+                )
+            except (KeyError, ValueError, TypeError) as exc:
+                raise ValueError("Function bundle derivative does not match its source") from exc
+            variants.append((function, variant["method"], active))
+        functions._saved_variants = tuple(metadata["derivatives"])
+        if warm:
+            for function, method, active in variants:
+                function.prepare(method, wrt=active)
+        return functions
+
+
+load_functions = StanFunctions.load
+
 
 def _compile_snapshot(
     files, *, stan_home, stanc_options, build_jobs, build_profile, cpu_target, lto
 ):
     root = _build._root_path(stan_home)
     _bundle._validate(files, None)
+    stanc_options = tuple(stanc_options)
+    build_profile, cpu_target, _ = _build._build_settings(build_profile, cpu_target, "first")
+    lto = _build._lto_setting(lto)
     info = {}
     cpp, messages = _build._translate(
         files, root, stanc_options, jobs=build_jobs, info=info, standalone=True
@@ -1222,7 +1660,16 @@ def _compile_snapshot(
         cpu_target=cpu_target,
         lto=lto,
     )
-    return StanFunctions(library, signatures, unsupported, native_info, gradient_compiler)
+    return StanFunctions(
+        library,
+        signatures,
+        unsupported,
+        native_info,
+        gradient_compiler,
+        source_files=files,
+        stanc_options=stanc_options,
+        build_options={"build_profile": build_profile, "cpu_target": cpu_target, "lto": lto},
+    )
 
 
 def compile_functions(

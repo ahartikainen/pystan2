@@ -502,6 +502,11 @@ class GradientCompiler:
         self._libraries = {}
         self._lock = Lock()
 
+    def prepared(self):
+        """Return a stable snapshot of successful compiled variant keys."""
+        with self._lock:
+            return tuple(sorted(self._libraries))
+
     def _library(self, sig, active, method="gradient"):
         key = (sig.index, active, method)
         with self._lock:
@@ -537,7 +542,7 @@ class GradientCompiler:
                 self._libraries[key] = _functions._loaded_library(str(path.resolve()))
             return self._libraries[key]
 
-    def evaluate(self, sig, values, wrt, threads):
+    def evaluate(self, sig, values, wrt, threads, *, copy=True):
         active = _active_arguments(sig, wrt)
         threads = _functions._integer(threads, "threads", 1, 2**31 - 1)
         expected = 1 + sum(_functions._coordinates(values[i], sig.arguments[i]) for i in active)
@@ -547,12 +552,12 @@ class GradientCompiler:
             raise ValueError("Standalone function gradient exceeds the 1 GiB ABI limit")
         library = self._library(sig, active)
         wire = replace(sig, index=0, result=_functions._type("std::vector<double>"))
-        result = library.evaluate(wire, values, 0, 1, threads)
+        result = library.evaluate(wire, values, 0, 1, threads, **({} if copy else {"copy": False}))
         if result.shape != (expected,):
             raise RuntimeError("Invalid standalone function gradient result shape")
         return float(result[0]), result[1:]
 
-    def jacobian(self, sig, values, wrt, threads):
+    def jacobian(self, sig, values, wrt, threads, *, copy=True):
         active = _active_arguments(sig, wrt, "jacobian")
         threads = _functions._integer(threads, "threads", 1, 2**31 - 1)
         n = sum(_functions._coordinates(values[i], sig.arguments[i]) for i in active)
@@ -564,12 +569,13 @@ class GradientCompiler:
             1,
             threads,
             secondary_result=_functions._type("Eigen::Matrix<double,-1,-1>"),
+            **({} if copy else {"copy": False}),
         )
         if jac.shape != (_functions._coordinates(value, sig.result), n):
             raise RuntimeError("Invalid standalone function Jacobian result shape")
         return value, jac
 
-    def hessian(self, sig, values, wrt, threads):
+    def hessian(self, sig, values, wrt, threads, *, copy=True):
         active = _active_arguments(sig, wrt, "hessian")
         threads = _functions._integer(threads, "threads", 1, 2**31 - 1)
         n = sum(_functions._coordinates(values[i], sig.arguments[i]) for i in active)
@@ -578,7 +584,7 @@ class GradientCompiler:
             raise ValueError("Standalone function Hessian exceeds the 1 GiB ABI limit")
         library = self._library(sig, active, "hessian")
         wire = replace(sig, index=0, result=_functions._type("std::vector<double>"))
-        result = library.evaluate(wire, values, 0, 1, threads)
+        result = library.evaluate(wire, values, 0, 1, threads, **({} if copy else {"copy": False}))
         if result.shape != (expected,):
             raise RuntimeError("Invalid standalone function Hessian result shape")
         return float(result[0]), result[1 : 1 + n], result[1 + n :].reshape(n, n)
@@ -601,7 +607,7 @@ class GradientCompiler:
             arguments=(*sig.arguments, _functions._type("Eigen::Matrix<double,-1,1>")),
         )
 
-    def hvp(self, sig, values, direction, wrt, threads):
+    def hvp(self, sig, values, direction, wrt, threads, *, copy=True):
         active = _active_arguments(sig, wrt, "hvp")
         threads = _functions._integer(threads, "threads", 1, 2**31 - 1)
         n = sum(_functions._coordinates(values[i], sig.arguments[i]) for i in active)
@@ -609,12 +615,19 @@ class GradientCompiler:
         if (1 + 2 * n) * 8 + 16 > 2**30:
             raise ValueError("Standalone function HVP exceeds the 1 GiB ABI limit")
         library = self._library(sig, active, "hvp")
-        result = library.evaluate(self._hvp_wire(sig), [*values, direction], 0, 1, threads)
+        result = library.evaluate(
+            self._hvp_wire(sig),
+            [*values, direction],
+            0,
+            1,
+            threads,
+            **({} if copy else {"copy": False}),
+        )
         if result.shape != (1 + 2 * n,):
             raise RuntimeError("Invalid standalone function HVP result shape")
         return float(result[0]), result[1 : 1 + n], result[1 + n :]
 
-    def product(self, sig, values, direction, wrt, threads, method):
+    def product(self, sig, values, direction, wrt, threads, method, *, copy=True):
         active = _active_arguments(sig, wrt, method)
         threads = _functions._integer(threads, "threads", 1, 2**31 - 1)
         n = sum(_functions._coordinates(values[i], sig.arguments[i]) for i in active)
@@ -629,14 +642,33 @@ class GradientCompiler:
         wire = replace(sig, index=0, arguments=(*sig.arguments, t))
         library = self._library(sig, active, method)
         value, product = library.evaluate(
-            wire, [*values, direction], 0, 1, threads, secondary_result=t
+            wire,
+            [*values, direction],
+            0,
+            1,
+            threads,
+            secondary_result=t,
+            **({} if copy else {"copy": False}),
         )
         expected = _functions._coordinates(value, sig.result) if method == "jvp" else n
         if product.shape != (expected,):
             raise RuntimeError(f"Invalid standalone function {method} result shape")
         return value, product
 
-    def batch(self, sig, rows, wrt, threads, method, direction, options, *, result_shape=None):
+    def batch(
+        self,
+        sig,
+        rows,
+        wrt,
+        threads,
+        method,
+        direction,
+        options,
+        *,
+        result_shape=None,
+        copy=True,
+        stream=False,
+    ):
         active = _active_arguments(sig, wrt, method)
         b = len(rows)
         if b:
@@ -669,7 +701,14 @@ class GradientCompiler:
             output_bytes = (words + 1) * 8
         # Preserve the limit for materialized results, including the previous
         # dense Hessian preflight (before lazy compilation).
-        if b and output_bytes is not None and b * output_bytes + 16 > _functions._ABI_LIMIT:
+        if (
+            b
+            and output_bytes is not None
+            and (
+                output_bytes + 16 > _functions._ABI_LIMIT
+                or (not stream and b * output_bytes + 16 > _functions._ABI_LIMIT)
+            )
+        ):
             raise ValueError("Standalone derivative batch exceeds the 1 GiB ABI limit")
         if method in {"hvp", "jvp", "vjp"}:
             width = m if method == "vjp" else n
@@ -690,14 +729,20 @@ class GradientCompiler:
                 raise ValueError(f"{label} must have shape ({dim},) or ({b}, {dim})")
             wire = replace(wire, arguments=(*sig.arguments, vector))
         if b == 0:
+            if stream:
+                return iter(())
             if method == "jacobian":
-                return value, np.empty((0, m, n))
-            if method in {"jvp", "vjp"}:
-                return value, np.empty((0, m if method == "jvp" else n))
-            gradient = np.empty((0, n))
-            if method == "gradient":
-                return value, gradient
-            return value, gradient, np.empty((0, n, n) if method == "hessian" else (0, n))
+                result = value, np.empty((0, m, n))
+            elif method in {"jvp", "vjp"}:
+                result = value, np.empty((0, m if method == "jvp" else n))
+            else:
+                gradient = np.empty((0, n))
+                result = (
+                    (value, gradient)
+                    if method == "gradient"
+                    else (value, gradient, np.empty((0, n, n) if method == "hessian" else (0, n)))
+                )
+            return result if copy else _functions._readonly(result)
         library = self._library(sig, active, method)
 
         def validate(value, derivative):
@@ -718,12 +763,26 @@ class GradientCompiler:
             secondary_result=secondary,
             output_bytes=output_bytes,
             validate=validate,
+            copy=copy,
+            stream=stream,
         )
         if structured:
             return result
-        flat = result
-        value, gradient = flat[:, 0], flat[:, 1 : 1 + n]
-        if method == "gradient":
-            return value, gradient
-        second = flat[:, 1 + n :]
-        return value, gradient, second.reshape(b, n, n) if method == "hessian" else second
+
+        def unpack(flat):
+            value, gradient = flat[:, 0], flat[:, 1 : 1 + n]
+            if method == "gradient":
+                return value, gradient
+            second = flat[:, 1 + n :]
+            return (
+                value,
+                gradient,
+                second.reshape(len(flat), n, n) if method == "hessian" else second,
+            )
+
+        if stream:
+            return (
+                _functions.FunctionBatchChunk(chunk.start, chunk.stop, unpack(chunk.result))
+                for chunk in result
+            )
+        return unpack(result)

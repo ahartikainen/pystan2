@@ -609,9 +609,11 @@ Tuple fields retain their individual shapes and dtypes and do not become object
 arrays. Tuple-array inputs and outputs are represented structurally, rather than
 coerced to a rectangular numeric array. Complex coordinates are stored as two
 binary64 words (real, imaginary) per element.
-The binary transport preserves IEEE binary64 values without decimal encoding,
-but makes copies; it is not a zero-copy NumPy interface. Its input and output
-payloads are limited to 1 GiB each, not a hard memory cap for computation.
+The binary transport preserves IEEE binary64 values without decimal encoding.
+`copy=False` enables borrowed numerical inputs and read-only output views
+where layout permits; the default returns writable copies. See the
+[buffer ownership rules](function-gradients.md#borrowed-numerical-buffers).
+Each call's wire payloads are limited to 1 GiB, not a hard memory cap.
 
 Each `_rng` invocation requires an explicit unsigned 32-bit `seed`, with optional
 `chain` (default 1), and initializes a fresh Stan RNG; repeated calls with the
@@ -644,6 +646,11 @@ remain nested lists per row. Shared argument wire values are transmitted once pe
 Zero-row batches return correctly typed empty outputs without native evaluation;
 container-valued outputs need an explicit `result_shape` when no rows exist to
 establish their dimensions (see the [batch API](function-gradients.md#native-batches)).
+`StanFunction.iter_batch` streams `FunctionBatchChunk` results without a
+full materialized array, including all derivative methods. `StanFunctions.save`
+and `pystan.load_functions` preserve frozen sources and prepared-derivative
+metadata in a portable ZIP with native-cache reuse. See the
+[standalone workflows](function-gradients.md#persistent-function-collections).
 Non-scalar Hessian tensors are not yet exposed.
 This is a separate, versioned C ABI; inference model and checkpoint formats are
 unchanged. Only compile trusted code, as with `StanModel`.

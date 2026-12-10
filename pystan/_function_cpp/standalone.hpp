@@ -26,8 +26,57 @@
 #endif
 
 namespace ps_functions {
-using ps_state::Decoder;
 using ps_state::Encoder;
+// Standalone-only segmented decoder. Keep the checkpoint decoder and its ABI
+// unchanged. Every borrowed segment consists of whole little-endian words.
+struct Segment { const uint8_t* data; size_t size; };
+struct Decoder {
+  const uint8_t* p = nullptr;
+  size_t remaining = 0;
+  const Segment* segments = nullptr;
+  size_t next = 0, count_segments = 0, available = 0;
+  Decoder(const uint8_t* data, size_t n) : p(data), remaining(n), available(n) {
+    if (!data || n > ps_state::max_bytes) throw std::invalid_argument("Invalid standalone input size");
+  }
+  Decoder(const Segment* data, size_t n) : segments(data), count_segments(n) {
+    if (!data && n) throw std::invalid_argument("Missing standalone input segments");
+    for (size_t i = 0; i < n; ++i) {
+      const auto& seg = data[i];
+      if (!seg.data || !seg.size || seg.size % 8 || seg.size > ps_state::max_bytes - remaining)
+        throw std::invalid_argument("Invalid standalone input segment");
+      remaining += seg.size;
+    }
+  }
+  uint64_t u64() {
+    if (remaining < 8) throw std::invalid_argument("Truncated native checkpoint");
+    if (available < 8 && next < count_segments) {
+      const auto& seg = segments[next++];
+      p = seg.data;
+      available = seg.size;
+    }
+    if (available < 8) throw std::invalid_argument("Truncated native checkpoint");
+    uint64_t value = 0;
+    for (unsigned i = 0; i < 8; ++i) value |= uint64_t(p[i]) << (8*i);
+    p += 8;
+    available -= 8;
+    remaining -= 8;
+    return value;
+  }
+  size_t count(size_t upper) {
+    const auto n = u64();
+    if (n > upper) throw std::invalid_argument("Invalid checkpoint count");
+    return static_cast<size_t>(n);
+  }
+  double ieee() {
+    const auto bits = u64();
+    double value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+  }
+  void done() const {
+    if (remaining) throw std::invalid_argument("Trailing native checkpoint bytes");
+  }
+};
 inline void require(bool valid, const char* message) {
   if (!valid) throw std::invalid_argument(message);
 }
@@ -179,7 +228,7 @@ static int ps_functions_batch_impl(bool shared_layout, bool parallel_rows, uint3
     using namespace ps_functions;
     require(result && result_size && threads > 0 && chain > 0, "Invalid standalone batch request");
     std::lock_guard<std::mutex> guard(call_mutex);
-    Decoder batch(input, input_size);
+    ps_state::Decoder batch(input, input_size);
     const size_t count = batch.count(batch.remaining / 8);
     require(count > 0, "Invalid standalone batch count");
     struct Frame { const uint8_t* data = nullptr; size_t size = 0; };
@@ -262,7 +311,7 @@ static int ps_functions_batch_impl(bool shared_layout, bool parallel_rows, uint3
               try {
                 auto f = rows[row];
                 if (shared_layout) {
-                  Decoder varying(f.data, f.size);
+                  ps_state::Decoder varying(f.data, f.size);
                   scratch.clear();
                   for (const auto& common : shared) {
                     Frame part = common;
@@ -397,4 +446,122 @@ extern "C" PS_FUNCTION_EXPORT int ps_functions_batch_shared_parallel(uint32_t in
     size_t* result_size, char* error, size_t error_size) noexcept {
   return ps_functions_batch_impl(true, true, index, input, input_size, seed, chain, workers,
                                  result, result_size, error, error_size);
+}
+
+// Additive ABI-1 input path. Row offsets index borrowed immutable segments;
+// the Python caller keeps all backing arrays alive until this call returns.
+// Output uses the same wire format; a separate opaque owner retains the encoder allocation.
+extern "C" PS_FUNCTION_EXPORT int ps_functions_segments(uint32_t index,
+    const ps_functions::Segment* segments, size_t segment_count,
+    const size_t* offsets, size_t rows, int32_t batch, int32_t parallel,
+    uint32_t seed, uint32_t chain, int32_t threads, uint8_t** result,
+    size_t* result_size, char* error, size_t error_size, void** owner) noexcept {
+  if (result) *result = nullptr;
+  if (result_size) *result_size = 0;
+  if (owner) *owner = nullptr;
+  try {
+    using namespace ps_functions;
+    require(result && result_size && owner && offsets && threads > 0 && chain > 0 &&
+            (batch == 0 || batch == 1) && (parallel == 0 || parallel == 1),
+            "Invalid standalone segmented request");
+    require(rows > 0 && rows <= 65536 && (batch || rows == 1) &&
+            (!parallel || (batch && threads <= 256)) && segment_count <= 1048576 &&
+            (segments || segment_count == 0), "Invalid standalone segmented batch size");
+    require(offsets[0] == 0 && offsets[rows] == segment_count,
+            "Invalid standalone segment offsets");
+    for (size_t row = 0; row < rows; ++row)
+      require(offsets[row] <= offsets[row + 1] && offsets[row + 1] <= segment_count,
+              "Invalid standalone segment offsets");
+    std::lock_guard<std::mutex> guard(call_mutex);
+    Encoder response;
+    if (batch) response.u64(rows);
+    std::ostringstream messages;
+    tbb::task_arena arena(threads);
+    auto evaluate = [&](size_t row, Encoder& out, std::ostream& text, stan::rng_t& rng) {
+      Decoder args(segments ? segments + offsets[row] : nullptr,
+                   offsets[row + 1] - offsets[row]);
+      stan::math::nested_rev_autodiff nested;
+      dispatch(index, args, rng, text, out);
+      args.done();
+    };
+    if (parallel) {
+#ifndef STAN_THREADS
+      throw std::runtime_error("Parallel standalone batches require STAN_THREADS");
+#else
+      struct RowResult { std::vector<uint8_t> bytes; std::string text, error; };
+      std::vector<RowResult> results(rows);
+      size_t retained = 16;
+      std::mutex budget_mutex;
+      arena.execute([&] {
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, rows), [&](const auto& range) {
+          stan::math::ChainableStack stack;
+          for (size_t row = range.begin(); row < range.end(); ++row) {
+            tbb::this_task_arena::isolate([&] {
+              auto& dst = results[row];
+              try {
+                Encoder out;
+                std::ostringstream text;
+                auto rng = stan::services::util::create_rng(seed, chain);
+                evaluate(row, out, text, rng);
+                auto str = text.str();
+                {
+                  std::lock_guard<std::mutex> lock(budget_mutex);
+                  require(out.bytes.size() <= ps_state::max_bytes - retained &&
+                          str.size() <= ps_state::max_bytes - retained - out.bytes.size(),
+                          "Stan function batch output too large");
+                  retained += out.bytes.size() + str.size();
+                }
+                dst.bytes = std::move(out.bytes);
+                dst.text = std::move(str);
+              } catch (const std::exception& e) {
+                dst.error = e.what();
+                if (dst.error.empty()) dst.error = "Unknown standalone exception";
+              } catch (...) { dst.error = "Unknown standalone exception"; }
+            });
+          }
+        });
+      });
+      for (size_t row = 0; row < rows; ++row)
+        if (!results[row].error.empty())
+          throw std::runtime_error("Standalone batch row " + std::to_string(row) + ": " + results[row].error);
+      response.bytes.reserve(retained);
+      for (auto& row : results) {
+        response.bytes.insert(response.bytes.end(), row.bytes.begin(), row.bytes.end());
+        messages << row.text;
+        std::vector<uint8_t>().swap(row.bytes);
+        std::string().swap(row.text);
+      }
+#endif
+    } else arena.execute([&] {
+      stan::math::ChainableStack stack;
+      auto rng = stan::services::util::create_rng(seed, chain);
+      for (size_t row = 0; row < rows; ++row) {
+        try { evaluate(row, response, messages, rng); }
+        catch (const std::exception& e) {
+          if (!batch) throw;
+          throw std::runtime_error("Standalone batch row " + std::to_string(row) + ": " + e.what());
+        } catch (...) {
+          if (!batch) throw;
+          throw std::runtime_error("Unknown standalone exception at batch row " + std::to_string(row));
+        }
+      }
+    });
+    const auto text = messages.str();
+    response.u64(text.size());
+    require(text.size() <= ps_state::max_bytes - response.bytes.size(), "Stan function output too large");
+    response.bytes.insert(response.bytes.end(), text.begin(), text.end());
+    // Transfer the encoder allocation itself, avoiding the final vector-to-
+    // new[] copy. The separate opaque owner is freed by its matching symbol.
+    auto output = std::make_unique<std::vector<uint8_t>>(std::move(response.bytes));
+    *result_size = output->size();
+    *result = output->data();
+    *owner = output.release();
+    return 0;
+  } catch (const std::exception& e) {
+    ps_functions::error(error, error_size, e.what());
+  } catch (...) { ps_functions::error(error, error_size, "Unknown standalone segmented exception"); }
+  return 1;
+}
+extern "C" PS_FUNCTION_EXPORT void ps_functions_segments_free(void* owner) noexcept {
+  delete static_cast<std::vector<uint8_t>*>(owner);
 }

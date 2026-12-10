@@ -144,6 +144,11 @@ def write_bundle(
     metadata["external_names"] = list(external_names)
     if build_options is not None:
         metadata["build_options"] = _validate_build_options(build_options)
+    return _write_archive(path, metadata, files)
+
+
+def _write_archive(path, metadata, files):
+    path = Path(path).expanduser()
     with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".zip", delete=False) as handle:
         temp = Path(handle.name)
     try:

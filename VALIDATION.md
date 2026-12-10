@@ -1948,3 +1948,53 @@ patch base is `ee0d593`; the supplied CI run checked out `0fa7b68f`.
   results remain subject to the 1 GiB limit. Parallel RNG/void batches,
   streaming outputs, and zero-copy output are not included. Windows/macOS,
   the full inference suite and a clean-wheel install were not rerun.
+
+### Persistent standalone bundles, borrowed buffers and streaming output
+
+- Save/load frozen Stan source snapshots and derivative signatures in a
+  checksummed, versioned ZIP. `prepare()` builds selected variants without
+  running the primal. A compatible native cache can be reused; `warm=True`
+  restores saved derivative variants. Archives contain no executable binaries
+  and require a compatible toolchain, including when a cache miss occurs.
+  Source checksums are integrity checks, not authentication; compile trusted
+  sources only. Tests verify a deleted original include file, archive
+  corruption rejection, lazy resave and native library cache reuse.
+- Opt-in `copy=False` borrows compatible NumPy buffers through segmented
+  native requests and exposes read-only native-owned numerical views. Legacy
+  ABI-1 calls and copied, writable output defaults remain. Unsupported input
+  layouts, conversions and some structured results still copy. Multiple
+  materialized chunks require assembly into final storage. Tests verify wire
+  equivalence, pointer identity, native allocation lifetime and exact-once
+  free, malformed requests, exception recovery and concurrent callers. Input
+  buffers must not be mutated or invalidated during borrowed execution.
+- `iter_batch()` streams ordered chunks with explicit half-open row ranges;
+  all seven methods and empty cases retain existing coordinate conventions.
+  Chunk budgets target transport sizes, not native AD or process RSS. Input
+  columns remain held; users must consume/release output chunks to realize
+  the memory benefit. Successfully yielded chunks and their messages remain
+  visible if a later row fails. Materialized `batch()` retains the aggregate
+  1 GiB limit and buffered message behavior. In a real native echo test, 513
+  rows of 262,144 float64 coordinates produced 1,075,838,976 output bytes in
+  65 chunks (largest numerical chunk 16,777,216 bytes). Every row matched its
+  input and the materialized call correctly rejected the aggregate size.
+- Linux Stan 2.40.0 / Math 5.4.0, stanc3 2.40.0, Clang 17, Python 3.13.5,
+  NumPy 2.3.5, -O1: targeted native suite **48 passed**, 93 deselected; targeted
+  non-native function, public-interface, fit, documentation and model-bundle
+  suite **117 passed, 3 skipped**, 48 deselected. Initial cold regression
+  invocation lacked the model bridge; rebuilt pybind11 bridge and repeated
+  the entire native suite successfully. Ruff 0.17.6 lint/format (167 files).
+- Reproduce paired warm measurements with
+  `python -m benchmarks.standalone_streaming --repeats 5`. All four cases
+  passed reference equivalence checks. Single 1,048,576-coordinate vector:
+  copy/borrow median 29.012/19.048 ms, traced Python peaks 16,786,503/26,946
+  bytes. Gradient batch of 256 x 8,192 coordinates: 68.856/55.765 ms,
+  35,227,809/565,003 bytes. Shared 8,192-coordinate input and 256 scalar rows:
+  12.108/12.733 ms, 135,708/401,111 bytes (descriptor overhead can dominate).
+  For reducing a 256 x 8,192 vector batch, materialized/stream-copy/stream-
+  borrow median 35.304/34.007/30.814 ms, traced peaks 18,964,834/3,238,994/
+  373,765 bytes. Five warm alternating runs, no concurrent native
+  compilation, BLAS one thread; synthetic timings and traced Python peaks
+  do not measure total native allocations or guarantee speedup.
+- Windows/macOS, clean wheel installation and full inference regressions
+  were not rerun. Seeded RNG batching and third-order derivatives remain
+  outside this revision's scope.

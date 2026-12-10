@@ -39,7 +39,7 @@ y, vj = functions.transform.vjp([2.0, 3.0], cotangent=[1.0, 2.0])
 
 Gradient, Jacobian and Hessian accept `(*args, wrt=None, threads=1)`;
 `hvp` and `jvp` additionally require the keyword `direction`; `vjp` requires
-`cotangent`. Let `N` be the
+`cotangent`. All accept the optional `copy=False` described below. Let `N` be the
 number of selected real input coordinates and `M` the number of differentiable
 real output coordinates (one for a real scalar; two for a complex scalar).
 
@@ -117,9 +117,9 @@ real output coordinates (one for a real scalar; two for a complex scalar).
   methods. Complex or tuple results require `jacobian`, `jvp` or `vjp`, even when the ordinary
   result is scalar; integer fields of a mixed tuple remain in the returned
   primal but do not contribute Jacobian rows. Non-scalar Hessian tensors are not
-  exposed. As with ordinary standalone calls, the native
-  transport copies values, and the 1 GiB payload limit is not a memory-use
-  guarantee. Dense Jacobians store `M * N` entries, and dense Hessians store
+  exposed. The default transport returns owned NumPy copies; `copy=False`
+  opts into borrowed buffers and read-only views when possible. The 1 GiB
+  per-call payload limit is not a memory-use guarantee. Dense Jacobians store `M * N` entries, and dense Hessians store
   `N * N` entries. Prefer smaller selected argument sets when possible.
 
 ## Complex and tuple coordinates
@@ -306,7 +306,8 @@ y, vj = functions.transform.batch(
   input row order. A failure reports the global zero-based row index, even
   across chunks. Parallel rows already scheduled may finish after a failure;
   the lowest recorded failing row is reported. No partial result or buffered
-  messages are published if any chunk fails (including shape validation).
+  messages are published if any chunk fails (including shape validation)
+  for materialized `batch`. Streaming publishes each successful chunk.
 - `chunk_bytes` defaults to 64 MiB and estimates combined encoded input and
   output bytes per native call, excluding message text. `chunk_rows` defaults
   to 4,096 (valid range 1 to 65,536). The actual row count is also bounded by
@@ -320,8 +321,8 @@ y, vj = functions.transform.batch(
   input per row, with scratch storage per worker on the parallel path.
   Numeric outputs are stacked once per chunk and copied into the final
   preallocated arrays; tuple fields are handled recursively. The materialized
-  output retains the previous 1 GiB wire-size limit. For larger aggregate
-  outputs, process separate batches explicitly. The chunk target is **not**
+  output retains the previous 1 GiB wire-size limit. Use `iter_batch` for
+  larger aggregate outputs. The chunk target is **not**
   a bound on process RSS, message buffers, autodiff arenas, the input columns,
   or final result arrays. More workers may use more AD/scratch memory.
 - Parallel execution is opt-in because it can be slower for small/cheap
@@ -329,13 +330,117 @@ y, vj = functions.transform.batch(
   older cached libraries without parallel entry points must be recompiled.
   Model and inference ABIs remain unchanged.
 
+## Persistent function collections
+
+`StanFunctions.save(path)` writes an atomic portable source ZIP with the
+frozen Stan source/include snapshot, pinned Stan/Math version, stanc options,
+build profile, CPU target, LTO setting, source checksums and a manifest of
+successfully prepared derivative variants. No Python pickle, model data,
+absolute build-cache paths or native binary files are stored. Use only bundles
+from trusted sources: checksums detect accidental corruption, not authenticity.
+
+```python
+functions.quadratic.prepare("gradient", wrt=0)
+functions.quadratic.prepare("hvp", wrt=0)
+functions.save("functions.zip")
+restored = pystan.load_functions("functions.zip", warm=True)
+assert restored.prepared_derivatives == functions.prepared_derivatives
+```
+
+`prepare(method, wrt=...)` builds an AD variant without calling a function or
+requiring an example input. For overloaded functions call `.overload(*types)`
+first. The `prepared_derivatives` property reports successful builds/loads in
+this collection. `pystan.load_functions(...)` and `StanFunctions.load(...)`
+accept a local `stan_home`, `build_jobs`, `build_profile`, `cpu_target`, and
+`lto` overrides. The default `warm=False` keeps saved derivatives lazy;
+`warm=True` prepares each saved derivative using the current toolchain and
+cache. Saving a lazily restored collection preserves its saved variants.
+The native libraries are **not embedded**: a compatible local cache reuses
+compiled artifacts, while a different toolchain or missing cache rebuilds
+from the frozen sources. A prepared pinned Stan installation and compiler are
+still required. Custom C++ headers and external callbacks are unsupported.
+
+## Borrowed numerical buffers
+
+Every single-call and batch method accepts `copy=False`. With the pinned
+standalone native library, a segmented ABI path borrows C-contiguous inputs
+with canonical little-endian wire dtypes (float64, complex128, int64). It
+passes dimension headers and array buffers separately, keeps all owners alive
+for the synchronous call, and does not assemble a complete copied numerical
+wire payload. Shared argument segments are reused directly. Noncontiguous
+inputs, incompatible dtype/byte order and nested shape headers can require
+copies; highly fragmented inputs or older libraries fall back to packed
+transport. **Do not mutate, resize or invalidate borrowed inputs during a call
+or while their batch iterator is active.** The default `copy=True` retains
+snapshot packing semantics and writable outputs.
+
+The borrowed native call transfers its encoded output allocation to Python.
+Compatible scalar/vector/matrix leaves and derivative arrays can be NumPy
+views with a native allocation owner; these are read-only and remain valid
+until the last derived view is released. Compatible homogeneous batch rows
+can use strided views skipping per-row headers. Integer narrowing to int32,
+nested-array stacking and materializing across multiple chunks still allocate
+arrays. `copy=False` is a best-effort transport optimization, not a guarantee
+of C-contiguous output or of zero copies throughout Stan: Eigen objects,
+autodiff tapes, native result encoding, and parallel ordered merging still
+require allocations. Use `array.copy()` for an independent writable array.
+Small functions may be slower because of segment descriptor overhead.
+
+```python
+value, g, h = functions.quadratic.hessian(x, 2.0, wrt=0, copy=False)
+assert not g.flags.writeable
+writable = g.copy()
+```
+
+## Streaming batch results
+
+`iter_batch(*args, **kwargs)` accepts the same options as `batch`, including
+all seven methods, broadcast, derivative directions, thread/chunk options,
+empty-result shape declarations and `copy=False`. It lazily yields
+`FunctionBatchChunk(start, stop, result)` in original order. `start` and `stop`
+are half-open global row indices, and `result` has the same structure as
+`batch`, with leading size `stop - start`. For dynamic result shapes, the
+first real row is a one-row chunk; it is not evaluated twice. A zero-row
+stream yields no chunks after normal type/shape validation. `batch(...,
+stream=True)` also returns a chunk iterator, but performs validation and any
+required compilation immediately. Prefer `iter_batch` for full laziness.
+
+```python
+X = np.arange(10000.0).reshape(1000, 10)
+out = np.lib.format.open_memmap("gradients.npy", mode="w+", dtype="float64", shape=X.shape)
+for chunk in functions.quadratic.iter_batch(
+    X,
+    2.0,
+    broadcast=1,
+    wrt=0,
+    method="gradient",
+    chunk_rows=128,
+    copy=False,
+):
+    values, gradients = chunk.result
+    out[chunk.start : chunk.stop] = gradients
+out.flush()
+```
+
+Each chunk is subject to the 1 GiB native wire limit, but the aggregate stream
+is not. No full-size result array is allocated. Earlier successful chunks
+and their Stan messages remain published if a later row fails; the failure
+uses its global row index. Result shapes must remain homogeneous across
+chunks. Stop early or call the iterator's `close()` to avoid future native
+calls. The iterator retains normalized input columns, not a stream of input
+rows; keep their storage valid and unmodified for the whole iteration. The
+caller controls how many yielded chunks to retain. Chunk budgets estimate
+encoded sizes and are not hard process-memory limits. No RNG batches or
+third-order derivatives are added by these extensions.
+
+
 ## Validation
 
 The native tests require the pinned Stan 2.40.0 / Math 5.4.0 tree.
 
 ```sh
-python -m pytest -q tests/test_functions.py tests/test_function_gradient.py tests/test_function_jacobian_hessian.py tests/test_function_hvp_batch.py tests/test_function_structured.py tests/test_function_empty.py tests/test_function_products_parallel.py -m 'not native'
-PYSTAN_RUN_NATIVE=1 python -m pytest -v tests/test_functions.py tests/test_function_gradient.py tests/test_function_jacobian_hessian.py tests/test_function_hvp_batch.py tests/test_function_structured.py tests/test_function_empty.py tests/test_function_products_parallel.py -m native
+python -m pytest -q tests/test_functions.py tests/test_function_gradient.py tests/test_function_jacobian_hessian.py tests/test_function_hvp_batch.py tests/test_function_structured.py tests/test_function_empty.py tests/test_function_products_parallel.py tests/test_function_streaming.py -m 'not native'
+PYSTAN_RUN_NATIVE=1 python -m pytest -v tests/test_functions.py tests/test_function_gradient.py tests/test_function_jacobian_hessian.py tests/test_function_hvp_batch.py tests/test_function_structured.py tests/test_function_empty.py tests/test_function_products_parallel.py tests/test_function_streaming.py -m native
 ```
 
 The native tests compare analytical scalar and container derivatives, selected
@@ -379,3 +484,15 @@ all timings. The chunk memory measurement uses Python `tracemalloc`, excluding
 preallocated inputs and native AD memory; it is not process RSS. For comparable
 results use a fixed BLAS thread count (for example `OPENBLAS_NUM_THREADS=1`),
 worker count and native build profile, and avoid concurrent compilation.
+
+
+For borrowed numerical transport and streamed output, run:
+
+```sh
+python -m benchmarks.standalone_streaming --repeats 5 --output standalone-streaming-benchmark.json
+```
+
+The benchmark checks copied/borrowed results before paired timing, comparing
+large vectors, gradients, shared input and a chunk-wise reduction without a
+full output allocation. Python `tracemalloc` excludes native allocation
+ownership, so it measures the Python-side effect only, not process RSS.

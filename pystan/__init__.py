@@ -11,7 +11,13 @@ from ._continuation import ContinuationCursor
 from ._csv import load_csv
 from ._evaluation_trace import EvaluationKind, EvaluationTrace
 from ._external import ExternalFunction
-from ._functions import StanFunction, StanFunctions, compile_functions
+from ._functions import (
+    FunctionBatchChunk,
+    StanFunction,
+    StanFunctions,
+    compile_functions,
+    load_functions,
+)
 from ._notebook import NotebookInference
 from ._opencl import OpenCLDevice, opencl_devices
 from ._optimizer_state import OptimizerSession, OptimizerState, load_checkpoint
@@ -53,6 +59,8 @@ __all__ = [
     "StanFunction",
     "StanFunctions",
     "compile_functions",
+    "load_functions",
+    "FunctionBatchChunk",
     "OpenCLDevice",
     "opencl_devices",
     "CancellationToken",
