@@ -2131,3 +2131,83 @@ scheduling choices or thread budgets. Prefer `reduce_sum_static` where
 reproducibility matters; this does not establish general bitwise equality for
 all parallel models or platforms. The original same-binary and runtime
 compatibility checks are unchanged.
+
+### Experimental OpenCL acceleration
+
+OpenCL is an opt-in model build, using the pinned stanc3 `--use-opencl`
+translation and Stan Math's bundled OpenCL headers. Ordinary CPU builds do not
+load an OpenCL driver or require a GPU package. No CmdStan installation is
+needed.
+
+```python
+import pystan
+
+for device in pystan.opencl_devices():
+    print(device.ids, device.name, device.vendor, device.supported)
+
+model = pystan.StanModel(
+    model_code=code,
+    opencl=True,
+    opencl_device=(0, 0),  # platform ID, device ID in the enumeration above
+    services="lazy",
+)
+fit = model.sample(data, chains=4, parallel_chains=1, seed=42)
+```
+
+Discovery includes CPU OpenCL implementations as well as GPUs. No available
+loader or platform produces an empty tuple. Choose an available device with an
+OpenCL 1.2+ compiler, FP64 support and at least three work-item dimensions.
+Construction checks the selected device, context and command queue. The
+`supported` property is a capability screen, not proof that all Stan kernels
+will work on that driver. `model.opencl_device` describes the selected device
+and its driver. An absent or unsuitable device is an error, never a silent
+CPU fallback.
+
+On Linux, install the vendor's FP64-capable OpenCL ICD and the OpenCL loader
+(`libOpenCL.so.1`). A software implementation such as POCL can be used to
+validate kernels without a physical GPU. The Linux Make and direct build
+backends use the same pinned header set. On Windows, install a compatible
+vendor driver and provide the x64 import library `OpenCL.lib` using the
+`PYSTAN_OPENCL_LIBRARY` environment variable. If not set, the native builder
+looks under `CUDA_PATH/lib/x64/OpenCL.lib`. The CUDA toolkit itself is not a
+runtime requirement; the Windows OpenCL loader and import library suffice.
+The macOS Make backend links the system OpenCL framework, but many Apple
+Silicon GPUs do not offer the required FP64 capability. Windows and macOS
+OpenCL execution have not yet been validated.
+
+The target device is fixed at model build time. CPU and OpenCL translations,
+PCHs and model libraries are cached separately; changing device IDs builds a
+separate native variant. Source bundles preserve the OpenCL build setting.
+They may be reopened with a different device or deliberately rebuilt for CPU:
+
+```python
+model.save("model.zip")
+other_gpu = pystan.StanModel.load("model.zip", opencl_device=(1, 0))
+cpu = pystan.StanModel.load("model.zip", opencl=False)
+```
+
+OpenCL offloads eligible vectorized likelihoods and matrix calculations, not
+the entire NUTS sampler. Small models, non-vectorized functions, and devices
+with poor FP64 throughput may be slower than CPU execution. This increment
+conservatively serializes model-library calls and uses one CPU thread per
+OpenCL task, including bound density evaluations. Concurrent chains and
+restarts, multi-path Pathfinder, cooperative sessions, explicit-state
+inference and durable checkpoints, custom C++ callbacks/headers, and
+second-order autodiff builds are not supported with OpenCL in this increment.
+Multiple chains/restarts can still execute serially. CPU-only models retain
+existing threading and checkpoint features. First-order derivatives are
+available via `bind()`; numerical Hessians use gradients. Exact CPU/GPU
+trajectory equality is not promised. As with other in-process native
+execution, a driver or native-library crash can terminate Python.
+
+To validate actual OpenCL execution locally, prepare the normal Stan source
+tree, then set `PYSTAN_RUN_OPENCL=1` and run
+`python -m pytest -vv tests/test_opencl.py`. On Windows cmd.exe use
+`set PYSTAN_RUN_OPENCL=1`; on a POSIX shell use
+`export PYSTAN_RUN_OPENCL=1`. This mode fails if no supported device is found.
+The manually dispatched **OpenCL validation** Actions workflow installs POCL
+on Linux and runs the same tests using both build backends. POCL validates
+OpenCL operations, not physical GPU throughput. Real-device accuracy and
+performance still need hardware-specific testing. If the workflow is not
+visible in Actions, register it on the default branch before dispatching it
+from a development branch.

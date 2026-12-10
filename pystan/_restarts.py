@@ -163,6 +163,10 @@ def run_restarts(
         if parallel_runs == 0:
             raise ValueError("parallel_runs must be positive or -1")
     workers = _workers(parallel_runs, count, threads)
+    if getattr(model, "_opencl", False):
+        if threads != 1 or (parallel_runs not in (None, -1) and workers != 1):
+            raise ValueError("OpenCL currently requires serial restarts and threads=1")
+        workers = 1
     if on_history is not None and not callable(on_history):
         raise TypeError("on_history must be callable")
     if on_trace is not None and not callable(on_trace):

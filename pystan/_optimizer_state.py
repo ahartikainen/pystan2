@@ -79,6 +79,8 @@ def _check_model(model):
 
     if not isinstance(model, StanModel):
         raise TypeError("Expected a compiled StanModel")
+    if getattr(model, "_opencl", False):
+        raise ValueError("OpenCL explicit-state inference and checkpoints are not yet supported")
     # Arbitrary callbacks/custom C++ can carry hidden mutable or random state.
     # Do not advertise checkpoints for such models until they define a state ABI.
     if getattr(model, "_external_names", ()) or getattr(model, "_external_functions", {}):

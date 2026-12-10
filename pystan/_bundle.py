@@ -163,6 +163,8 @@ def _validate_build_options(options):
         "cpu_target",
         "services",
         "lto",
+        "opencl",
+        "opencl_device",
     }:
         raise ValueError("Invalid saved build options")
     if "build_profile" in options and options["build_profile"] not in {
@@ -183,6 +185,9 @@ def _validate_build_options(options):
         raise ValueError("Invalid saved service mode")
     if "lto" in options and not isinstance(options["lto"], bool):
         raise ValueError("Invalid saved LTO setting")
+    from . import _opencl
+
+    _opencl.settings(options.get("opencl", False), options.get("opencl_device"))
     return dict(options)
 
 

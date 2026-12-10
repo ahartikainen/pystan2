@@ -1622,3 +1622,25 @@ patch base is `ee0d593`; the supplied CI run checked out `0fa7b68f`.
 - No throughput claim, no cross-platform validation, and no new portable
   checkpoint guarantees. OpenCL and standalone Stan-function exposure remain
   separate development targets.
+
+### Experimental OpenCL model builds
+
+- Opt-in OpenCL source generation and device-specific compilation for Stan
+  2.40.0 / Math 5.4.0, with explicit device capability and context/queue checks.
+- Linux x86-64, Clang 17, -O1, Python 3.13.5: actual OpenCL-enabled density and
+  NUTS shared libraries compiled, linked and loaded using both Make and direct
+  build backends. The local OpenCL loader exposes no devices, so kernel
+  execution and numerical comparisons have not been validated locally.
+- Non-native regression: 534 passed, 40 skipped initially; after installing
+  optional dependencies from the supplied local wheel archive and setting the
+  Eigen include directory, rerunning those 40 cases gave 38 passed and two
+  expected skips (572 unique passing cases, two skips overall).
+- Five targeted real-Stan CPU threading and continuation tests passed after
+  this change. The full native suite was not rerun.
+- The manual OpenCL validation workflow installs POCL and tests the actual
+  kernel path on CPU OpenCL, comparing density and gradients with CPU Stan
+  and an analytic Gaussian GLM reference. This workflow has not yet run.
+- Windows and macOS OpenCL build configuration remains unverified. No physical
+  GPU throughput or numerical equivalence claim. Explicit-state GPU sessions,
+  concurrent GPU tasks within a model, and GPU checkpointing remain disabled.
+  CPU checkpoints retain their existing exact binary compatibility checks.

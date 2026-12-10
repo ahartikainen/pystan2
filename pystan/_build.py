@@ -439,7 +439,9 @@ def _make():
     return result
 
 
-def _config(root, *, build_profile=None, cpu_target=None, derivatives=None, lto=None):
+def _config(
+    root, *, build_profile=None, cpu_target=None, derivatives=None, lto=None, opencl_device=None
+):
     compiler = _compiler()
     profile, target, order = _build_settings(build_profile, cpu_target, derivatives)
     extra, signature = _model_flags(root, compiler, profile, target, order)
@@ -454,6 +456,16 @@ def _config(root, *, build_profile=None, cpu_target=None, derivatives=None, lto=
         opt_flags = tuple(flag for flag in extra if flag.startswith("-O")) or ("-O" + optimization,)
         link_flags = (*opt_flags, *[flag for flag in extra if flag.startswith("-m")], *link_flags)
     extra = (*extra, *compile_lto)
+    if opencl_device is not None:
+        from . import _opencl
+
+        if order != "first":
+            raise ValueError("OpenCL currently supports first-order autodiff only")
+        extra = (*extra, *_opencl.compile_flags(root, opencl_device, windows=os.name == "nt"))
+        if os.name == "nt":
+            library = _opencl.windows_library()
+            link_flags = (*link_flags, str(library))
+            signature = _hash(signature, library, library.read_bytes())
     if linker_signature:
         signature = _hash(signature, linker_signature)
     if os.name == "nt":
@@ -536,6 +548,21 @@ def _config(root, *, build_profile=None, cpu_target=None, derivatives=None, lto=
 
 def _make_args(root, common, config, jobs, variant="all"):
     compiler, opt, _, pch, extra, _, _, link_flags, _ = config
+    opencl = "-DSTAN_OPENCL" in extra
+    opencl_args = []
+    if opencl:
+        opencl_args = [
+            "STAN_OPENCL=true",
+            *(
+                flag[2:]
+                for flag in extra
+                if flag.startswith(("-DOPENCL_PLATFORM_ID=", "-DOPENCL_DEVICE_ID="))
+            ),
+        ]
+        if sys.platform.startswith("linux"):
+            opencl_args.append("LDLIBS_OPENCL=-l:libOpenCL.so.1")
+    elif "STAN_OPENCL" in os.environ:
+        opencl_args = ["STAN_OPENCL="]
     return [
         _make(),
         "-f",
@@ -546,6 +573,7 @@ def _make_args(root, common, config, jobs, variant="all"):
         f"CXX={compiler.as_posix()}",
         f"O={opt}",
         "STAN_THREADS=true",
+        *opencl_args,
         f"PS_COMMON={common}",
         f"PS_PCH={str(pch).lower()}",
         "PS_EXTRA_FLAGS=" + " ".join(extra),
@@ -796,7 +824,7 @@ def _flags(options, paths, *, user_header=False):
     return options
 
 
-def _translate(files, root, options=(), *, jobs=None, user_header=None, info=None):
+def _translate(files, root, options=(), *, jobs=None, user_header=None, info=None, opencl=False):
     """Cache stanc output by frozen source and flags, independent of input paths."""
     root = _source_check(root)
     started = time.perf_counter()
@@ -807,6 +835,8 @@ def _translate(files, root, options=(), *, jobs=None, user_header=None, info=Non
             stanc_present_before=stanc_present, stanc_prepare_seconds=time.perf_counter() - started
         )
     flags = _flags(options, (".",), user_header=user_header is not None)
+    if opencl:
+        flags += ("--use-opencl",)
     key = _hash(
         STAN_VERSION,
         stanc.read_bytes(),
@@ -841,13 +871,13 @@ def _translate(files, root, options=(), *, jobs=None, user_header=None, info=Non
         return (folder / "model.hpp").read_text(encoding="utf-8"), messages
 
 
-def _translated(files, header, options, name, root, jobs, paths=()):
+def _translated(files, header, options, name, root, jobs, paths=(), *, opencl=False):
     from ._bundle import _validate
 
     _validate(files, header)
     translation_info = {}
     cpp, messages = _translate(
-        files, root, options, jobs=jobs, user_header=header, info=translation_info
+        files, root, options, jobs=jobs, user_header=header, info=translation_info, opencl=opencl
     )
     if header:
         cpp = f'#include <stan/model/model_header.hpp>\n#include "{header}"\n' + cpp
@@ -865,6 +895,7 @@ def _translated(files, header, options, name, root, jobs, paths=()):
         "source_files": files,
         "user_header": header,
         "stanc_options": tuple(options),
+        "opencl": opencl,
     }
 
 
@@ -876,6 +907,7 @@ def stanc(
     *,
     include_paths=None,
     stanc_options=None,
+    opencl=False,
     user_header=None,
     cpp_include_paths=None,
     stan_home=None,
@@ -884,6 +916,8 @@ def stanc(
     build_jobs=None,
 ):
     """Legacy-shaped result from the modern stanc3 compiler (errors raise BuildError)."""
+    if not isinstance(opencl, bool):
+        raise ValueError("opencl must be boolean")
     code, directory = _program(file, model_code, charset)
     paths = [Path(p).expanduser().resolve() for p in (include_paths or [])]
     if directory is not None:
@@ -896,7 +930,9 @@ def stanc(
     files, header = _snapshot(
         code, paths, user_header=user_header, cpp_include_paths=cpp_include_paths or ()
     )
-    result = _translated(files, header, stanc_options or (), model_name, root, build_jobs, paths)
+    result = _translated(
+        files, header, stanc_options or (), model_name, root, build_jobs, paths, opencl=opencl
+    )
     if verbose and result["messages"]:
         import logging
 
@@ -968,6 +1004,7 @@ def build_model(
     derivatives=None,
     services=None,
     lto=None,
+    opencl_device=None,
     expected_model_directory=None,
     info=None,
 ):
@@ -977,7 +1014,12 @@ def build_model(
     jobs = _jobs(jobs)
     headers = headers or {}
     config = _config(
-        root, build_profile=build_profile, cpu_target=cpu_target, derivatives=derivatives, lto=lto
+        root,
+        build_profile=build_profile,
+        cpu_target=cpu_target,
+        derivatives=derivatives,
+        lto=lto,
+        opencl_device=opencl_device,
     )
     backend = _build_backend(root, config[0])
     configuration_seconds = time.perf_counter() - started
@@ -1024,7 +1066,8 @@ def build_model(
                 common_cache_hit=common_hit,
                 compiler_flags=list(config[4]),
                 link_flags=list(config[7]),
-                lto=bool(config[7]),
+                lto=_lto_setting(lto),
+                opencl_device=opencl_device,
                 linker=config[8],
                 derivative_order=config[6],
                 common_directory=str(root / common),

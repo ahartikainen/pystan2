@@ -213,8 +213,9 @@ Full native Stan compilation through these paths remains a CI validation target.
 
 `PYSTAN_OPT_LEVEL` selects compiler optimization (`0`, `1`, `2`, `3`, `s`;
 default `3`; on Windows `3` maps to `/O2`). Use a fresh Unix Stan tree when changing
-compiler/flags. `STAN_THREADS` is enabled for thread-local autodiff; separately
-configurable within-chain parallelism, GPU/OpenCL and MPI are outside the PoC.
+compiler/flags. `STAN_THREADS` is enabled for thread-local autodiff and configurable within-chain
+parallelism. Experimental [OpenCL acceleration](workflows.md#experimental-opencl-acceleration)
+is available with explicit device selection. MPI remains outside the PoC.
 The default stanc optimization is `--O1`. Use `stanc_options=["--O0"]` to disable it.
 Do not enable fast-math or unsafe floating-point flags for probabilistic inference.
 

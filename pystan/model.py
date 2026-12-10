@@ -239,6 +239,8 @@ class StanModel:
         derivatives=None,
         services=None,
         lto=None,
+        opencl=None,
+        opencl_device=None,
         stanc_options=None,
         user_header=None,
         cpp_include_paths=None,
@@ -255,7 +257,29 @@ class StanModel:
         self._build_jobs = build_jobs
         self._services = _build._service_mode(services)
         self._lto = _build._lto_setting(lto)
-        from . import _external
+        from . import _external, _opencl
+
+        translated_opencl = stanc_ret.get("opencl", False) if stanc_ret is not None else False
+        self._opencl = translated_opencl if opencl is None else opencl
+        self._opencl_device = _opencl.settings(self._opencl, opencl_device)
+        if stanc_ret is not None and translated_opencl != self._opencl:
+            raise ValueError(
+                "stanc_ret OpenCL setting does not match model; translate the source again"
+            )
+        if self._opencl:
+            if self._derivatives != "first":
+                raise ValueError("OpenCL currently supports first-order autodiff only")
+            if (
+                external_functions
+                or user_header is not None
+                or (stanc_ret or {}).get("user_header")
+            ):
+                raise ValueError(
+                    "OpenCL does not yet support custom C++ model headers or callbacks"
+                )
+            self.opencl_device = _opencl.require_device(self._opencl_device)
+        else:
+            self.opencl_device = None
 
         external, addresses = _external.validate(external_functions, self._derivatives)
         external_names = tuple(sorted(external))
@@ -275,6 +299,7 @@ class StanModel:
                     model_name=model_name,
                     include_paths=include_paths,
                     stanc_options=stanc_options,
+                    opencl=self._opencl,
                     user_header=user_header,
                     cpp_include_paths=cpp_include_paths,
                     stan_home=stan_home,
@@ -321,6 +346,7 @@ class StanModel:
             derivatives=self._derivatives,
             services=self._services,
             lto=self._lto,
+            opencl_device=self._opencl_device,
             info=self.build_info,
         )
         self._library = _build.load_library(self.library_path, self._stan_home)
@@ -355,6 +381,7 @@ class StanModel:
                     derivatives=self._derivatives,
                     services=service,
                     lto=self._lto,
+                    opencl_device=getattr(self, "_opencl_device", None),
                     expected_model_directory=(
                         self.library_path.parent if hasattr(self, "library_path") else None
                     ),
@@ -386,6 +413,11 @@ class StanModel:
                 "cpu_target": self._cpu_target,
                 "services": self._services,
                 "lto": self._lto,
+                **(
+                    {"opencl": True, "opencl_device": list(self._opencl_device)}
+                    if getattr(self, "_opencl", False)
+                    else {}
+                ),
             },
         )
 
@@ -401,6 +433,8 @@ class StanModel:
         derivatives=None,
         services=None,
         lto=None,
+        opencl=None,
+        opencl_device=None,
         external_functions=None,
     ):
         """Compile a trusted portable source bundle or reuse the local cache."""
@@ -410,9 +444,21 @@ class StanModel:
         if set(info.get("external_names", ())) != set(external_functions or {}):
             raise ValueError("External callbacks must match the model bundle requirements")
         saved = info.get("build_options", {})
+        from . import _opencl
+
+        enabled = saved.get("opencl", False) if opencl is None else opencl
+        if enabled and opencl_device is None:
+            opencl_device = saved.get("opencl_device")
+        ids = _opencl.settings(enabled, opencl_device)
         root = _build._root_path(stan_home)
         result = _build._translated(
-            files, info["user_header"], info["stanc_options"], info["model_name"], root, build_jobs
+            files,
+            info["user_header"],
+            info["stanc_options"],
+            info["model_name"],
+            root,
+            build_jobs,
+            opencl=enabled,
         )
         result["external_names"] = info.get("external_names", ())
         return cls(
@@ -428,6 +474,8 @@ class StanModel:
             else info.get("derivatives", "first"),
             services=services if services is not None else saved.get("services"),
             lto=lto if lto is not None else saved.get("lto"),
+            opencl=enabled,
+            opencl_device=ids,
             external_functions=external_functions,
         )
 
@@ -464,6 +512,8 @@ class StanModel:
             for key in ("build_profile", "cpu_target", "derivatives", "services", "lto")
             if hasattr(self, "_" + key)
         }
+        if getattr(self, "_opencl", False):
+            fit._result_build_options.update(opencl=True, opencl_device=list(self._opencl_device))
         return fit
 
     def get_cppcode(self):
@@ -523,6 +573,10 @@ class StanModel:
         chains = _int(chains, "chains", 1)
         threads_per_chain = _int(threads_per_chain, "threads_per_chain", 1)
         workers = _workers(parallel_chains, chains, threads_per_chain)
+        if getattr(self, "_opencl", False):
+            if threads_per_chain != 1 or (parallel_chains not in (None, -1) and workers != 1):
+                raise ValueError("OpenCL currently requires one CPU thread and serial chains")
+            workers = 1
         warmup = _int(iter_warmup, "iter_warmup")
         samples = _int(iter_sampling, "iter_sampling", 1)
         thin = _int(thin, "thin", 1)
@@ -1160,6 +1214,8 @@ class StanModel:
         from ._density import BoundModel
 
         workers = _int(batch_workers, "batch_workers", 1)
+        if getattr(self, "_opencl", False) and workers != 1:
+            raise ValueError("OpenCL currently requires batch_workers=1")
         encoded, seed = _encode(_json_mapping(data)), _seed(seed)
         contexts = tuple(self._library.bind(encoded, seed) for _ in range(workers))
         return BoundModel(contexts[0], contexts=contexts[1:], owner=self)
@@ -1266,6 +1322,8 @@ class StanModel:
         native = _native_module()
         cancel = native.Cancel()
         settings["threads_per_chain"] = _int(threads, "threads", 1)
+        if getattr(self, "_opencl", False) and settings["threads_per_chain"] != 1:
+            raise ValueError("OpenCL currently requires threads=1")
         from ._history import (
             laplace_columns,
             parameter_names,
@@ -2010,6 +2068,8 @@ class StanModel:
         """
         num_paths = _int(num_paths, "num_paths", 1)
         multi = num_paths > 1
+        if multi and getattr(self, "_opencl", False):
+            raise ValueError("OpenCL currently requires a single Pathfinder path")
         if not isinstance(psis_resample, (bool, np.bool_)):
             raise ValueError("psis_resample must be boolean")
         if multi and psis_resample and not calculate_lp:
@@ -2165,6 +2225,14 @@ class StanModel:
         self.__dict__.update(state)
         self._services = getattr(self, "_services", "all")
         self._lto = getattr(self, "_lto", False)
+        self._opencl = getattr(self, "_opencl", False)
+        self._opencl_device = getattr(self, "_opencl_device", None)
+        if self._opencl:
+            from . import _opencl
+
+            self.opencl_device = _opencl.require_device(self._opencl_device)
+        else:
+            self.opencl_device = None
         self._build_jobs = getattr(self, "_build_jobs", None)
         self._external_functions, self._external_addresses = {}, ()
         self.library_path = _build.build_model(
@@ -2177,6 +2245,7 @@ class StanModel:
             derivatives=getattr(self, "_derivatives", None),
             services=self._services,
             lto=self._lto,
+            opencl_device=self._opencl_device,
         )
         self._library = _build.load_library(self.library_path, self._stan_home)
         self._initialize_services()
@@ -2199,6 +2268,8 @@ def stan(
     derivatives=None,
     services=None,
     lto=None,
+    opencl=None,
+    opencl_device=None,
     include_paths=None,
     stanc_options=None,
     user_header=None,
@@ -2223,6 +2294,8 @@ def stan(
         derivatives=derivatives,
         services=services,
         lto=lto,
+        opencl=opencl,
+        opencl_device=opencl_device,
         include_paths=include_paths,
         stanc_options=stanc_options,
         user_header=user_header,

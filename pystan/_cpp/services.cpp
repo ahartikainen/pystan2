@@ -23,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <utility>
 
 // stanc3 emits this factory in a separate translation unit.
 stan::model::model_base& new_model(stan::io::var_context&, unsigned int, std::ostream*);
@@ -31,6 +32,25 @@ namespace {
 using Model = stan::model::model_base;
 using Names = std::vector<std::string>;
 using Clock = std::chrono::steady_clock;
+#ifdef STAN_OPENCL
+// Stan Math's kernel cache and mutable kernel arguments belong to this plugin.
+// Serialize model construction, execution and destruction until concurrent
+// OpenCL use is independently validated.
+std::mutex opencl_mutex;
+#define PS_OPENCL_GUARD std::lock_guard<std::mutex> opencl_guard(opencl_mutex)
+#else
+#define PS_OPENCL_GUARD ((void)0)
+#endif
+
+template <class F> auto serial_model_call(F&& f) {
+#ifdef STAN_OPENCL
+  PS_OPENCL_GUARD;
+  tbb::task_arena arena(1);
+  return arena.execute(std::forward<F>(f));
+#else
+  return f();
+#endif
+}
 double seconds(Clock::time_point begin, Clock::time_point end) {
   return std::chrono::duration<double>(end - begin).count();
 }
@@ -255,13 +275,18 @@ Names columns(const State& state, const ps_options& options) {
 extern "C" int ps_abi_version() noexcept { return PS_ABI_VERSION; }
 extern "C" void* ps_create(const char* data, uint32_t seed, char* err, size_t cap) noexcept {
   try {
-    stan::math::ChainableStack stack;
-    return new State(data, seed);
+    return serial_model_call([&]() {
+      stan::math::ChainableStack stack;
+      return new State(data, seed);
+    });
   } catch (const std::exception& e) { message(err, cap, e.what()); }
   catch (...) { message(err, cap, "Unknown model construction error"); }
   return nullptr;
 }
-extern "C" void ps_destroy(void* model) noexcept { delete static_cast<State*>(model); }
+extern "C" void ps_destroy(void* model) noexcept {
+  PS_OPENCL_GUARD;
+  delete static_cast<State*>(model);
+}
 extern "C" const char* ps_metadata(void* model) noexcept {
   return static_cast<State*>(model)->metadata.c_str();
 }
@@ -273,7 +298,12 @@ extern "C" int ps_run(void* ptr, const char* json, const ps_options* o,
                        const size_t* selected, ps_cancel_fn cancel, void* cancel_arg, ps_progress_fn progress,
                        void* progress_arg, char* err, size_t cap) noexcept {
   try {
+    PS_OPENCL_GUARD;
     if (o->threads_per_chain < 1) throw std::invalid_argument("Invalid thread count");
+#ifdef STAN_OPENCL
+    if (o->threads_per_chain != 1 || o->algorithm == 10)
+      throw std::invalid_argument("OpenCL requires serial model execution");
+#endif
     // Do not call init_threadpool_tbb: its static process-wide control is
     // initialized once. Each independent Stan chain gets its own arena.
     tbb::task_arena arena(o->threads_per_chain);
@@ -427,15 +457,17 @@ void exact_hvp(Model& m, const Eigen::VectorXd& theta, const Eigen::VectorXd& v,
 extern "C" int ps_log_prob(void* ptr, const double* x, size_t n, int propto, int jacobian,
                            double* lp, char* err, size_t cap) noexcept {
   try {
-    stan::math::ChainableStack stack;
-    auto& m = *static_cast<State*>(ptr)->model;
-    if (n != m.num_params_r() || !lp || (n && !x))
-      throw std::invalid_argument("Invalid unconstrained parameter buffer");
-    Eigen::VectorXd theta = Eigen::Map<const Eigen::VectorXd>(x, n);
-    // Dropping constants with doubles drops parameter-dependent terms too.
-    // Stan's helper uses var in the proportional case, without a reverse sweep.
-    *lp = density(m, theta, propto, jacobian);
-    return 0;
+    return serial_model_call([&]() {
+      stan::math::ChainableStack stack;
+      auto& m = *static_cast<State*>(ptr)->model;
+      if (n != m.num_params_r() || !lp || (n && !x))
+        throw std::invalid_argument("Invalid unconstrained parameter buffer");
+      Eigen::VectorXd theta = Eigen::Map<const Eigen::VectorXd>(x, n);
+      // Dropping constants with doubles drops parameter-dependent terms too.
+      // Stan's helper uses var in the proportional case, without a reverse sweep.
+      *lp = density(m, theta, propto, jacobian);
+      return 0;
+    });
   } catch (const std::exception& e) { message(err, cap, e.what()); }
   catch (...) { message(err, cap, "Unknown model density error"); }
   return -1;
@@ -443,46 +475,48 @@ extern "C" int ps_log_prob(void* ptr, const double* x, size_t n, int propto, int
 extern "C" int ps_evaluate(void* ptr, const double* x, size_t n, int propto, int jacobian,
                            double* lp, double* grad, double* hess, int method, char* err, size_t cap) noexcept {
   try {
-    stan::math::ChainableStack stack;
-    auto& m = *static_cast<State*>(ptr)->model;
-    if (n != m.num_params_r() || !lp || (n && (!x || !grad)))
-      throw std::invalid_argument("Invalid unconstrained parameter buffer");
-    Eigen::VectorXd theta = Eigen::Map<const Eigen::VectorXd>(x, n), g(n);
-    *lp = gradient(m, theta, g, propto, jacobian);
-    if (n) std::copy(g.data(), g.data() + n, grad);
-    if (hess && method == 1) {
-#ifdef STAN_MODEL_FVAR_VAR
-      Eigen::VectorXd direction = Eigen::VectorXd::Zero(n), hv(n);
-      double ignored;
-      for (size_t i = 0; i < n; ++i) {
-        direction(i) = 1;
-        exact_hvp(m, theta, direction, propto, jacobian, ignored, hv);
-        direction(i) = 0;
-        for (size_t j = 0; j < n; ++j) hess[j*n+i] = hv(j);
+    return serial_model_call([&]() {
+      stan::math::ChainableStack stack;
+      auto& m = *static_cast<State*>(ptr)->model;
+      if (n != m.num_params_r() || !lp || (n && (!x || !grad)))
+        throw std::invalid_argument("Invalid unconstrained parameter buffer");
+      Eigen::VectorXd theta = Eigen::Map<const Eigen::VectorXd>(x, n), g(n);
+      *lp = gradient(m, theta, g, propto, jacobian);
+      if (n) std::copy(g.data(), g.data() + n, grad);
+      if (hess && method == 1) {
+  #ifdef STAN_MODEL_FVAR_VAR
+        Eigen::VectorXd direction = Eigen::VectorXd::Zero(n), hv(n);
+        double ignored;
+        for (size_t i = 0; i < n; ++i) {
+          direction(i) = 1;
+          exact_hvp(m, theta, direction, propto, jacobian, ignored, hv);
+          direction(i) = 0;
+          for (size_t j = 0; j < n; ++j) hess[j*n+i] = hv(j);
+        }
+  #else
+        throw std::invalid_argument("Recompile with derivatives=second for autodiff Hessians");
+  #endif
+      } else if (hess && method == 0) {
+        // Same broadly applicable approach as BridgeStan's default: finite
+        // differences of reverse-mode gradients, not nested autodiff.
+        Eigen::VectorXd plus(n), minus(n);
+        for (size_t i = 0; i < n; ++i) {
+          double original = theta(i);
+          double step = std::cbrt(std::numeric_limits<double>::epsilon()) * std::max(1.0, std::abs(original));
+          theta(i) = original + step;
+          gradient(m, theta, plus, propto, jacobian);
+          theta(i) = original - step;
+          gradient(m, theta, minus, propto, jacobian);
+          theta(i) = original;
+          for (size_t j = 0; j < n; ++j) hess[j*n+i] = (plus(j)-minus(j))/(2*step);
+        }
+        for (size_t i = 0; i < n; ++i) for (size_t j = i+1; j < n; ++j)
+          hess[i*n+j] = hess[j*n+i] = 0.5*(hess[i*n+j]+hess[j*n+i]);
+      } else if (hess) {
+        throw std::invalid_argument("Unknown Hessian method");
       }
-#else
-      throw std::invalid_argument("Recompile with derivatives=second for autodiff Hessians");
-#endif
-    } else if (hess && method == 0) {
-      // Same broadly applicable approach as BridgeStan's default: finite
-      // differences of reverse-mode gradients, not nested autodiff.
-      Eigen::VectorXd plus(n), minus(n);
-      for (size_t i = 0; i < n; ++i) {
-        double original = theta(i);
-        double step = std::cbrt(std::numeric_limits<double>::epsilon()) * std::max(1.0, std::abs(original));
-        theta(i) = original + step;
-        gradient(m, theta, plus, propto, jacobian);
-        theta(i) = original - step;
-        gradient(m, theta, minus, propto, jacobian);
-        theta(i) = original;
-        for (size_t j = 0; j < n; ++j) hess[j*n+i] = (plus(j)-minus(j))/(2*step);
-      }
-      for (size_t i = 0; i < n; ++i) for (size_t j = i+1; j < n; ++j)
-        hess[i*n+j] = hess[j*n+i] = 0.5*(hess[i*n+j]+hess[j*n+i]);
-    } else if (hess) {
-      throw std::invalid_argument("Unknown Hessian method");
-    }
-    return 0;
+      return 0;
+    });
   } catch (const std::exception& e) { message(err, cap, e.what()); }
   catch (...) { message(err, cap, "Unknown model evaluation error"); }
   return -1;
@@ -498,38 +532,40 @@ extern "C" int ps_hvp(void* ptr, const double* x, const double* v, size_t n,
                        int propto, int jacobian, int method, double* lp,
                        double* hvp, char* err, size_t cap) noexcept {
   try {
-    stan::math::ChainableStack stack;
-    auto& m = *static_cast<State*>(ptr)->model;
-    if (n != m.num_params_r() || !lp || (n && (!x || !v || !hvp)))
-      throw std::invalid_argument("Invalid HVP buffers");
-    Eigen::VectorXd theta = Eigen::Map<const Eigen::VectorXd>(x, n);
-    Eigen::VectorXd direction = Eigen::Map<const Eigen::VectorXd>(v, n), hv(n);
-    if (!theta.allFinite() || !direction.allFinite())
-      throw std::invalid_argument("HVP inputs must be finite");
-    if (method == 1 && ps_derivative_order() < 2)
-      throw std::invalid_argument("Recompile with derivatives=second for autodiff HVPs");
-    if (method != 0 && method != 1) throw std::invalid_argument("Unknown HVP method");
-    if (n == 0 || direction.isZero(0)) {
-      *lp = density(m, theta, propto, jacobian);
-      hv.setZero();
-    } else if (method == 1) {
-#ifdef STAN_MODEL_FVAR_VAR
-      exact_hvp(m, theta, direction, propto, jacobian, *lp, hv);
-#endif
-    } else {
-      *lp = density(m, theta, propto, jacobian);
-      double scale = direction.cwiseAbs().maxCoeff();
-      direction /= scale;
-      const double step = std::cbrt(std::numeric_limits<double>::epsilon()) *
-                          std::max(1.0, theta.cwiseAbs().maxCoeff());
-      Eigen::VectorXd xp = theta + step*direction, xm = theta - step*direction;
-      Eigen::VectorXd plus(n), minus(n);
-      gradient(m, xp, plus, propto, jacobian);
-      gradient(m, xm, minus, propto, jacobian);
-      hv = ((plus-minus)/(2*step))*scale;
-    }
-    if (n) std::copy(hv.data(), hv.data()+n, hvp);
-    return 0;
+    return serial_model_call([&]() {
+      stan::math::ChainableStack stack;
+      auto& m = *static_cast<State*>(ptr)->model;
+      if (n != m.num_params_r() || !lp || (n && (!x || !v || !hvp)))
+        throw std::invalid_argument("Invalid HVP buffers");
+      Eigen::VectorXd theta = Eigen::Map<const Eigen::VectorXd>(x, n);
+      Eigen::VectorXd direction = Eigen::Map<const Eigen::VectorXd>(v, n), hv(n);
+      if (!theta.allFinite() || !direction.allFinite())
+        throw std::invalid_argument("HVP inputs must be finite");
+      if (method == 1 && ps_derivative_order() < 2)
+        throw std::invalid_argument("Recompile with derivatives=second for autodiff HVPs");
+      if (method != 0 && method != 1) throw std::invalid_argument("Unknown HVP method");
+      if (n == 0 || direction.isZero(0)) {
+        *lp = density(m, theta, propto, jacobian);
+        hv.setZero();
+      } else if (method == 1) {
+  #ifdef STAN_MODEL_FVAR_VAR
+        exact_hvp(m, theta, direction, propto, jacobian, *lp, hv);
+  #endif
+      } else {
+        *lp = density(m, theta, propto, jacobian);
+        double scale = direction.cwiseAbs().maxCoeff();
+        direction /= scale;
+        const double step = std::cbrt(std::numeric_limits<double>::epsilon()) *
+                            std::max(1.0, theta.cwiseAbs().maxCoeff());
+        Eigen::VectorXd xp = theta + step*direction, xm = theta - step*direction;
+        Eigen::VectorXd plus(n), minus(n);
+        gradient(m, xp, plus, propto, jacobian);
+        gradient(m, xm, minus, propto, jacobian);
+        hv = ((plus-minus)/(2*step))*scale;
+      }
+      if (n) std::copy(hv.data(), hv.data()+n, hvp);
+      return 0;
+    });
   } catch (const std::exception& e) { message(err, cap, e.what()); }
   catch (...) { message(err, cap, "Unknown HVP error"); }
   return -1;
@@ -537,16 +573,18 @@ extern "C" int ps_hvp(void* ptr, const double* x, const double* v, size_t n,
 extern "C" int ps_unconstrain(void* ptr, const char* json, double* out, size_t n,
                               char* err, size_t cap) noexcept {
   try {
-    stan::math::ChainableStack stack;
-    auto& m = *static_cast<State*>(ptr)->model;
-    if (n != m.num_params_r()) throw std::invalid_argument("Wrong unconstrained output size");
-    std::istringstream input(json);
-    stan::json::json_data data(input);
-    Eigen::VectorXd theta(n);
-    m.transform_inits(data, theta, nullptr);
-    if (static_cast<size_t>(theta.size()) != n) throw std::runtime_error("Wrong transformed size");
-    if (n) std::copy(theta.data(), theta.data()+n, out);
-    return 0;
+    return serial_model_call([&]() {
+      stan::math::ChainableStack stack;
+      auto& m = *static_cast<State*>(ptr)->model;
+      if (n != m.num_params_r()) throw std::invalid_argument("Wrong unconstrained output size");
+      std::istringstream input(json);
+      stan::json::json_data data(input);
+      Eigen::VectorXd theta(n);
+      m.transform_inits(data, theta, nullptr);
+      if (static_cast<size_t>(theta.size()) != n) throw std::runtime_error("Wrong transformed size");
+      if (n) std::copy(theta.data(), theta.data()+n, out);
+      return 0;
+    });
   } catch (const std::exception& e) { message(err, cap, e.what()); }
   catch (...) { message(err, cap, "Unknown unconstraining error"); }
   return -1;
@@ -554,15 +592,17 @@ extern "C" int ps_unconstrain(void* ptr, const char* json, double* out, size_t n
 extern "C" int ps_unconstrain_array(void* ptr, const double* x, size_t n, double* out,
                                     size_t d, char* err, size_t cap) noexcept {
   try {
-    stan::math::ChainableStack stack;
-    auto& m = *static_cast<State*>(ptr)->model;
-    if (n != ps_num_constrained(ptr, 0, 0) || d != m.num_params_r())
-      throw std::invalid_argument("Wrong constrained/unconstrained parameter size");
-    Eigen::VectorXd constrained = Eigen::Map<const Eigen::VectorXd>(x, n), theta(d);
-    m.unconstrain_array(constrained, theta, nullptr);
-    if (static_cast<size_t>(theta.size()) != d) throw std::runtime_error("Wrong transformed size");
-    if (d) std::copy(theta.data(), theta.data()+d, out);
-    return 0;
+    return serial_model_call([&]() {
+      stan::math::ChainableStack stack;
+      auto& m = *static_cast<State*>(ptr)->model;
+      if (n != ps_num_constrained(ptr, 0, 0) || d != m.num_params_r())
+        throw std::invalid_argument("Wrong constrained/unconstrained parameter size");
+      Eigen::VectorXd constrained = Eigen::Map<const Eigen::VectorXd>(x, n), theta(d);
+      m.unconstrain_array(constrained, theta, nullptr);
+      if (static_cast<size_t>(theta.size()) != d) throw std::runtime_error("Wrong transformed size");
+      if (d) std::copy(theta.data(), theta.data()+d, out);
+      return 0;
+    });
   } catch (const std::exception& e) { message(err, cap, e.what()); }
   catch (...) { message(err, cap, "Unknown unconstraining error"); }
   return -1;
@@ -570,16 +610,18 @@ extern "C" int ps_unconstrain_array(void* ptr, const double* x, size_t n, double
 extern "C" int ps_constrain(void* ptr, const double* x, size_t n, uint32_t seed, uint32_t chain,
                             int tp, int gq, double* out, size_t cols, char* err, size_t cap) noexcept {
   try {
-    stan::math::ChainableStack stack;
-    auto& m = *static_cast<State*>(ptr)->model;
-    if (n != m.num_params_r() || cols != ps_num_constrained(ptr, tp, gq))
-      throw std::invalid_argument("Wrong constrained/unconstrained parameter size");
-    Eigen::VectorXd theta = Eigen::Map<const Eigen::VectorXd>(x, n), values(cols);
-    auto rng = stan::services::util::create_rng(seed, chain);
-    m.write_array(rng, theta, values, tp != 0, gq != 0, nullptr);
-    if (static_cast<size_t>(values.size()) != cols) throw std::runtime_error("Wrong constrained size");
-    if (cols) std::copy(values.data(), values.data()+cols, out);
-    return 0;
+    return serial_model_call([&]() {
+      stan::math::ChainableStack stack;
+      auto& m = *static_cast<State*>(ptr)->model;
+      if (n != m.num_params_r() || cols != ps_num_constrained(ptr, tp, gq))
+        throw std::invalid_argument("Wrong constrained/unconstrained parameter size");
+      Eigen::VectorXd theta = Eigen::Map<const Eigen::VectorXd>(x, n), values(cols);
+      auto rng = stan::services::util::create_rng(seed, chain);
+      m.write_array(rng, theta, values, tp != 0, gq != 0, nullptr);
+      if (static_cast<size_t>(values.size()) != cols) throw std::runtime_error("Wrong constrained size");
+      if (cols) std::copy(values.data(), values.data()+cols, out);
+      return 0;
+    });
   } catch (const std::exception& e) { message(err, cap, e.what()); }
   catch (...) { message(err, cap, "Unknown constraining error"); }
   return -1;
@@ -591,6 +633,9 @@ extern "C" void* ps_state_create(void* ptr, const ps_options* o,
     const double* x, size_t n, const uint8_t* bytes, size_t length,
     char* err, size_t cap) noexcept {
   try {
+#ifdef STAN_OPENCL
+    throw std::invalid_argument("OpenCL explicit-state inference is not yet supported");
+#endif
     if (!ptr || !o || (bytes && x) || (!bytes && (!x || length)) ||
         (bytes && (!length || length > (size_t(1) << 30))))
       throw std::invalid_argument("Invalid algorithm state creation arguments");

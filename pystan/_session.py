@@ -91,6 +91,10 @@ class InferenceSession:
     """
 
     def __init__(self, model, data=None, *, method="sample", batch_directory=None, **kwargs):
+        if getattr(model, "_opencl", False):
+            raise ValueError(
+                "OpenCL cooperative sessions are not yet supported; use sample or optimize"
+            )
         if method not in {"mcmc", "sample", "optimize", "vi", "variational"}:
             raise ValueError("Sessions support sample, mcmc, optimize and vi")
         if any(

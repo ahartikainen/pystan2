@@ -12,6 +12,7 @@ from ._csv import load_csv
 from ._evaluation_trace import EvaluationKind, EvaluationTrace
 from ._external import ExternalFunction
 from ._notebook import NotebookInference
+from ._opencl import OpenCLDevice, opencl_devices
 from ._optimizer_state import OptimizerSession, OptimizerState, load_checkpoint
 from ._partial import PartialInference, PartialStream, read_partial
 from ._pathfinder_state import PathfinderCollection, PathfinderSession, PathfinderState
@@ -48,6 +49,8 @@ __all__ = [
     "inference_tree",
     "to_arviz",
     "ExternalFunction",
+    "OpenCLDevice",
+    "opencl_devices",
     "CancellationToken",
     "InferenceCancelled",
     "NotebookInference",

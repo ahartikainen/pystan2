@@ -263,6 +263,7 @@ def build(root, common, config, jobs, model=None, *, variant="all", timings=None
                 "-rpath",
                 "-Xlinker",
                 rpath,
+                *(["-l:libOpenCL.so.1"] if "-DSTAN_OPENCL" in config[4] else []),
                 *_env_flags("LDLIBS"),
             ],
             target,
