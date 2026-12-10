@@ -18,7 +18,7 @@ macOS build and benchmark jobs are temporarily disabled.
 | ADVI | `vi`, `variational`, `vb` | Same, legacy `vb` mapping | Native result via `vi` / `variational` extension |
 | Pathfinder / Laplace | Single path, multi-path PSIS or raw proposals / native Laplace | Same | Native result extensions |
 | Generated quantities | Fit or supported CSV source | Same | Extension accepts adapter or native result |
-| Standalone Stan functions | `compile_functions`, `StanModel.expose_functions` | Inherited model method | Use top-level modern API |
+| Standalone Stan functions | `compile_functions`, `StanModel.expose_functions`, scalar-result `StanFunction.gradient` | Inherited model method | Use top-level modern API |
 | Density / transforms | `bind`, fit operations | Same | Bound-model operations |
 | Model persistence | Source bundle | Source bundle | Source bundle; re-supply data |
 | Fit persistence | DataTree, NetCDF, Zarr | Same; extraction flag saved | Native fit archive; sampling wrapper on load |

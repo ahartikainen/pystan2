@@ -1677,3 +1677,29 @@ patch base is `ee0d593`; the supplied CI run checked out `0fa7b68f`.
   remain compatible. Complex/tuple overloads, implicit model accumulators,
   custom external function bindings, GPU function calls, and standalone
   derivatives/batch evaluation are outside this initial interface's scope.
+
+### Standalone scalar-result gradients
+
+- Lazy derivative variants reuse the function-only cache and ABI-1 transport,
+  instantiate the pinned stanc3 templated functions with Stan reverse-mode
+  scalars, and return a scalar value and a flat float64 gradient. No model
+  ABI, service, inference algorithm, or checkpoint-format change. Integer
+  inputs are passive; choose `wrt` to keep data-only real inputs passive.
+- Reconstructed the previous standalone-function baseline from the supplied
+  repository archive and patch series, and restored the pinned native sources
+  and compiler from the supplied offline archives. Linux x86-64, Python
+  3.13.5, Clang 17, -O0 with PCH, Stan 2.40.0 / Math 5.4.0: all three new
+  native integration tests passed (63.87 seconds). Tests cover analytical
+  derivatives, ordered active argument selection, overloads, vector/matrix/
+  nested-array inputs, empty vectors, probability normalization and recovery
+  after rejection.
+- Targeted native regression: nine passed, including the three new tests and
+  six previous value-only tests (6.88 seconds with the warmed cache).
+  The existing native frozen-model-source integration test was excluded from
+  this rerun. Targeted non-native regression: 16 passed, 10 deselected.
+  Full-tree Ruff 0.17.6 lint and format checks passed (157 files).
+- The full inference suite, both native build backends, alternate optimization
+  levels, GCC, Windows/macOS execution and fresh-wheel installation were not
+  revalidated in this revision. Standalone Jacobians, Hessians, HVPs and
+  batching remain out of scope. Native compiler errors for unsupported AD
+  operations are reported without a finite-difference fallback.

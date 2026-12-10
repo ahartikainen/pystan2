@@ -339,8 +339,9 @@ def _loaded_library(path):
 class StanFunction:
     """A callable set of Stan overloads. Use overload(*types) to disambiguate."""
 
-    def __init__(self, library, signatures):
+    def __init__(self, library, signatures, gradient_compiler=None):
         self._library = library
+        self._gradient_compiler = gradient_compiler
         self._signatures = tuple(signatures)
         self.__name__ = self._signatures[0].name
         self.__doc__ = "\n".join(map(str, self._signatures))
@@ -356,9 +357,9 @@ class StanFunction:
             raise ValueError(
                 f"No unique overload {self.__name__}{types}; available: {self.signatures}"
             )
-        return StanFunction(self._library, selected)
+        return StanFunction(self._library, selected, self._gradient_compiler)
 
-    def __call__(self, *args, seed=None, chain=1, threads=1):
+    def _resolve(self, args):
         matches, errors = [], []
         for sig in self._signatures:
             if len(args) != len(sig.arguments):
@@ -380,7 +381,24 @@ class StanFunction:
             raise TypeError(
                 f"Ambiguous Stan overload: {tuple(str(s) for s, _ in best)}; use overload(*types)"
             )
-        sig, values = best[0]
+        return best[0]
+
+    def gradient(self, *args, wrt=None, threads=1):
+        """Return (value, gradient) for a deterministic scalar-real function.
+
+        ``wrt`` is a zero-based argument index or an ordered sequence of
+        indices. By default all non-integer arguments are active. Gradients
+        concatenate active arguments in that order, flattening arrays in C
+        order. Keep data-only arguments passive by specifying ``wrt``.
+        The first call compiles a separate native reverse-mode variant.
+        """
+        sig, values = self._resolve(args)
+        if self._gradient_compiler is None:
+            raise RuntimeError("No standalone gradient compiler is attached to this callable")
+        return self._gradient_compiler.evaluate(sig, values, wrt, threads)
+
+    def __call__(self, *args, seed=None, chain=1, threads=1):
+        sig, values = self._resolve(args)
         if sig.rng and seed is None:
             raise ValueError("Stan RNG functions require an explicit seed")
         if not sig.rng and seed is not None:
@@ -394,7 +412,7 @@ class StanFunction:
 class StanFunctions(Mapping):
     """Read-only name-to-callable mapping with convenient attribute access."""
 
-    def __init__(self, path, signatures, unsupported, build_info):
+    def __init__(self, path, signatures, unsupported, build_info, gradient_compiler=None):
         self.library_path = Path(path)
         self.build_info = dict(build_info)
         self.unsupported = dict(unsupported)
@@ -402,7 +420,9 @@ class StanFunctions(Mapping):
         groups = {}
         for sig in signatures:
             groups.setdefault(sig.name, []).append(sig)
-        self._functions = {name: StanFunction(library, group) for name, group in groups.items()}
+        self._functions = {
+            name: StanFunction(library, group, gradient_compiler) for name, group in groups.items()
+        }
 
     def __getitem__(self, name):
         return self._functions[name]
@@ -431,7 +451,8 @@ def _compile_snapshot(
     )
     signatures, unsupported = _wrappers(cpp)
     bridge = Path(__file__).with_name("_function_cpp") / "standalone.hpp"
-    source = cpp + "\n" + bridge.read_text(encoding="utf-8") + "\n" + _dispatch(signatures)
+    bridge_source = bridge.read_text(encoding="utf-8")
+    source = cpp + "\n" + bridge_source + "\n" + _dispatch(signatures)
     native_info = {"translation": info, "messages": messages}
     library = _build.build_model(
         source,
@@ -444,7 +465,18 @@ def _compile_snapshot(
         info=native_info,
         _standalone_functions=True,
     )
-    return StanFunctions(library, signatures, unsupported, native_info)
+    from ._function_gradient import GradientCompiler
+
+    gradient_compiler = GradientCompiler(
+        cpp,
+        bridge_source,
+        root,
+        jobs=build_jobs,
+        build_profile=build_profile,
+        cpu_target=cpu_target,
+        lto=lto,
+    )
+    return StanFunctions(library, signatures, unsupported, native_info, gradient_compiler)
 
 
 def compile_functions(

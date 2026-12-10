@@ -81,6 +81,7 @@ nav:
       - Interactive inference: docs/workflows.md
   - Reference:
       - Technical reference: docs/reference.md
+      - Standalone function gradients: docs/function-gradients.md
       - Generated Python API: docs/api-index.md
       - Compatibility: API_COMPATIBILITY.md
   - Development:
