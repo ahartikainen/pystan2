@@ -1522,3 +1522,56 @@ skips** (68.57 s), **287 native passed** (88.21 s), no failures. Both Ruff
 0.17.6 checks passed (141 formatted files). No additional native rebuild is
 needed for these Python-only changes. Cross-platform performance and behavior
 remain for CI; this validation uses the local Linux environment.
+
+### Stage 9.9: physical draw segments and incremental historical verification
+
+Validated on Linux x86-64, Python 3.13.5, Clang 17 `-O2`, Stan 2.40.0 /
+Math 5.4.0, using the existing native bridge and model binaries. The journal
+changes are Python-only. The original generation records, native checkpoints,
+and per-archive SHA-256 digests are preserved during consolidation. The
+optional segment index is separately checksummed; older readers cannot read
+packed draws after removal of their original loose archives.
+
+The 22 new focused tests passed (5.29 s), including two real-Stan multichain
+NUTS cases with warmup, partial trajectory generations and event archives.
+They cover exact original NPZ bytes, retained native state, warmup and
+posterior draws, memory-mapped assembly, partial and legacy/compact journals,
+limits and singleton groups, resumed appends, malformed indices, corrupted
+source and segment payloads, and process termination before index publication,
+after publication, and after the first original archive is unlinked. Failed
+cleanup with a damaged segment preserves redundant source files. Incremental
+verification tests cover fresh and repeated passes, appends, mutation of
+verified files, failure invalidation and an artificially unchanged stat
+signature; full verification still detects the latter. The cache is in-memory
+and intentionally not trusted across reopened run objects. There is no
+power-loss or untrusted-filesystem guarantee.
+
+Real-Stan journal-history benchmark: two parallel chains, eight parameters,
+four warmup and 512 posterior draws per chain, four draws per block, 129 draw
+archives, rolling two-state retention, 32 blocks per segment, three repeated
+read/verification measurements. Both generated-quantity configurations passed
+exact ordinary-reference draw and final native-state digest comparisons,
+including after reopening and appending four more draws. Consolidation
+produced four segments plus one loose singleton (five draw files), preserving
+all 130 generations. Times below are medians, in milliseconds, except for the
+single reopen and consolidation observations; filesystem caches were warm.
+
+| Generated quantities | Full verify, loose | Full verify, packed | Incremental, packed | Fit, loose | Fit, packed | Consolidation |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 20.530 | 16.324 | 15.473 | 39.651 | 39.392 | 32.961 |
+| 4096 | 46.258 | 39.055 | 15.080 | 134.263 | 115.602 | 116.099 |
+
+Logical draw bytes were unchanged (396432 and 34213008 bytes respectively).
+POSIX allocated draw bytes decreased from 528384 to 409600 and from 34344960
+to 34226176, respectively. Index metadata adds approximately 11 kB per case;
+consolidation is not compression and does not remove generation directories.
+The large-output incremental pass was 2.59 times faster than the packed full
+pass, while the small-output pass was only 1.05 times faster. The benchmark
+measures repeated verification on the same object; all commit records are
+still read and validated, and the first pass after reopening cannot reuse an
+old cache. These are local observations, not guaranteed filesystem speedups.
+
+Full regression: **537 non-native passed, two intentional skips** (72.75 s),
+**302 native passed** (59.46 s), zero failures. Ruff 0.17.6 lint and formatting
+passed (149 formatted files). Windows/macOS validation and cold-storage and
+power-loss testing remain outstanding.

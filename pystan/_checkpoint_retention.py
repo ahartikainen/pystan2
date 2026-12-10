@@ -41,7 +41,12 @@ class CheckpointRetention:
 
 @dataclass(frozen=True)
 class CheckpointStorage:
-    """Logical file sizes in bytes, excluding locks and abandoned staging files."""
+    """Logical file sizes in bytes, excluding locks and abandoned staging files.
+
+    ``draw_files`` counts both loose archives and referenced segment files,
+    including redundant loose copies after interrupted cleanup. ``packed_blocks``
+    counts the original sampling generations stored in segments.
+    """
 
     generations: int
     retained_states: int
@@ -51,6 +56,9 @@ class CheckpointStorage:
     metadata_bytes: int
     diagnostic_bytes: int = 0
     shared_manifest_bytes: int = 0
+    draw_files: int = 0
+    draw_segments: int = 0
+    packed_blocks: int = 0
 
     @property
     def total_bytes(self):

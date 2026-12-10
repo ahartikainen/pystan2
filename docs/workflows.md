@@ -1913,8 +1913,8 @@ chain, state and output checksums and retirement records. A failed publication
 can leave an unreferenced manifest; these files are not reclaimed
 implicitly. Back up the entire journal directory, including `manifests/`.
 Schemas 10 and 11 are not readable by older PyStan releases. Existing journals
-remain readable and retain their original format; no in-place conversion or
-physical consolidation of old draw archives is performed.
+remain readable and retain their original commit format. Optional physical
+consolidation of existing draw archives is described below.
 
 `checkpoint_interval` is a positive target duration in seconds, available on
 `warmup`, `adapt`, `advance`, `submit` and the persistent notebook configuration
@@ -1993,3 +1993,91 @@ and after all reads:
 ```sh
 python -m benchmarks.cursors --diagonal-dimensions 128 4096 16384 --dense-dimensions 128 1024 2048 --calls 50 --repeats 3 --output cursors.json
 ```
+
+### Physical draw consolidation and historical verification
+
+A run with many small sampling blocks can have thousands of individual draw
+archives. While the writer is idle, pack these into bounded immutable segments:
+
+```python
+with model.resume_run("efficient-run") as run:
+    before = run.storage()
+    after = run.consolidate_draws(max_blocks=128, max_bytes=64 * 1024**2)
+    print(before.draw_files, after.draw_files, after.draw_segments)
+    run.verify()
+    run.advance(100, block_size=20)
+    run.consolidate_draws()
+    fit = run.fit()
+```
+
+This works with both original and compact sampling journals. It is an explicit,
+optional maintenance operation, independent of `compact_draws` (shared
+metadata) and `compact()` (native-state retention). Each segment stores the
+exact original NPZ bytes and contains at least two blocks, up to the requested
+block and byte limits. Singleton groups and oversized blocks stay loose for
+later consolidation or normal reads. `storage().packed_blocks` counts the
+sampling generations represented by segments; `draw_files` includes loose
+archives and referenced segment files. The logical draw-byte total is unchanged
+once redundant copies have been removed. The index adds metadata bytes; fewer
+files can reduce allocated disk blocks, but logical compression is not the goal.
+
+A segment is streamed to a temporary file, synced, published and read back for
+hash verification. The atomically replaced `draw-segments.json` index then
+makes that segment authoritative; only afterward are the original archives
+unlinked. Each range is bound to the original commit's SHA-256, with contiguous
+coverage and strictly ordered, unique generation identifiers. Neither commit
+records, native states, diagnostic archives nor draws are rewritten. Reopening
+retries interrupted cleanup only after verifying the referenced segment; an
+unpublished segment is not authoritative. No previously published segment is
+repacked or removed by this operation. Appending new generations still uses
+the ordinary transaction protocol. Consolidation needs temporary disk space
+for one additional segment and its index. All data reads retain checksum
+verification, with a bounded seekable view into the segment instead of loading
+a complete segment into memory. As with the rest of the journal, use a trusted
+local filesystem and a single writer; this does not guarantee power-loss
+recovery. If cleanup encounters a file-sharing error, retry after closing
+other readers. Generation directories and native diagnostic files are not
+consolidated. No automatic migration or auto-compaction is performed.
+
+**Back up the entire journal**, including `draw-segments.json` and the
+`draw-segments/` directory. Older PyStan versions cannot read consolidated
+generations whose loose files have been removed, even though the original
+commit schemas and native checkpoints have not changed.
+
+`verify()` remains a full-content check of authoritative committed payloads,
+including every original archive inside a segment. A successfully published
+segment is authoritative even if redundant loose archives remain after
+interrupted deletion. `verify(incremental=True)` is an opt-in fast path for
+repeated checks on the same run object:
+
+```python
+with model.resume_run("efficient-run") as run:
+    run.verify()  # Read every authoritative file; seeds the in-memory cache.
+    run.advance(100, block_size=20)
+    run.verify(incremental=True)  # Hash new or changed files; recheck all commits.
+```
+
+Both modes validate the complete commit chain, retirement markers, retention
+policy, segment index and referenced file presence every time. Incremental mode
+can skip previously successful payload checks only when the file's observable
+identity (device, inode, size, modification and change timestamps) and expected
+hash or segment ranges are unchanged. Cache entries are local to the current
+run object, discarded on verification failure, and never persisted to disk.
+They do not apply to ordinary draw, state or diagnostic reads. On reopening,
+the first verification is full even when `incremental=True` is requested.
+This is not a tamper-proof cache: filesystems may fail to expose mutations in
+these stat fields, and file metadata can be manipulated. Always use default
+full verification after transfer, backup restoration or suspected corruption.
+
+Measure the same journal before and after consolidation, full/incremental
+verification, result assembly, reopen and append costs against an ordinary
+Stan reference:
+
+```sh
+python -m benchmarks.journal_history --generated 0 4096 --blocks 128 --draws-per-block 4 --max-blocks 32 --repeats 3 --output journal-history.json
+```
+
+These are warm-filesystem measurements, not cold-disk or power-loss tests.
+Allocated draw bytes are reported when the filesystem exposes POSIX block
+counts; directory and other filesystem metadata are not included. The
+`journal-history` comparison is also selectable in the performance workflow.

@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 from concurrent.futures import Future
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -15,7 +16,7 @@ from time import monotonic
 import numpy as np
 from filelock import FileLock
 
-from . import _checkpoint
+from . import _checkpoint, _draw_segments
 from ._checkpoint_progress import (
     _METHOD,
     CheckpointTrace,
@@ -40,6 +41,7 @@ from ._optimizer_state import load_checkpoint
 from ._result_io import _SCHEMA, _decode, _encode, _from_result_manifest, _result_manifest
 from ._sampler_state import _warmup_tree
 from ._stream import allocate_draws, complete_draws
+from ._verification import Verification
 from .model import _int, _real
 
 _METHODS = {
@@ -332,9 +334,13 @@ def _write_fit(path, fit, shared_root=None):
     return shared
 
 
-def _read_fit(path, record, *, shared_cache=None):
-    _verify(path, record["output_sha256"])
-    with np.load(path, allow_pickle=False) as archive:
+def _read_fit(path, record, *, shared_cache=None, packed=None):
+    if packed is None:
+        _verify(path, record["output_sha256"])
+        source = nullcontext(path)
+    else:
+        source = _draw_segments._open_packed(packed, record["output_sha256"])
+    with source as stream, np.load(stream, allow_pickle=False) as archive:
         if set(archive.files) != {"raw", "manifest"}:
             raise ValueError("Invalid checkpoint run output archive")
         encoded = archive["manifest"]
@@ -459,8 +465,10 @@ def _folder(root, index):
     return root / f"{index:012d}"
 
 
-def _records(root):
+def _records(root, segments=None):
     """Read published generations only, ignoring abandoned staging directories."""
+    if segments is None:
+        segments = _draw_segments._load_index(root)
     records = []
     seen_posterior = False
     folders = sorted(p for p in root.iterdir() if p.name.isdigit())
@@ -669,10 +677,12 @@ def _records(root):
             )
         elif i > 0 and record["rows"] and records[0]["schema"] == _COMPACT_SCHEMA_RUN:
             valid = False
+        packed = segments.get(i)
         if (
             not valid
             or bool(record["output_sha256"]) != bool(record["rows"])
-            or bool(record["rows"]) != (folder / "draws.npz").is_file()
+            or bool(record["rows"]) != (packed is not None or (folder / "draws.npz").is_file())
+            or (packed is not None and packed.digest != record["output_sha256"])
             or ("trace_sha256" in extra) != bool(record.get("trace_sha256"))
             or bool(record.get("trace_sha256")) != (folder / "diagnostics.json").is_file()
             or ("evaluation_sha256" in extra) != bool(record.get("evaluation_sha256"))
@@ -689,6 +699,8 @@ def _records(root):
         seen_posterior |= record["phase"] in {"posterior", "leapfrog"}
     if not records:
         raise ValueError("No committed checkpoint run found")
+    if any(index >= len(records) for index in segments):
+        raise ValueError("Draw segment references an uncommitted generation")
     if _is_retired(_folder(root, records[-1]["index"]), records[-1]):
         raise ValueError("Latest checkpoint run state must not be retired")
     return records
@@ -758,6 +770,9 @@ class CheckpointRun:
         self._closing = False
         self._failed = False
         self._records = []
+        self._segment_index = {}
+        self._segment_signature = None
+        self._verification_cache = {}
         self._phase = None
         self._requested = self._budget = 0
 
@@ -767,12 +782,13 @@ class CheckpointRun:
         run = cls.__new__(cls)
         run._setup(model, directory, create=False, on_progress=on_progress)
         try:
-            run._records = _records(run.directory)
+            run._records = _records(run.directory, run._segments(force=True))
             run._compact_draws = run._records[0]["schema"] == _COMPACT_SCHEMA_RUN
             run._retention = _load_policy(run.directory)
             run._kind = run._records[0]["kind"]
             run._restore_latest()
             run._compact_states(run._retention)
+            _draw_segments._cleanup(run.directory, run._segment_index)
             return run
         except BaseException:
             run.close()
@@ -1645,9 +1661,10 @@ class CheckpointRun:
         with self._lock:
             self._require_idle(allow_failed=True)
             if self._failed:
-                self._records = _records(self.directory)
+                self._records = _records(self.directory, self._segments(force=True))
                 self._restore_latest()
                 self._compact_states(self._retention)
+                _draw_segments._cleanup(self.directory, self._segment_index)
                 self._failed = False
             return self.state
 
@@ -1720,10 +1737,68 @@ class CheckpointRun:
                 if not _is_retired(_folder(self.directory, r["index"]), r)
             )
 
+    def _segments(self, *, force=False):
+        # Index updates only add immutable locations. Refresh on changes, also
+        # allowing a detached, closed reader to see later consolidation.
+        with self._lock:
+            signature = _draw_segments._index_signature(self.directory)
+            if force or signature != self._segment_signature:
+                self._segment_index = _draw_segments._load_index(self.directory)
+                self._segment_signature = signature
+            return self._segment_index
+
+    def _read_draw_fit(self, record, *, shared_cache=None):
+        path = _folder(self.directory, record["index"]) / "draws.npz"
+        packed = self._segments().get(record["index"])
+        kwargs = {"shared_cache": shared_cache} if "output_shared" in record else {}
+        if packed is None:
+            try:
+                return _read_fit(path, record, **kwargs)
+            except FileNotFoundError:
+                # A different writer may have published a segment between
+                # reading the index and opening the loose archive.
+                if path.exists():
+                    raise
+                packed = self._segments(force=True).get(record["index"])
+                if packed is None:
+                    raise
+        return _read_fit(path, record, packed=packed, **kwargs)
+
+    def consolidate_draws(self, *, max_blocks=128, max_bytes=64 * 1024**2):
+        """Pack loose sampling archives without changing any generation or draw.
+
+        Each segment contains at least two blocks and at most max_blocks and
+        max_bytes. Oversized blocks and singleton groups remain loose. Requires
+        an idle, open sampling writer. Returns updated storage statistics.
+        """
+        max_blocks = _int(max_blocks, "max_blocks", 2)
+        max_bytes = _int(max_bytes, "max_bytes", 1, 2**63 - 1)
+        with self._lock:
+            self._require_idle()
+            if self.kind not in _SAMPLERS:
+                raise ValueError("Draw consolidation is available only for sampler runs")
+            index = self._segments(force=True)
+            records = _records(self.directory, index)
+            if records != self._records:
+                raise ValueError("Checkpoint run history changed unexpectedly")
+            try:
+                _draw_segments._consolidate(self.directory, records, index, max_blocks, max_bytes)
+            finally:
+                # Publication can have succeeded even if deleting a redundant
+                # loose archive failed. Always reload the authoritative index.
+                self._segments(force=True)
+            return self.storage()
+
     def storage(self):
-        """Report logical bytes, including any not-yet-unlinked retired states."""
+        """Report logical bytes, including redundant, not-yet-unlinked copies."""
         with self._lock:
             retained = state_bytes = draw_bytes = metadata_bytes = diagnostic_bytes = 0
+            draw_files = packed_blocks = 0
+            segment_paths = set()
+            segments = self._segments()
+            index_file = self.directory / _draw_segments._INDEX
+            if index_file.exists():
+                metadata_bytes += index_file.stat().st_size
             policy = self.directory / "retention.json"
             if policy.exists():
                 metadata_bytes += policy.stat().st_size
@@ -1739,7 +1814,16 @@ class CheckpointRun:
                 if path.exists():
                     state_bytes += path.stat().st_size
                 if record["rows"]:
-                    draw_bytes += (folder / "draws.npz").stat().st_size
+                    packed = segments.get(record["index"])
+                    loose = folder / "draws.npz"
+                    if packed is not None:
+                        if packed.digest != record["output_sha256"]:
+                            raise ValueError("Draw segment does not match checkpoint run commit")
+                        segment_paths.add(packed.path)
+                        packed_blocks += 1
+                    if packed is None or loose.exists():
+                        draw_bytes += loose.stat().st_size
+                        draw_files += 1
                 if record.get("trace_sha256"):
                     diagnostic_bytes += (folder / "diagnostics.json").stat().st_size
                 if record.get("evaluation_sha256"):
@@ -1748,6 +1832,7 @@ class CheckpointRun:
             shared_bytes = sum(
                 p.stat().st_size for p in (self.directory / "manifests").glob("*.json")
             )
+            draw_bytes += sum(path.stat().st_size for path in segment_paths)
             count = len(self._records)
             return CheckpointStorage(
                 count,
@@ -1758,6 +1843,9 @@ class CheckpointRun:
                 metadata_bytes,
                 diagnostic_bytes,
                 shared_bytes,
+                draw_files + len(segment_paths),
+                len(segment_paths),
+                packed_blocks,
             )
 
     @property
@@ -1824,31 +1912,57 @@ class CheckpointRun:
                 state = self.state_at(record["index"])
             yield state
 
-    def verify(self):
+    def verify(self, *, incremental=False):
         """Check commits, retirement markers, retained states, draws and diagnostics.
 
-        Returns the number of committed generations, including retired states.
-        The bytes of deleted checkpoints cannot be verified retrospectively.
+        The default always reads and hashes every authoritative payload. An
+        incremental pass may reuse successful checks of unchanged file stat
+        signatures and expected hashes on this run object. Commit chains and
+        segment indices are always revalidated. Use full verification after
+        copying files or when investigating corruption. Returns the generation
+        count, including retired states whose deleted bytes cannot be checked.
         """
+        if type(incremental) is not bool:
+            raise TypeError("incremental must be a bool")
         with self._lock:
-            records = _records(self.directory)
+            verification = Verification(self._verification_cache if incremental else {})
+            # Do not keep successful checks from an unsuccessful pass.
+            self._verification_cache = {}
+            segments = self._segments(force=True)
+            records = _records(self.directory, segments)
             _load_policy(self.directory)
             shared_verified = set()
             for record in records:
                 folder = _folder(self.directory, record["index"])
                 path = folder / "state.zip"
                 if not _is_retired(folder, record) or path.exists():
-                    _verify(path, record["state_sha256"])
+                    verification.check(
+                        path, record["state_sha256"], _verify, record["state_sha256"]
+                    )
                 if record["rows"]:
-                    _verify(folder / "draws.npz", record["output_sha256"])
+                    if record["index"] not in segments:
+                        path = folder / "draws.npz"
+                        verification.check(
+                            path,
+                            record["output_sha256"],
+                            _verify,
+                            record["output_sha256"],
+                        )
                     for digest in (record.get("output_shared") or {}).values():
                         if digest is not None and digest not in shared_verified:
-                            _verify(_shared_path(self.directory, digest), digest)
+                            path = _shared_path(self.directory, digest)
+                            verification.check(path, digest, _verify, digest)
                             shared_verified.add(digest)
                 if record.get("trace_sha256"):
-                    _read_traces(folder / "diagnostics.json", record)
+                    path = folder / "diagnostics.json"
+                    verification.check(path, record["sha256"], _read_traces, record)
                 if record.get("evaluation_sha256"):
-                    _read_evaluations(folder / "evaluations.json", record)
+                    path = folder / "evaluations.json"
+                    verification.check(path, record["sha256"], _read_evaluations, record)
+            for path, blocks in _draw_segments._by_segment(segments).items():
+                expectation = tuple(blocks)
+                verification.check(path, expectation, _draw_segments._verify_segment, blocks)
+            self._verification_cache = verification.checked
             return len(records)
 
     def evaluations_at(self, generation):
@@ -1892,7 +2006,7 @@ class CheckpointRun:
                 return _state_traces(self.kind, record, observations, "block")
         if not record["rows"]:
             return ()
-        manifest, raw = _read_fit(folder / "draws.npz", record)
+        manifest, raw = self._read_draw_fit(record)
         return _sampling_traces(
             record, manifest["chain_ids"], manifest["layout"]["diagnostics"], raw
         )
@@ -1961,9 +2075,7 @@ class CheckpointRun:
         blocks are detached StanMCMC results. Works after close and while busy.
         """
         for record in self._sampling_records():
-            manifest, raw = _read_fit(
-                _folder(self.directory, record["index"]) / "draws.npz", record
-            )
+            manifest, raw = self._read_draw_fit(record)
             fit = _from_result_manifest(manifest, np.asfortranarray(raw))
             if record["phase"] == "warmup":
                 yield _warmup_tree(
@@ -1988,11 +2100,7 @@ class CheckpointRun:
         chain_ids = None
         shared_cache = {}
         for record in reversed(records):
-            manifest, raw = _read_fit(
-                _folder(self.directory, record["index"]) / "draws.npz",
-                record,
-                **({"shared_cache": shared_cache} if "output_shared" in record else {}),
-            )
+            manifest, raw = self._read_draw_fit(record, shared_cache=shared_cache)
             columns = (*manifest["layout"]["diagnostics"], *manifest["layout"]["flat"])
             if column not in columns:
                 raise KeyError(column)
@@ -2036,11 +2144,7 @@ class CheckpointRun:
         identity = None
         shared_cache = {}
         for record in selected:
-            manifest, raw = _read_fit(
-                _folder(self.directory, record["index"]) / "draws.npz",
-                record,
-                **({"shared_cache": shared_cache} if "output_shared" in record else {}),
-            )
+            manifest, raw = self._read_draw_fit(record, shared_cache=shared_cache)
             key = (
                 manifest["layout"],
                 manifest["chain_ids"],
