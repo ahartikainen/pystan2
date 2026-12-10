@@ -331,6 +331,11 @@ class CheckpointRun:
                 lifecycle, len(self._records) - 1, self._phase, self._requested, self._budget
             )
 
+    def snapshot(self):
+        """Return status and detached state from the same committed boundary."""
+        with self._lock:
+            return self.status, deepcopy(self._snapshot)
+
     def _busy(self):
         return self._future is not None and not self._future.done()
 
@@ -468,6 +473,29 @@ class CheckpointRun:
         with self._lock:
             return _folder(self.directory, self._records[-1]["index"]) / "state.zip"
 
+    def export_checkpoint(self, destination):
+        """Copy the latest committed native state, never overwriting a file.
+
+        The exported checkpoint does not contain historical draws. The original
+        journal remains authoritative even if exporting is interrupted.
+        """
+        destination = Path(destination).expanduser().absolute()
+        with self._lock:
+            record = self._records[-1]
+            source = _folder(self.directory, record["index"]) / "state.zip"
+        _verify(source, record["state_sha256"])
+        output = destination.open("xb")
+        try:
+            with output, source.open("rb") as stream:
+                shutil.copyfileobj(stream, output)
+                output.flush()
+                os.fsync(output.fileno())
+            _verify(destination, record["state_sha256"])
+        except BaseException:
+            destination.unlink(missing_ok=True)
+            raise
+        return destination
+
     def iter_states(self, *, include_initial=False):
         """Restore detached historical snapshots, without changing the live run.
 
@@ -522,6 +550,49 @@ class CheckpointRun:
                 )
             else:
                 yield fit
+
+    def posterior_tail(self, column, max_points=250):
+        """Read bounded, one-based scalar posterior traces per original chain ID.
+
+        Only committed posterior blocks are read, newest first. The retained
+        output is bounded by max_points per chain; one whole journal block is
+        decoded at a time. Works during inference and after closing the run.
+        Unknown columns raise KeyError once posterior output exists.
+        """
+        limit = _int(max_points, "max_points", 1)
+        records = [r for r in self._sampling_records() if r["phase"] == "posterior"]
+        stop = sum(r["rows"] for r in records)
+        remaining = limit
+        pieces = []
+        chain_ids = None
+        for record in reversed(records):
+            manifest, raw = _read_fit(
+                _folder(self.directory, record["index"]) / "draws.npz", record
+            )
+            columns = (*manifest["layout"]["diagnostics"], *manifest["layout"]["flat"])
+            if column not in columns:
+                raise KeyError(column)
+            ids = tuple(manifest["chain_ids"])
+            if chain_ids is not None and ids != chain_ids:
+                raise ValueError("Inconsistent checkpoint run chain IDs")
+            chain_ids = ids
+            count = min(remaining, record["rows"])
+            pieces.append((stop - count + 1, raw[-count:, :, columns.index(column)].copy()))
+            del raw
+            stop -= record["rows"]
+            remaining -= count
+            if not remaining:
+                break
+        if chain_ids is None:
+            return {}
+        return {
+            chain: tuple(
+                (start + i, float(value))
+                for start, values in reversed(pieces)
+                for i, value in enumerate(values[:, j])
+            )
+            for j, chain in enumerate(chain_ids)
+        }
 
     def fit(self, *, include_warmup=True, coords=None, dims=None, draws_path=None):
         """Combine committed samples into a detached StanMCMC, preserving chain order.

@@ -1081,3 +1081,40 @@ CMake/Ninja still build the Python extension.
   Windows/macOS, optional storage backends, pinned Ruff 0.17.6 and pinned
   pybind11 3.1.0 were not available locally. Mid-transition, mid-gradient
   and mid-line-search checkpoints are outside this update.
+
+## Persistent notebook inference dashboard
+
+- `model.notebook(checkpoint_dir=...)` selects `CheckpointNotebookInference`
+  over the existing transactional runner. Start/open, pause, resume, additional
+  draws/steps, checkpoint export, bounded committed traces, and close/awaited
+  writer-lock release share the existing journal. No native ABI, checkpoint
+  schema, or mandatory dependency changes. The service dashboard remains
+  available with its original warm-restart semantics.
+- The persistent dashboard defaults to 1000 sampler warmup transitions and
+  deferred ADVI eta adaptation when enabled. The local UI step request is not
+  stored in the journal. Approximation traces contain observed committed
+  snapshots, not every intermediate native evaluation. MCMC tails decode only
+  the required recent posterior blocks. The combined result can be deferred
+  and assembled out of core on demand.
+- Local focused run: **36 passed, 3 skipped** across test_checkpoint_notebook.py,
+  test_checkpoint_run.py and test_notebook.py. Includes ten new synthetic
+  dashboard cases and one new tail/export case. Tests check exact native state
+  and posterior equality, pause during both sampler phases and deferred ADVI,
+  remaining-budget accounting, recovery after I/O failure, cancellation of an
+  asyncio waiter, cross-process reopening through the underlying journal,
+  nonblocking close during preparation, checkpoint export, and bounded traces.
+  The synthetic ADVI comparison uses identical deferred adaptation settings;
+  the eager and deferred synthetic fixture paths are not equivalent.
+- Comparable reduced local non-native regression in two cleanly exited groups:
+  **87 passed, 4 skipped, 141 deselected** (8.96 s) in test_build.py,
+  test_bridge.py and test_native.py using `-m 'not native' -k 'not
+  test_single_model_make_graph'`; **294 passed, 36 skipped, 4 deselected**
+  (30.07 s) in the remaining modules excluding test_linux_build.py.
+  Combined **381 passed, 40 skipped, 145 deselected**. A preceding combined
+  invocation stalled near the end and timed out; no result is claimed for it.
+- Compiled the local bridge with GCC and torch-provided pybind11 3.0.1 headers.
+  Real Stan, pinned pybind11 3.1.0, pinned Ruff 0.17.6, actual ipywidgets and
+  Windows/macOS were unavailable locally. Real-widget and real-Stan dashboard
+  cases are included for CI; the local widget stub enforces event-loop-only
+  UI mutations. Retention/compaction, complete non-sampler traces and
+  within-transition checkpointing remain pending.

@@ -241,3 +241,36 @@ def test_corruption_detected(fake_model, tmp_path, filename):  # noqa: F811
     else:
         with pytest.raises(ValueError, match="checksum"):
             fake_model.resume_run(path)
+
+
+@pytest.mark.bridge
+def test_posterior_tail_and_export(fake_model, tmp_path, monkeypatch):  # noqa: F811
+    with fake_model.checkpoint_run(
+        tmp_path / "run", chain_ids=[7, 9], seed=2, num_warmup=4
+    ) as run:
+        run.warmup(block_size=2)
+        assert run.posterior_tail("x", 3) == {}
+        run.advance(9, block_size=3)
+        fit = run.fit()
+        original = _checkpoint_run._read_fit
+        files = []
+
+        def observed(path, record):
+            files.append(path)
+            return original(path, record)
+
+        monkeypatch.setattr(_checkpoint_run, "_read_fit", observed)
+        tail = run.posterior_tail("x", 4)
+        assert len(files) == 2  # Does not read warmup or the full posterior history.
+        for i, chain in enumerate(fit.chain_ids):
+            assert tail[chain] == tuple(zip(range(6, 10), fit["x"][-4:, i], strict=True))
+        with pytest.raises(KeyError):
+            run.posterior_tail("not_a_column", 3)
+        with pytest.raises(ValueError):
+            run.posterior_tail("x", 0)
+        exported = run.export_checkpoint(tmp_path / "export.zip")
+        assert read_checkpoint(exported) == read_checkpoint(run.checkpoint_path)
+        with pytest.raises(FileExistsError):
+            run.export_checkpoint(exported)
+        assert exported.is_file()
+    assert run.posterior_tail("x", 4) == tail

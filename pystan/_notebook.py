@@ -531,11 +531,14 @@ class NotebookInference:
             self._buttons,
             self.widget,
         ]
-        # Layout and Style are separate widget models with their own comms.
-        # Close only models created by this dashboard, once each.
-        seen = set()
-        for widget in widgets:
-            for item in (widget, getattr(widget, "layout", None), getattr(widget, "style", None)):
-                if item is not None and id(item) not in seen and hasattr(item, "close"):
-                    seen.add(id(item))
-                    item.close()
+        _close_widgets(widgets)
+
+
+def _close_widgets(widgets):
+    # Layout and Style are separate widget models with their own comms.
+    seen = set()
+    for widget in widgets:
+        for item in (widget, getattr(widget, "layout", None), getattr(widget, "style", None)):
+            if item is not None and id(item) not in seen and hasattr(item, "close"):
+                seen.add(id(item))
+                item.close()

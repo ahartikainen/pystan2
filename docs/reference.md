@@ -1419,7 +1419,12 @@ and can be reopened after process exit. Its `advance`, `warmup`, and `adapt`
 methods checkpoint each complete block; `submit` provides asynchronous access,
 `pause` stops between commits, and `recover` rolls back a failed block. All
 committed sampling output can be retrieved as a single `StanMCMC` using `fit()`.
-No native ABI or standalone checkpoint format changes are needed. See
+`snapshot()` returns the status and detached state at one committed boundary.
+`posterior_tail(column, max_points=250)` reads only the needed recent committed
+posterior blocks and returns one-based scalar points per chain ID;
+`export_checkpoint(destination)` copies the latest native state without
+historical draws or overwriting an existing file. No native ABI or standalone
+checkpoint format changes are needed. See
 [Persistent explicit inference runs](workflows.md#persistent-explicit-inference-runs)
 for the full lifecycle, persistence contract, and limitations.
 
@@ -1654,9 +1659,12 @@ requests are checked at ELBO evaluations and center/draw output boundaries,
 including when history is disabled, not at every stochastic gradient step.
 Warm restarts remain an MCMC feature. Parallel MCMC chains use the existing
 `parallel_chains` setting. Independent optimizer/VI restarts are available
-through the separate explicit APIs; the transactional `checkpoint_run()` API
-supports native continuation and disk checkpoints but does not yet have a
-live widget interface.
+through the separate explicit APIs. For exact continuation from a persistent
+journal, specify `checkpoint_dir` in `model.notebook()`; it returns a
+`CheckpointNotebookInference` controller, rather than `NotebookInference`.
+See the [persistent notebook dashboard](workflows.md#persistent-notebook-dashboard)
+for pause/resume, cumulative output, reopening, checkpoint exports and
+method-specific configuration.
 The dashboard permits only one active run at a time; don't mutate its data,
 model state or external functions during inference, or assume concurrently
 running dashboards with stateful external functions are safe. User-supplied

@@ -3,6 +3,7 @@
 from ._arviz import inference_tree, to_arviz
 from ._build import MATH_VERSION, STAN_VERSION, BuildError, install_stan, prepare_stan, stanc
 from ._cancel import CancellationToken, InferenceCancelled
+from ._checkpoint_notebook import CheckpointNotebookInference
 from ._checkpoint_run import CheckpointRun, RunStatus
 from ._csv import load_csv
 from ._external import ExternalFunction
@@ -50,6 +51,7 @@ __all__ = [
     "InferenceRuns",
     "InferenceSession",
     "CheckpointRun",
+    "CheckpointNotebookInference",
     "RunStatus",
     "SamplerSession",
     "SamplerCollection",

@@ -57,6 +57,8 @@ captured history. Stop requests are cooperative. Long native operations can
 finish before observing cancellation. **More draws (restart)** uses saved
 MCMC tuning and last positions, a new seed and no additional adaptation. It
 produces a separate fit; it does not append draws or restore the same RNG.
+For exact native continuation, use the [persistent notebook dashboard](#persistent-notebook-dashboard)
+instead.
 
 ## Independent optimization/VI restarts
 
@@ -836,5 +838,120 @@ rejected. Resume checks the manifest chain and latest native state; sampling
 blocks and older native snapshots are checked when read. `verify()` scans all
 committed state and output file checksums. Every checkpoint is retained; smaller
 blocks cost more I/O, binary verification and disk space. There is no checkpoint
-retention/pruning policy yet. The existing ipywidgets dashboard is still the
-cooperative-service interface, not a dashboard for this persistent runner.
+retention/pruning policy yet.
+
+## Persistent notebook dashboard
+
+The existing `model.notebook()` service dashboard is unchanged. Set
+`checkpoint_dir` to use the transactional runner instead. No extra frontend
+extension beyond the existing `pystan[notebook]` dependencies is required.
+
+```python
+dashboard = model.notebook(
+    data,
+    checkpoint_dir="chain-run",
+    method="sample",
+    chains=4,
+    parallel_chains=4,
+    num_warmup=500,
+    steps=1000,
+    block_size=25,
+    seed=42,
+    trace="mu",
+)
+```
+
+**Start run** initializes the journal and completes any remaining warmup or
+ADVI eta adaptation before advancing `steps` main-phase operations per chain
+or path. `num_warmup` defaults to 1000 for this dashboard; explicitly pass
+zero for fixed-tuning sampling. Explicit-session keywords are used (not
+`iter_warmup`, `iter_sampling`, `warmup` or `draws` from the service dashboard).
+For ADVI, deferred eta adaptation defaults to enabled when adaptation is
+engaged. Change the step and block sizes in the widget when permitted.
+
+- **Pause** requests a stop at the next committed boundary. During initial
+  model construction the request prevents starting the first block, but
+  cannot interrupt construction itself.
+- **Resume** finishes the outstanding in-memory step request. If a native
+  block failed, it restores the latest committed state before continuing.
+  The amount of completed work is not repeated. The original error remains
+  available as `dashboard.error` until the next request.
+- **More draws** (or **More steps** for other methods) advances a new budget
+  on the same algorithm. It is not a warm restart. For MCMC, the result
+  includes the previously committed posterior draws and saved warmup.
+- **Save checkpoint** with a blank export field reports the already committed
+  native checkpoint path. Enter a new output path to copy that state file
+  without overwriting an existing file. The native ZIP alone does not include
+  accumulated sampling output. Retain the entire journal directory for that.
+- **Freeze charts** freezes the display, not the native work. Final progress
+  is refreshed even when frozen.
+
+```python
+# The same controls can be called programmatically from the notebook.
+dashboard.start()
+fit = await dashboard.wait()
+dashboard.more_draws(500)
+fit = await dashboard.wait()
+checkpoint = await dashboard.save_checkpoint("sampler-snapshot.zip")
+await dashboard.aclose()
+```
+
+`auto_start=True` starts immediately. `wait()` shields the underlying job
+from cancellation of an asyncio waiter. `dashboard.close()` requests a pause
+and closes the widgets without blocking the kernel. Use `await dashboard.aclose()` to ensure the journal writer lock is released before
+reopening. Do not separately advance, close, or mutate `dashboard.run` while
+it is owned by a dashboard. `dashboard.result` retains the last successfully
+assembled result; a failed request does not replace it.
+
+After restarting the kernel, use the same compatible compiled model and
+reopen the entire journal. Supply no new data or algorithm options; those are
+restored from the saved checkpoint. `steps=0` opens without advancing. Choose
+a fresh additional budget because the widget's unfinished request is not
+stored in the journal.
+
+```python
+dashboard = model.notebook(
+    checkpoint_dir="chain-run", resume=True, steps=0, trace="mu", auto_start=True
+)
+fit = await dashboard.wait()
+dashboard.more_draws(1000)
+fit = await dashboard.wait()
+await dashboard.aclose()
+```
+
+Use `method="sampler"` for one chain, `method="optimize"`, `method="vi"`,
+`method="pathfinder"` or `method="pathfinders"` for other explicit algorithms.
+`steps` is a budget, not necessarily the actual iteration count for algorithms
+that can terminate early. `result_options` supplies keyword arguments to the
+explicit `result()` method, e.g. `{"draws": 1000, "seed": 13}` for ADVI or
+Pathfinder. Approximation draws use separate result RNGs, not an appended MCMC
+history. MCMC traces show the most recent committed posterior rows per original
+chain ID, including after reopening. Other traces (`lp`, `elbo`, `eta`,
+`best_elbo`, `last_elbo`, where applicable) are observed committed state values;
+fast intermediate commits may be skipped by display polling. These are not
+complete optimization or ADVI evaluation histories.
+
+For large MCMC runs, disable automatic combined-fit construction. The journal
+continues to preserve all draws, and a manual fit can be assembled out of core
+when the dashboard is idle:
+
+```python
+large = model.notebook(
+    checkpoint_dir="chain-run", resume=True, steps=10000,
+    auto_result=False, auto_start=True,
+)
+await large.wait()  # No automatic result allocation.
+import asyncio
+fit = await asyncio.to_thread(large.run.fit, draws_path="combined.npy")
+await large.aclose()
+```
+
+Automatic result assembly uses memory for the combined fit; a new result may
+coexist with the previous one until the reference is released. Use a fresh
+`draws_path` for every manual disk-backed allocation. Checkpoint exports and
+posterior-tail reads are independent of uncommitted native output; the tail
+reader decodes one complete journal block at a time. The dashboard is still
+limited to block boundaries, one local writer, and the same trusted-model and
+filesystem requirements as `checkpoint_run()`. The examples use the native
+`StanModel` interface; for a PyStan 3-style bound model, access
+`model.native_model.notebook()` to reopen the saved data and options.

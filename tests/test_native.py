@@ -1674,3 +1674,47 @@ def test_native_checkpoint_run_other_methods(models, tmp_path, method):
             np.testing.assert_array_equal(actual.to_numpy(), fit.to_numpy())
         else:
             np.testing.assert_array_equal(actual.draws(), fit.draws())
+
+
+def test_native_checkpoint_notebook(models, tmp_path):
+    """The notebook must preserve real Stan's chain state across reopen/more draws."""
+    import asyncio
+
+    from pystan import CheckpointNotebookInference
+    from pystan._checkpoint import read_checkpoint
+
+    pytest.importorskip("ipywidgets")
+    model = models[0]
+    data = {"N": 3, "y": [0.2, 0.4, -0.3]}
+    options = dict(seed=42, chain_ids=[3, 5], num_warmup=20, parallel_chains=2)
+    with model.samplers(data, **options) as baseline:
+        baseline.warmup(20)
+        expected = baseline.advance(8)
+        expected_state = read_checkpoint(baseline.save(tmp_path / "expected.zip"))[1]
+
+    async def exercise():
+        path = tmp_path / "run"
+        dashboard = CheckpointNotebookInference(
+            model, path, data, steps=3, block_size=4, trace="mu", **options
+        )
+        try:
+            dashboard.start_button.click()
+            assert (await dashboard.wait()).num_draws_sampling == 3
+        finally:
+            await dashboard.aclose()
+        reopened = CheckpointNotebookInference(
+            model, path, resume=True, steps=0, block_size=2, trace="mu", trace_points=4
+        )
+        try:
+            reopened.start()
+            assert (await reopened.wait()).num_draws_sampling == 3
+            reopened.more_draws(5)
+            actual = await reopened.wait()
+            np.testing.assert_array_equal(actual.draws(), expected.draws())
+            assert actual.chain_ids == (3, 5)
+            assert read_checkpoint(reopened.run.checkpoint_path)[1] == expected_state
+            assert reopened.trace_snapshot()[3][-1][0] == 8
+        finally:
+            await reopened.aclose()
+
+    asyncio.run(exercise())

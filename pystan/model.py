@@ -974,19 +974,46 @@ class StanModel:
         return InferenceSession(self, data, method=method, **kwargs)
 
     def notebook(
-        self, data=None, *, method="mcmc", trace=None, trace_points=250, auto_start=False, **kwargs
+        self,
+        data=None,
+        *,
+        method=None,
+        trace=None,
+        trace_points=250,
+        auto_start=False,
+        checkpoint_dir=None,
+        **kwargs,
     ):
         """Display an interactive, nonblocking Jupyter inference dashboard.
 
         ``trace`` is an optional scalar output column (e.g. "lp__" or "beta.1").
         Use ``await dashboard.wait()`` to retrieve the current run's result.
-        See :class:`pystan.NotebookInference` for cancellation and warm restarts.
+        Supply checkpoint_dir for exact native continuation and durable output;
+        otherwise use the service dashboard with cancellation and warm restarts.
         """
-        from ._notebook import NotebookInference
+        if checkpoint_dir is not None:
+            from ._checkpoint_notebook import CheckpointNotebookInference
 
-        dashboard = NotebookInference(
-            self, data, method=method, trace=trace, trace_points=trace_points, **kwargs
-        )
+            dashboard = CheckpointNotebookInference(
+                self,
+                checkpoint_dir,
+                data,
+                method=method,
+                trace=trace,
+                trace_points=trace_points,
+                **kwargs,
+            )
+        else:
+            from ._notebook import NotebookInference
+
+            dashboard = NotebookInference(
+                self,
+                data,
+                method="mcmc" if method is None else method,
+                trace=trace,
+                trace_points=trace_points,
+                **kwargs,
+            )
         dashboard.show()
         if auto_start:
             dashboard.start()
