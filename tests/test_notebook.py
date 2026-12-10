@@ -3,7 +3,6 @@
 import asyncio
 import sys
 import threading
-import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -152,27 +151,34 @@ def widget_stub(monkeypatch):
 
 
 class DemoModel:
+    def __init__(self):
+        self.started = threading.Event()
+        self.release = threading.Event()
+
     def optimize(self, data, *, iter, progress, cancel_token):
+        self.started.set()
+        assert self.release.wait(10), "Test worker was not released"
         for i in range(iter):
             cancel_token.check()
             progress(ProgressEvent(1, "running", i, None, i, method="optimize"))
-            time.sleep(0.01)
         progress(ProgressEvent(1, "done", iter, None, iter, method="optimize"))
         return {"iterations": iter}
 
 
 def _exercise_controller():
     async def run():
-        dashboard = NotebookInference(DemoModel(), method="optimize", iter=80)
+        model = DemoModel()
+        dashboard = NotebookInference(model, method="optimize", iter=80)
         try:
             dashboard.start_button.click()
             assert dashboard.state == "running"
             assert dashboard.start_button.disabled and not dashboard.stop_button.disabled
             with pytest.raises(RuntimeError, match="already active"):
                 dashboard.start()
-            await asyncio.sleep(0.05)
+            assert await asyncio.to_thread(model.started.wait, 10)
             dashboard.stop_button.click()
             assert dashboard.state == "stopping"
+            model.release.set()
             with pytest.raises(InferenceCancelled):
                 await dashboard.wait()
             assert dashboard.state == "cancelled" and dashboard.result is None
@@ -194,6 +200,7 @@ def _exercise_controller():
             assert dashboard.state == "failed" and dashboard.result is result
             assert "&lt;bad&gt;" in dashboard.status.value
         finally:
+            model.release.set()
             dashboard.close()
         with pytest.raises(RuntimeError, match="closed"):
             dashboard.start()
@@ -205,6 +212,118 @@ def test_controller_state_without_frontend(widget_stub):
     _exercise_controller()
 
 
+@pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled"])
+def test_wait_finalizes_already_done_worker(widget_stub, monkeypatch, outcome):
+    """A finished future can be awaited before its done callback executes."""
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        worker = loop.create_future()
+        monkeypatch.setattr(loop, "run_in_executor", lambda *a: worker)
+        dashboard = NotebookInference(DemoModel(), method="optimize")
+        previous = object()
+        dashboard.result = previous
+        try:
+            dashboard.start()
+            if outcome == "completed":
+                fit = object()
+                worker.set_result(fit)
+                assert await dashboard.wait() is fit
+                assert dashboard.result is fit
+                assert dashboard.error is None
+            else:
+                error = ValueError("<bad>") if outcome == "failed" else InferenceCancelled("stop")
+                worker.set_exception(error)
+                with pytest.raises(type(error)) as caught:
+                    await dashboard.wait()
+                assert caught.value is error
+                assert dashboard.result is previous
+                assert dashboard.error is error
+            assert dashboard.state == outcome
+            assert dashboard._timer is None
+            assert not dashboard.start_button.disabled and dashboard.stop_button.disabled
+        finally:
+            dashboard.close()
+
+    asyncio.run(run())
+
+
+def test_delayed_completion_cannot_finalize_new_run(widget_stub, monkeypatch):
+    async def run():
+        loop = asyncio.get_running_loop()
+        first, second = loop.create_future(), loop.create_future()
+        workers = iter((first, second))
+        monkeypatch.setattr(loop, "run_in_executor", lambda *a: next(workers))
+        dashboard = NotebookInference(DemoModel(), method="optimize")
+        try:
+            dashboard.start()
+            first.set_result(1)
+            # The first done callback is queued, not yet executed.
+            assert await dashboard.wait() == 1
+            dashboard.start()
+            timer = dashboard._timer
+            barrier = loop.create_future()
+            loop.call_soon(barrier.set_result, None)
+            await barrier
+            assert dashboard.state == "running"
+            assert dashboard.result == 1
+            assert dashboard._timer is timer and not timer.cancelled()
+            assert dashboard.start_button.disabled and not dashboard.stop_button.disabled
+            second.set_result(2)
+            assert await dashboard.wait() == 2
+            assert dashboard.state == "completed" and dashboard.result == 2
+        finally:
+            if not second.done():
+                second.set_result(2)
+            dashboard.close()
+
+    asyncio.run(run())
+
+
+def test_dashboard_waiters_and_unattended_completion(widget_stub):
+    async def run():
+        model = DemoModel()
+        dashboard = NotebookInference(model, method="optimize", iter=2)
+        try:
+            dashboard.start()
+            assert await asyncio.to_thread(model.started.wait, 10)
+            entered = asyncio.Event()
+
+            async def wait():
+                entered.set()
+                return await dashboard.wait()
+
+            waiter = asyncio.create_task(wait())
+            await entered.wait()
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            assert dashboard.state == "running"
+            assert not dashboard._job.token.requested
+            assert not dashboard._job.future.cancelled()
+
+            async def check():
+                result = await dashboard.wait()
+                assert dashboard.state == "completed" and dashboard.result is result
+                return result
+
+            model.release.set()
+            first, second = await asyncio.gather(check(), check())
+            assert first is second and first == {"iterations": 2}
+            # A user who never awaits wait() must still get a terminal UI.
+            dashboard.start()
+            finalized = asyncio.Event()
+            dashboard._job.future.add_done_callback(lambda _: finalized.set())
+            async with asyncio.timeout(10):
+                await finalized.wait()
+            assert dashboard.state == "completed" and dashboard._timer is None
+        finally:
+            model.release.set()
+            dashboard.close()
+
+    asyncio.run(run())
+
+
 def test_real_widget_controller():
     pytest.importorskip("ipywidgets")
     _exercise_controller()
@@ -212,14 +331,20 @@ def test_real_widget_controller():
 
 def test_dashboard_close_during_run(widget_stub):
     async def run():
-        dashboard = NotebookInference(DemoModel(), method="optimize", iter=100)
-        dashboard.start()
-        dashboard.close()
-        assert dashboard.widget.closed
-        with pytest.raises(InferenceCancelled):
-            await dashboard.wait()
-        assert dashboard.state == "cancelled" and dashboard._timer is None
-        dashboard.close()
+        model = DemoModel()
+        dashboard = NotebookInference(model, method="optimize", iter=100)
+        try:
+            dashboard.start()
+            assert await asyncio.to_thread(model.started.wait, 10)
+            dashboard.close()
+            assert dashboard.widget.closed
+            model.release.set()
+            with pytest.raises(InferenceCancelled):
+                await dashboard.wait()
+            assert dashboard.state == "cancelled" and dashboard._timer is None
+        finally:
+            model.release.set()
+            dashboard.close()
 
     asyncio.run(run())
 
@@ -259,17 +384,17 @@ def test_widget_comms_in_real_kernel(widgets):
                     return messages
 
         setup = (
-            "import time, asyncio\n"
+            "import threading, asyncio\n"
             "from pystan._notebook import _Job\n"
             "from pystan import NotebookInference, InferenceCancelled\n"
             "from pystan._progress import ProgressEvent\n"
             "class Demo:\n"
             "    def optimize(self, data, *, iter, progress, cancel_token):\n"
-            "        for i in range(iter):\n"
+            "        progress(ProgressEvent(1, 'running', 0, None, 0, method='optimize'))\n"
+            "        pending = threading.Event()\n"
+            "        while True:\n"
             "            cancel_token.check()\n"
-            "            progress(ProgressEvent(1, 'running', i, None, i, method='optimize'))\n"
-            "            time.sleep(.02)\n"
-            "        return 42\n"
+            "            pending.wait(.01)\n"
         )
         if widgets:
             messages = execute(

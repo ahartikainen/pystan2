@@ -96,16 +96,20 @@ jobs:
             echo "PYSTAN_STAN_HOME=$RUNNER_TEMP/stan-2.40.0-math-5.4.0" >> "$GITHUB_ENV"
           fi
       - run: python -m pip install -e "${{ matrix.cold && '.[test,docs]' || '.[test,analysis,interop]' }}"
-      - run: |
-          python -m ruff format --check .
-          python -m ruff check .
-          python -c "import arviz, arviz_base, h5netcdf, zarr, xarray, rich, ipywidgets; print(xarray.__version__, zarr.__version__)"
-          python -m pytest -q -m "not native"
+      - name: Ruff formatting
+        run: python -m ruff format --check .
+      - name: Ruff lint
+        run: python -m ruff check .
+      - name: Check optional dependency imports
+        run: python -c "import arviz, arviz_base, h5netcdf, zarr, xarray, rich, ipywidgets; print(xarray.__version__, zarr.__version__)"
+      - name: Non-native tests
+        run: python -m pytest -q -m "not native"
       - if: matrix.cold
         run: python -c "import pystan; pystan.install_stan(prepare=False)"
       - if: ${{ !matrix.cold }}
         run: python -m pystan install --jobs 2
-      - env:
+      - name: Native Stan tests
+        env:
           PYSTAN_RUN_NATIVE: '1'
         run: python -m pytest -v -m native
       # Run the documentation examples once, on Linux/GCC. Other jobs still
@@ -167,13 +171,17 @@ jobs:
           architecture: x64
       - run: python -m pip install ninja
       - run: python pystan/_toolchain.py -- python -m pip install -e ".[analysis,test,interop]"
-      - run: |
-          python -m ruff format --check .
-          python -m ruff check .
-          python -c "import arviz, arviz_base, h5netcdf, zarr, xarray, rich, ipywidgets; print(xarray.__version__, zarr.__version__)"
-          python -m pytest -q -m "not native"
+      - name: Ruff formatting
+        run: python -m ruff format --check .
+      - name: Ruff lint
+        run: python -m ruff check .
+      - name: Check optional dependency imports
+        run: python -c "import arviz, arviz_base, h5netcdf, zarr, xarray, rich, ipywidgets; print(xarray.__version__, zarr.__version__)"
+      - name: Non-native tests
+        run: python -m pytest -q -m "not native"
       - run: python -m pystan install --jobs 2
-      - env:
+      - name: Native Stan tests
+        env:
           PYSTAN_RUN_NATIVE: '1'
         run: python -m pytest -v -m native
       - run: python pystan/_toolchain.py -- python -m pip wheel --no-deps . -w dist
@@ -212,13 +220,17 @@ jobs:
       - run: python -m pip install ninja
       - run: python pystan/_toolchain.py --install --accept-license
       - run: python pystan/_toolchain.py -- python -m pip install -e ".[analysis,test,interop]"
-      - run: |
-          python -m ruff format --check .
-          python -m ruff check .
-          python -c "import arviz, arviz_base, h5netcdf, zarr, xarray, rich, ipywidgets; print(xarray.__version__, zarr.__version__)"
-          python -m pytest -q -m "not native"
+      - name: Ruff formatting
+        run: python -m ruff format --check .
+      - name: Ruff lint
+        run: python -m ruff check .
+      - name: Check optional dependency imports
+        run: python -c "import arviz, arviz_base, h5netcdf, zarr, xarray, rich, ipywidgets; print(xarray.__version__, zarr.__version__)"
+      - name: Non-native tests
+        run: python -m pytest -q -m "not native"
       - run: python -m pystan install --jobs 2
-      - env:
+      - name: Native Stan tests
+        env:
           PYSTAN_RUN_NATIVE: '1'
         run: python -m pytest -v -m native
       - run: python pystan/_toolchain.py -- python -m pip wheel --no-deps . -w dist

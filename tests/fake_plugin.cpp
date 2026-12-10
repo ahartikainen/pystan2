@@ -178,6 +178,20 @@ extern "C" int ps_run(void*, const char*, const ps_options* o, double* out, size
     }
     if (o->algorithm == 9 && !selected) out[3 * stride + r] = o->int_time;
     if (progress) progress(progress_arg, 1, r+1);
+    // Test-only rendezvous: stop after two rows (including the ADVI center).
+    // Require a consumer's cancellation rather than racing a finite delay.
+    if (o->seed == 993 && r == 1) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+      while (!cancel(arg)) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+          std::snprintf(err, cap, "Fixture timed out waiting for consumer cancellation");
+          return 1;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      std::snprintf(err, cap, "Sampling cancelled");
+      return 1;
+    }
     if (o->seed == 991) std::this_thread::sleep_for(std::chrono::milliseconds(35));
   }
   return 0;

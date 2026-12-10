@@ -277,15 +277,46 @@ def test_filtered_native_output(fake_model):
 
 
 @pytest.mark.bridge
-def test_live_partial_batches(fake_model):
+@pytest.mark.parametrize("delivery", ["poll", "coalesced", "split"])
+def test_live_partial_batches(fake_model, delivery, monkeypatch):
+    import threading
+    from concurrent.futures import wait
+
+    from pystan import _progress
+    from pystan import model as model_module
+
+    if delivery != "poll":
+        monkeypatch.setattr(model_module, "wait", lambda futures, **_: wait(futures))
+        if delivery == "split":
+            monkeypatch.setattr(_progress, "batch_rows", lambda width: 1)
+
+    caller = threading.get_ident()
     batches = []
+
+    def collect(batch):
+        assert threading.get_ident() == caller
+        assert not batch.values.flags.writeable
+        assert batch.start == sum(len(b.values) for b in batches)
+        assert batch.stop == batch.start + len(batch.values)
+        batches.append(batch)
+
     fit = fake_model.sample(
-        chains=1, iter_warmup=0, iter_sampling=12, seed=991, on_draws=batches.append
+        chains=1,
+        iter_warmup=0,
+        iter_sampling=12,
+        seed=991 if delivery == "poll" else 3,
+        on_draws=collect,
     )
-    assert len(batches) > 1
-    assert batches[0].stop < 12
+    assert batches and batches[-1].stop == 12
+    if delivery == "coalesced":
+        assert len(batches) == 1
+    elif delivery == "split":
+        assert len(batches) == 12
     np.testing.assert_array_equal(np.concatenate([b.values for b in batches]), fit.draws()[:, 0])
 
+
+@pytest.mark.bridge
+def test_draw_callback_exception(fake_model):
     def stop(_):
         raise ValueError("stop callback")
 
@@ -483,7 +514,7 @@ def test_cooperative_cancel_token(fake_model):
             chains=2,
             iter_warmup=0,
             iter_sampling=100,
-            seed=991,
+            seed=993,
             on_draws=lambda _: published.set(),
             cancel_token=token,
         )
@@ -1284,7 +1315,7 @@ def test_approximation_cancel_publication(fake_model, tmp_path):
 
     with pytest.raises(InferenceCancelled):
         fake_model.vi(
-            seed=991, iter=20, eval_elbo=10, draws=100, on_draws=consume, cancel_token=token
+            seed=993, iter=20, eval_elbo=10, draws=100, on_draws=consume, cancel_token=token
         )
     partial = read_partial(journal.path)
     assert 0 < partial.approximations[1].num_rows < 100

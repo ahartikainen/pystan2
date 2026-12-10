@@ -1575,3 +1575,34 @@ Full regression: **537 non-native passed, two intentional skips** (72.75 s),
 **302 native passed** (59.46 s), zero failures. Ruff 0.17.6 lint and formatting
 passed (149 formatted files). Windows/macOS validation and cold-storage and
 power-loss testing remain outstanding.
+
+## Asynchronous completion and cancellation regression (2026-12-10)
+
+The supplied `logs_131178948719.zip` records one non-native failure on
+Windows MSVC / Python 3.13 (`test_controller_state_without_frontend`),
+while the Linux and Windows clang-cl jobs passed. Ruff passed in every
+job running it. The failed dashboard await raised the worker's exception
+before the queued done callback had updated the controller state. A later
+successful run does not exclude this scheduling race. The supplied archive
+contains no macOS ARM64 execution log.
+
+The notebook controller now finalizes a completed worker before `wait()`
+returns or raises, with a job-identity and terminal-state guard to make
+late or duplicate callbacks harmless. Cancelling a waiter still does not
+cancel the worker. Four deterministic completion/restart regressions fail
+against the old implementation and pass against the fixed implementation;
+100 repetitions of each passed locally. Other tests synchronize worker
+start/release and cancellation explicitly, exercise both coalesced and split
+publication, and keep the real Jupyter kernel fixture active until cancelled.
+The native fixture's cancellation rendezvous is test-only. No numerical
+algorithm, production native bridge, ABI, or checkpoint format changed.
+
+Local validation: 145 focused tests passed, including real kernel and
+persistent notebook tests. The full non-native suite passed (549 passed,
+2 skipped, 302 deselected, 72.67 s). Three targeted real-Stan tests passed
+(background inference, native checkpoint dashboard and partial-session
+cancellation). Ruff 0.17.6 lint and formatting passed. The main CI workflow
+now separates Ruff formatting, lint, dependency imports, non-native tests,
+and native tests in all three platform job definitions; local YAML checks
+passed. Cross-platform execution of this patch is still pending. The local
+patch base is `ee0d593`; the supplied CI run checked out `0fa7b68f`.

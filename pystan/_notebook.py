@@ -471,6 +471,10 @@ class NotebookInference:
             self._timer = asyncio.get_running_loop().call_later(0.2, self._refresh)
 
     def _finish(self, job, future):
+        # Both the scheduled done callback and wait() may finalize a run.
+        # Ignore duplicate callbacks, especially after an immediate restart.
+        if job is not self._job or self.state not in {"running", "stopping"}:
+            return
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
@@ -495,10 +499,19 @@ class NotebookInference:
             self._buttons_state(False)
 
     async def wait(self):
-        """Await the current run; leave the cell idle for interactive clicks."""
+        """Await the run and its terminal dashboard state without stopping the worker."""
         if self._job is None:
             raise RuntimeError("No inference run has been started")
-        return await self._job.wait()
+        job = self._job
+        try:
+            return await job.wait()
+        finally:
+            # Awaiting an already-completed asyncio future does not yield to
+            # its queued done callbacks. Publish the terminal state before
+            # returning the result or raising the worker's exception. A
+            # cancelled waiter must not finalize an unfinished worker.
+            if job.future.done():
+                self._finish(job, job.future)
 
     def progress_snapshot(self):
         """Return detached latest progress events, one per task."""

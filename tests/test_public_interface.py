@@ -64,11 +64,7 @@ def test_async_cancel_and_result():
 
         task = asyncio.create_task(pystan3api._run_async(native, {"cancel_token": token}))
         try:
-            for _ in range(1000):
-                if started.is_set():
-                    break
-                await asyncio.sleep(0.001)
-            assert started.is_set()
+            assert await asyncio.to_thread(started.wait, 10)
         finally:
             task.cancel()
         with pytest.raises(asyncio.CancelledError):
