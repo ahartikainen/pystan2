@@ -86,16 +86,37 @@ def _direct(model, data, options, warmup, draws, mode, size, rss_interval):
     }
 
 
-def _journal(model, data, options, root, warmup, draws, size, rss_interval):
+def _journal(
+    model,
+    data,
+    options,
+    root,
+    warmup,
+    draws,
+    size,
+    rss_interval,
+    *,
+    mode="journal",
+    checkpoint_interval=None,
+):
+    compact = mode in {"journal-compact", "journal-coalesced"}
     timings = {}
     run, timings["create"] = _measure(
         lambda: model.checkpoint_run(
-            root, data, retention=CheckpointRetention(keep_last=2, keep_initial=False), **options
+            root,
+            data,
+            retention=CheckpointRetention(keep_last=2, keep_initial=False),
+            compact_draws=compact,
+            **options,
         ),
         rss_interval,
     )
     with run:
-        kwargs = dict(block_size=1, leapfrog_block_size=size)
+        kwargs = dict(
+            block_size=1,
+            leapfrog_block_size=size,
+            checkpoint_interval=checkpoint_interval if mode == "journal-coalesced" else None,
+        )
         _, timings["warmup"] = _measure(lambda: run.warmup(**kwargs), rss_interval)
         _, timings["posterior"] = _measure(lambda: run.advance(draws, **kwargs), rss_interval)
         fit, timings["assemble"] = _measure(run.fit, rss_interval)
@@ -110,7 +131,7 @@ def _journal(model, data, options, root, warmup, draws, size, rss_interval):
         stats = run.storage()
         _, timings["verify"] = _measure(run.verify, rss_interval)
     return {
-        "variant": "journal" if size is not None else "journal-transition",
+        "variant": mode,
         "block_size": size,
         "timings": timings,
         "storage": {**asdict(stats), "total_bytes": stats.total_bytes},
@@ -152,6 +173,8 @@ def benchmark(
     schedule_seed=20261210,
     rss_interval=None,
     journals=True,
+    journal_optimizations=False,
+    checkpoint_interval=0.1,
 ):
     """Compare all variants in randomized order; fail if same-build digests differ."""
     if min(warmup, draws, repeats) < 1 or not block_sizes or any(b < 1 for b in block_sizes):
@@ -160,6 +183,12 @@ def benchmark(
         raise ValueError("Duplicate block sizes")
     if rss_interval is not None and rss_interval <= 0:
         raise ValueError("rss_interval must be positive")
+    if journal_optimizations and (
+        not journals or not np.isfinite(checkpoint_interval) or checkpoint_interval <= 0
+    ):
+        raise ValueError(
+            "Journal optimizations require journals and a positive finite checkpoint interval"
+        )
     options = dict(options, algorithm="nuts", num_warmup=warmup)
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
@@ -169,6 +198,9 @@ def benchmark(
     variants.extend(("substeps", b) for b in block_sizes)
     if journals:
         variants.extend([("journal-transition", None), *(("journal", b) for b in block_sizes)])
+    if journal_optimizations:
+        variants.extend(("journal-compact", b) for b in block_sizes)
+        variants.extend(("journal-coalesced", b) for b in block_sizes)
     rng = np.random.default_rng(schedule_seed)
     entries = []
     for repetition in range(repeats):
@@ -179,7 +211,16 @@ def benchmark(
             with tempfile.TemporaryDirectory(dir=workdir, prefix="substep-bench-") as temp:
                 if mode.startswith("journal"):
                     entry = _journal(
-                        model, data, options, Path(temp) / "run", warmup, draws, size, rss_interval
+                        model,
+                        data,
+                        options,
+                        Path(temp) / "run",
+                        warmup,
+                        draws,
+                        size,
+                        rss_interval,
+                        mode=mode,
+                        checkpoint_interval=checkpoint_interval,
                     )
                 else:
                     entry = _direct(model, data, options, warmup, draws, mode, size, rss_interval)
@@ -203,6 +244,8 @@ def benchmark(
             "schedule_seed": schedule_seed,
             "rss_interval_seconds": rss_interval,
             "journals": journals,
+            "journal_optimizations": journal_optimizations,
+            "checkpoint_interval_seconds": checkpoint_interval if journal_optimizations else None,
         },
         "probe": probe,
         "runs": entries,
@@ -228,6 +271,12 @@ def main():
     parser.add_argument("--schedule-seed", type=int, default=20261210)
     parser.add_argument("--rss-interval", type=float)
     parser.add_argument("--no-journals", action="store_true")
+    parser.add_argument(
+        "--journal-optimizations",
+        action="store_true",
+        help="compare compact and time-coalesced journals",
+    )
+    parser.add_argument("--checkpoint-interval", type=float, default=0.1)
     args = parser.parse_args()
     if min(args.dimensions) < 2 or min(args.generated, args.chains) < 1:
         parser.error("dimensions >= 2 and positive generated/chains required")
@@ -286,6 +335,8 @@ def main():
                 schedule_seed=args.schedule_seed,
                 rss_interval=args.rss_interval,
                 journals=not args.no_journals,
+                journal_optimizations=args.journal_optimizations,
+                checkpoint_interval=args.checkpoint_interval,
             )
             report["cases"].append({"dimension": dimension, **case})
             report["build"] = model.build_info

@@ -13,7 +13,7 @@ from ._checkpoint_progress import _state_metrics, _states, _task_id, _trace_metr
 from ._checkpoint_run import _METHODS, _SAMPLERS
 from ._evaluation_trace import _MAX_EVENTS, _limit
 from ._notebook import _close_widgets, _trace_html
-from .model import _int
+from .model import _int, _real
 
 _TERMINATING = {"optimizer", "pathfinder", "pathfinder_collection"}
 _TRACE_PHASES = ("auto", "warmup", "posterior", "advance", "adapt", "initial")
@@ -104,6 +104,7 @@ class CheckpointNotebookInference:
         native_trace_limit=None,
         leapfrog_block_size=None,
         evaluation_block_size=None,
+        checkpoint_interval=None,
         on_progress=None,
         auto_result=True,
         result_options=None,
@@ -136,6 +137,11 @@ class CheckpointNotebookInference:
         if on_progress is not None and not callable(on_progress):
             raise TypeError("on_progress must be callable or None")
         self._on_progress = on_progress
+        self._checkpoint_interval = (
+            None
+            if checkpoint_interval is None
+            else _real(checkpoint_interval, "checkpoint_interval", strict=True)
+        )
         self.directory = Path(directory).expanduser().absolute()
         self._model, self._data, self._method = model, data, method
         self._options, self._reopen = dict(options), resume
@@ -381,6 +387,11 @@ class CheckpointNotebookInference:
             native_trace_limit=self.native_trace_field.value or None,
             leapfrog_block_size=self.leapfrog_field.value or None,
             evaluation_block_size=self.evaluation_block_field.value or None,
+            checkpoint_interval=(
+                self._checkpoint_interval
+                if self.leapfrog_field.value or self.evaluation_block_field.value
+                else None
+            ),
             on_progress=self._on_progress,
         )
         self._active_phase = phase

@@ -10,6 +10,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event, RLock, Thread, current_thread
+from time import monotonic
 
 import numpy as np
 from filelock import FileLock
@@ -38,7 +39,7 @@ from ._optimizer_state import load_checkpoint
 from ._result_io import _SCHEMA, _decode, _encode, _from_result_manifest, _result_manifest
 from ._sampler_state import _warmup_tree
 from ._stream import allocate_draws, complete_draws
-from .model import _int
+from .model import _int, _real
 
 _METHODS = {
     "sample": "samplers",
@@ -63,6 +64,23 @@ _MULTI_LEAPFROG_SCHEMA_RUN = 6
 _SEARCH_SCHEMA_RUN = 7
 _MULTI_SEARCH_SCHEMA_RUN = 8
 _STEPSIZE_SCHEMA_RUN = 9
+_COMPACT_SCHEMA_RUN = 10
+_COMPACT_EVALUATION_SCHEMA_RUN = 11
+_COMPACT_SCHEMAS = {_COMPACT_SCHEMA_RUN, _COMPACT_EVALUATION_SCHEMA_RUN}
+_DYNAMIC_FIELDS = {"messages", "provenance", "fields", "adaptation"}
+_BASE_FIELDS = {
+    "version",
+    "type",
+    "layout",
+    "method",
+    "seed",
+    "data",
+    "model_code",
+    "model_name",
+    "warmup",
+    "chain_ids",
+    "pars",
+}
 _STEPSIZE_PHASE = "stepsize_search"
 _LEAPFROG_PHASES = {"leapfrog", "warmup_leapfrog"}
 _MC_PHASES = {"mc_advance", "mc_adapt"}
@@ -233,16 +251,87 @@ def _write_file(path, payload):
         os.fsync(stream.fileno())
 
 
-def _write_fit(path, fit):
+def _shared_path(root, digest):
+    if (
+        not isinstance(digest, str)
+        or len(digest) != 64
+        or any(ch not in "0123456789abcdef" for ch in digest)
+    ):
+        raise ValueError("Invalid shared checkpoint manifest digest")
+    return root / "manifests" / (digest + ".json")
+
+
+def _write_shared(root, value):
+    # Content addresses are based on the exact lossless encoding, not equality
+    # of Python floats (which would conflate -0.0 and +0.0).
+    payload = _checkpoint.canonical_json(_encode(value))
+    digest = _checkpoint.digest(payload)
+    path = _shared_path(root, digest)
+    if path.exists():
+        _verify(path, digest)
+    else:
+        path.parent.mkdir(exist_ok=True)
+        # Only one writer owns the journal. Publish the immutable blob before
+        # publishing any generation referencing it. A crash can leave an
+        # unreferenced blob, but cannot leave a commit pointing into staging.
+        fd, temporary = tempfile.mkstemp(prefix=".pending-manifest-", dir=path.parent)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+    return digest
+
+
+def _valid_shared(root, shared):
+    if not isinstance(shared, dict) or set(shared) != {"base", "tuning"}:
+        return False
+    return _shared_path(root, shared["base"]).is_file() and (
+        shared["tuning"] is None or _shared_path(root, shared["tuning"]).is_file()
+    )
+
+
+def _read_shared(root, name, digest, cache):
+    if digest is None and name == "tuning":
+        return None
+    if cache is not None and name in cache and cache[name][0] == digest:
+        return cache[name][1]
+    path = _shared_path(root, digest)
+    payload = path.read_bytes()
+    if _checkpoint.digest(payload) != digest:
+        raise ValueError(f"Checkpoint run checksum mismatch: {path}")
+    value = _decode(json.loads(payload))
+    if cache is not None:
+        # At most the most recent base and tuning are retained, and only for
+        # the duration of a private read operation that exposes no shared fit.
+        cache[name] = (digest, value)
+    return value
+
+
+def _write_fit(path, fit, shared_root=None):
     manifest, raw = _result_manifest(fit)
+    shared = None
+    if shared_root is not None:
+        if set(manifest) != _BASE_FIELDS | _DYNAMIC_FIELDS | {"tuning"}:
+            raise ValueError("Unsupported compact sampling manifest fields")
+        tuning = manifest.pop("tuning")
+        base = {name: manifest.pop(name) for name in sorted(_BASE_FIELDS)}
+        shared = {
+            "base": _write_shared(shared_root, base),
+            "tuning": None if tuning is None else _write_shared(shared_root, tuning),
+        }
     payload = _checkpoint.canonical_json(_encode(manifest))
     with path.open("xb") as stream:
         np.savez(stream, raw=raw, manifest=np.frombuffer(payload, dtype=np.uint8))
         stream.flush()
         os.fsync(stream.fileno())
+    return shared
 
 
-def _read_fit(path, record):
+def _read_fit(path, record, *, shared_cache=None):
     _verify(path, record["output_sha256"])
     with np.load(path, allow_pickle=False) as archive:
         if set(archive.files) != {"raw", "manifest"}:
@@ -252,6 +341,20 @@ def _read_fit(path, record):
             raise ValueError("Invalid checkpoint run result manifest")
         manifest = _decode(json.loads(encoded.tobytes()))
         raw = archive["raw"]
+    if "output_shared" in record:
+        shared = record["output_shared"]
+        if not _valid_shared(path.parent.parent, shared):
+            raise ValueError("Invalid or missing shared checkpoint manifest")
+        base = _read_shared(path.parent.parent, "base", shared["base"], shared_cache)
+        tuning = _read_shared(path.parent.parent, "tuning", shared["tuning"], shared_cache)
+        if (
+            not isinstance(base, dict)
+            or set(base) != _BASE_FIELDS
+            or (not isinstance(manifest, dict) or set(manifest) != _DYNAMIC_FIELDS)
+            or (tuning is not None and not isinstance(tuning, dict))
+        ):
+            raise ValueError("Invalid compact sampling manifest fields")
+        manifest = {**base, **manifest, "tuning": tuning}
     if (
         manifest["version"] != _SCHEMA
         or manifest["type"] != "StanMCMC"
@@ -374,7 +477,9 @@ def _records(root):
         extra = set()
         if schema == _TRACE_SCHEMA_RUN or (schema == _EVALUATION_SCHEMA_RUN and not sampling):
             extra.add("trace_sha256")
-        if schema == _EVALUATION_SCHEMA_RUN:
+        if schema in _COMPACT_SCHEMAS:
+            extra.add("output_shared")
+        if schema in {_EVALUATION_SCHEMA_RUN, _COMPACT_EVALUATION_SCHEMA_RUN}:
             extra.add("evaluation_sha256")
         if schema == _MC_SCHEMA_RUN:
             extra.add("mc_cursor")
@@ -424,6 +529,7 @@ def _records(root):
                 _SEARCH_SCHEMA_RUN,
                 _MULTI_SEARCH_SCHEMA_RUN,
                 _STEPSIZE_SCHEMA_RUN,
+                *_COMPACT_SCHEMAS,
             }
             or record["index"] != i
             or record["kind"] not in _KINDS
@@ -545,6 +651,23 @@ def _records(root):
                     or records[-1]["phase"] == "mc_" + record["phase"]
                 )
             )
+        compact = schema in _COMPACT_SCHEMAS
+        if compact:
+            valid = (
+                valid
+                and sampling
+                and (
+                    (i == 0 and schema == _COMPACT_SCHEMA_RUN and record["output_shared"] is None)
+                    or (
+                        i > 0
+                        and records[0]["schema"] == _COMPACT_SCHEMA_RUN
+                        and record["rows"] > 0
+                        and _valid_shared(root, record["output_shared"])
+                    )
+                )
+            )
+        elif i > 0 and record["rows"] and records[0]["schema"] == _COMPACT_SCHEMA_RUN:
+            valid = False
         if (
             not valid
             or bool(record["output_sha256"]) != bool(record["rows"])
@@ -588,11 +711,17 @@ class CheckpointRun:
         method="sample",
         retention=None,
         on_progress=None,
+        compact_draws=False,
         **options,
     ):
         if method not in _METHODS:
             raise ValueError(f"Unsupported checkpoint run method: {method}")
+        if type(compact_draws) is not bool:
+            raise TypeError("compact_draws must be a bool")
+        if compact_draws and _METHODS[method] not in {"sampler", "samplers"}:
+            raise ValueError("Compact draws are supported only for sampling runs")
         policy = _policy(retention)
+        self._compact_draws = compact_draws
         self._setup(model, directory, create=True, on_progress=on_progress)
         try:
             self._retention = policy
@@ -637,6 +766,7 @@ class CheckpointRun:
         run._setup(model, directory, create=False, on_progress=on_progress)
         try:
             run._records = _records(run.directory)
+            run._compact_draws = run._records[0]["schema"] == _COMPACT_SCHEMA_RUN
             run._retention = _load_policy(run.directory)
             run._kind = run._records[0]["kind"]
             run._restore_latest()
@@ -735,7 +865,7 @@ class CheckpointRun:
         self._session = session
         self._snapshot = state
 
-    def _commit(self, phase, budget, fit, observations=None, evaluations=()):
+    def _commit(self, phase, budget, fit, observations=None, evaluations=(), *, snapshot=None):
         # One atomic directory publication is the transaction boundary. Never
         # publish output ahead of its corresponding native RNG state (or vice versa).
         index = len(self._records)
@@ -743,11 +873,14 @@ class CheckpointRun:
         stage = Path(tempfile.mkdtemp(prefix=".pending-", dir=self.directory))
         try:
             checkpoint = self._session.save(stage / "state.zip")
-            output_hash = None
+            output_hash = shared = None
             rows = 0
             if fit is not None:
                 rows = fit.num_draws_sampling
-                _write_fit(stage / "draws.npz", fit)
+                if self._compact_draws:
+                    shared = _write_fit(stage / "draws.npz", fit, self.directory)
+                else:
+                    _write_fit(stage / "draws.npz", fit)
                 output_hash = _hash_file(stage / "draws.npz")
             record = {
                 "schema": _SCHEMA_RUN,
@@ -763,7 +896,8 @@ class CheckpointRun:
             }
             # Snapshot before publication, so native inspection failure cannot
             # leave a successfully published generation marked as uncommitted.
-            snapshot = self._session.state
+            if snapshot is None:
+                snapshot = self._session.state
             if self._kind in _SAMPLERS:
                 states = snapshot if isinstance(snapshot, tuple) else (snapshot,)
                 if rows != budget or any(s.iteration != record["start"] + rows for s in states):
@@ -874,6 +1008,11 @@ class CheckpointRun:
                 if phase not in _PARTIAL_PHASES:
                     record["schema"] = _EVALUATION_SCHEMA_RUN
                 record["evaluation_sha256"] = _hash_file(stage / "evaluations.json")
+            if self._compact_draws and (index == 0 or rows):
+                record["schema"] = (
+                    _COMPACT_EVALUATION_SCHEMA_RUN if evaluations else _COMPACT_SCHEMA_RUN
+                )
+                record["output_shared"] = shared
             record["sha256"] = _checkpoint.digest(_checkpoint.canonical_json(record))
             _write_file(stage / "commit.json", _checkpoint.canonical_json(record))
             with self._lock:
@@ -992,6 +1131,49 @@ class CheckpointRun:
             _observe(self.kind, snapshot, observations, skip=done)
         return observations
 
+    def _substep_group(self, operation, done, size, limit, interval):
+        """Coalesce partial calls until ready, paused or a time target expires.
+
+        Each native call keeps its existing bound. Preserve the first limit
+        events and the full emitted-event count for each task over the group.
+        Never buffer more than one bounded event prefix per task plus the
+        current call. A failed operation leaves the previous commit authoritative.
+        """
+        if interval is None:
+            return operation(size, limit)
+        started = monotonic()
+        snapshot, traces = operation(size, limit)
+        if not traces:
+            while (
+                not done(snapshot) and not self._stop.is_set() and monotonic() - started < interval
+            ):
+                snapshot, _ = operation(size, limit)
+            return snapshot, ()
+        first = traces
+        pieces = [[trace.values] for trace in first]
+        retained = [len(trace.values) for trace in first]
+        seen = [trace.seen for trace in first]
+        while not done(snapshot) and not self._stop.is_set() and monotonic() - started < interval:
+            snapshot, traces = operation(size, limit)
+            if tuple(t.task_id for t in traces) != tuple(t.task_id for t in first):
+                raise RuntimeError("Native evaluation tasks changed within checkpoint group")
+            for i, trace in enumerate(traces):
+                count = min(limit - retained[i], len(trace.values))
+                if count:
+                    pieces[i].append(trace.values[:count].copy())
+                    retained[i] += count
+                seen[i] += trace.seen
+        return snapshot, tuple(
+            replace(trace, values=np.concatenate(parts, axis=0), seen=count)
+            for trace, parts, count in zip(first, pieces, seen, strict=True)
+        )
+
+    def _leapfrog_block(self, size, limit):
+        if limit is None:
+            return self._session.advance_leapfrogs(size), ()
+        state, trace = self._session.advance_leapfrogs_traced(size, max_events=limit)
+        return state, trace if isinstance(trace, tuple) else (trace,)
+
     def _work(
         self,
         future,
@@ -1003,6 +1185,7 @@ class CheckpointRun:
         native_trace_limit,
         leapfrog_block_size,
         evaluation_block_size,
+        checkpoint_interval=None,
     ):
         try:
             remaining = n
@@ -1018,9 +1201,14 @@ class CheckpointRun:
                 fit = None
                 observations = None
                 evaluations = ()
+                snapshot = None
                 if evaluation_block_size is not None:
-                    snapshot, evaluations = self._evaluate_block(
-                        evaluation_block_size, native_trace_limit
+                    snapshot, evaluations = self._substep_group(
+                        self._evaluate_block,
+                        lambda s: not _in_flight(s),
+                        evaluation_block_size,
+                        native_trace_limit,
+                        checkpoint_interval,
                     )
                     if _in_flight(snapshot):
                         count = 0
@@ -1036,17 +1224,23 @@ class CheckpointRun:
                     and phase == "warmup"
                     and _stepsize_needed(self._snapshot)
                 ):
-                    _, evaluations = self._stepsize_block(leapfrog_block_size, native_trace_limit)
+                    snapshot, evaluations = self._substep_group(
+                        self._stepsize_block,
+                        lambda s: not any(x.stepsize_search_active for x in _states(s)),
+                        leapfrog_block_size,
+                        native_trace_limit,
+                        checkpoint_interval,
+                    )
                     count = 0
                     record_phase = _STEPSIZE_PHASE
                 elif leapfrog_block_size is not None and not _ready(self._snapshot):
-                    if native_trace_limit is None:
-                        self._session.advance_leapfrogs(leapfrog_block_size)
-                    else:
-                        _, trace = self._session.advance_leapfrogs_traced(
-                            leapfrog_block_size, max_events=native_trace_limit
-                        )
-                        evaluations = trace if isinstance(trace, tuple) else (trace,)
+                    snapshot, evaluations = self._substep_group(
+                        self._leapfrog_block,
+                        _ready,
+                        leapfrog_block_size,
+                        native_trace_limit,
+                        checkpoint_interval,
+                    )
                     count = 0  # In-flight generations do not consume the draw budget.
                     record_phase = "warmup_leapfrog" if phase == "warmup" else "leapfrog"
                 elif native_trace_limit is not None:
@@ -1081,6 +1275,7 @@ class CheckpointRun:
                     count,
                     fit,
                     observations=observations,
+                    snapshot=snapshot,
                     **({"evaluations": evaluations} if evaluations else {}),
                 )
                 remaining -= count
@@ -1128,6 +1323,7 @@ class CheckpointRun:
         native_trace_limit=None,
         leapfrog_block_size=None,
         evaluation_block_size=None,
+        checkpoint_interval=None,
     ):
         """Start a background job; returns a concurrent.futures.Future[RunStatus].
 
@@ -1145,6 +1341,10 @@ class CheckpointRun:
         evaluation_block_size opts ADVI, optimizers or Pathfinder into evaluation-attempt checkpoints.
         It applies to both deferred eta adaptation and main ascent, and partial
         generations do not consume the completed-update budget.
+        checkpoint_interval optionally coalesces partial calls up to a target
+        elapsed number of seconds. Readiness and pause still force a commit;
+        completed transitions/updates are never deferred. It is not a hard
+        deadline: native calls, state serialization and fsync may take longer.
         """
         size = _int(block_size, "block_size", 1)
         callback = self._on_progress if on_progress is None else on_progress
@@ -1156,6 +1356,12 @@ class CheckpointRun:
             native_trace_limit = _limit(native_trace_limit)
             if trace_steps:
                 raise ValueError("Choose trace_steps or native_trace_limit, not both")
+        if checkpoint_interval is not None:
+            checkpoint_interval = _real(checkpoint_interval, "checkpoint_interval")
+            if checkpoint_interval <= 0 or (
+                leapfrog_block_size is None and evaluation_block_size is None
+            ):
+                raise ValueError("Positive checkpoint_interval requires substep blocks")
         with self._lock:
             self._require_idle()
             n = self._budget_for(n, phase)
@@ -1192,6 +1398,7 @@ class CheckpointRun:
                     native_trace_limit,
                     leapfrog_block_size,
                     evaluation_block_size,
+                    checkpoint_interval,
                 ),
                 name="pystan-checkpoint-run",
             )
@@ -1220,6 +1427,7 @@ class CheckpointRun:
         native_trace_limit=None,
         leapfrog_block_size=None,
         evaluation_block_size=None,
+        checkpoint_interval=None,
     ):
         """Synchronously advance up to n main-phase steps in committed blocks."""
         return self._wait(
@@ -1232,6 +1440,7 @@ class CheckpointRun:
                 native_trace_limit=native_trace_limit,
                 leapfrog_block_size=leapfrog_block_size,
                 evaluation_block_size=evaluation_block_size,
+                checkpoint_interval=checkpoint_interval,
             )
         )
 
@@ -1268,7 +1477,7 @@ class CheckpointRun:
                 )
                 evaluations = tuple(replace(t, phase=record_phase) for t in evaluations)
                 self._phase, self._requested, self._budget = phase, 1, 0
-                self._commit(record_phase, count, None, evaluations=evaluations)
+                self._commit(record_phase, count, None, evaluations=evaluations, snapshot=after)
             except BaseException:
                 self._failed = True
                 raise
@@ -1290,9 +1499,9 @@ class CheckpointRun:
             if self.kind not in _SAMPLERS or not _stepsize_needed(self._snapshot):
                 raise ValueError("No deferred step-size search or ready warmup trajectory")
             try:
-                _, evaluations = self._stepsize_block(n, native_trace_limit)
+                after, evaluations = self._stepsize_block(n, native_trace_limit)
                 self._phase, self._requested, self._budget = "warmup", 0, 0
-                self._commit(_STEPSIZE_PHASE, 0, None, evaluations=evaluations)
+                self._commit(_STEPSIZE_PHASE, 0, None, evaluations=evaluations, snapshot=after)
             except BaseException:
                 self._failed = True
                 raise
@@ -1320,15 +1529,15 @@ class CheckpointRun:
             try:
                 evaluations = ()
                 if native_trace_limit is None:
-                    self._session.advance_leapfrogs(n)
+                    after = self._session.advance_leapfrogs(n)
                 else:
-                    _, trace = self._session.advance_leapfrogs_traced(
+                    after, trace = self._session.advance_leapfrogs_traced(
                         n, max_events=native_trace_limit
                     )
                     evaluations = trace if isinstance(trace, tuple) else (trace,)
                 phase = "warmup_leapfrog" if _states(before)[0].adapting else "leapfrog"
                 self._phase, self._requested, self._budget = phase, 0, 0
-                self._commit(phase, 0, None, evaluations=evaluations)
+                self._commit(phase, 0, None, evaluations=evaluations, snapshot=after)
             except BaseException:
                 self._failed = True
                 raise
@@ -1343,6 +1552,7 @@ class CheckpointRun:
         trace_steps=False,
         native_trace_limit=None,
         leapfrog_block_size=None,
+        checkpoint_interval=None,
     ):
         """Synchronously commit up to n adaptive sampler transitions per chain."""
         return self._wait(
@@ -1354,6 +1564,7 @@ class CheckpointRun:
                 trace_steps=trace_steps,
                 native_trace_limit=native_trace_limit,
                 leapfrog_block_size=leapfrog_block_size,
+                checkpoint_interval=checkpoint_interval,
             )
         )
 
@@ -1366,6 +1577,7 @@ class CheckpointRun:
         trace_steps=False,
         native_trace_limit=None,
         evaluation_block_size=None,
+        checkpoint_interval=None,
     ):
         """Synchronously commit deferred ADVI eta-search updates."""
         return self._wait(
@@ -1377,6 +1589,7 @@ class CheckpointRun:
                 trace_steps=trace_steps,
                 native_trace_limit=native_trace_limit,
                 evaluation_block_size=evaluation_block_size,
+                checkpoint_interval=checkpoint_interval,
             )
         )
 
@@ -1394,6 +1607,11 @@ class CheckpointRun:
                 self._compact_states(self._retention)
                 self._failed = False
             return self.state
+
+    @property
+    def compact_draws(self):
+        """Whether completed sampling blocks use content-addressed shared metadata."""
+        return self._compact_draws
 
     @property
     def retention(self):
@@ -1484,6 +1702,9 @@ class CheckpointRun:
                 if record.get("evaluation_sha256"):
                     diagnostic_bytes += (folder / "evaluations.json").stat().st_size
                 metadata_bytes += (folder / "commit.json").stat().st_size
+            shared_bytes = sum(
+                p.stat().st_size for p in (self.directory / "manifests").glob("*.json")
+            )
             count = len(self._records)
             return CheckpointStorage(
                 count,
@@ -1493,6 +1714,7 @@ class CheckpointRun:
                 draw_bytes,
                 metadata_bytes,
                 diagnostic_bytes,
+                shared_bytes,
             )
 
     @property
@@ -1568,6 +1790,7 @@ class CheckpointRun:
         with self._lock:
             records = _records(self.directory)
             _load_policy(self.directory)
+            shared_verified = set()
             for record in records:
                 folder = _folder(self.directory, record["index"])
                 path = folder / "state.zip"
@@ -1575,6 +1798,10 @@ class CheckpointRun:
                     _verify(path, record["state_sha256"])
                 if record["rows"]:
                     _verify(folder / "draws.npz", record["output_sha256"])
+                    for digest in (record.get("output_shared") or {}).values():
+                        if digest is not None and digest not in shared_verified:
+                            _verify(_shared_path(self.directory, digest), digest)
+                            shared_verified.add(digest)
                 if record.get("trace_sha256"):
                     _read_traces(folder / "diagnostics.json", record)
                 if record.get("evaluation_sha256"):
@@ -1716,9 +1943,12 @@ class CheckpointRun:
         remaining = limit
         pieces = []
         chain_ids = None
+        shared_cache = {}
         for record in reversed(records):
             manifest, raw = _read_fit(
-                _folder(self.directory, record["index"]) / "draws.npz", record
+                _folder(self.directory, record["index"]) / "draws.npz",
+                record,
+                **({"shared_cache": shared_cache} if "output_shared" in record else {}),
             )
             columns = (*manifest["layout"]["diagnostics"], *manifest["layout"]["flat"])
             if column not in columns:
@@ -1761,9 +1991,12 @@ class CheckpointRun:
         output = marker = last = None
         offset = 0
         identity = None
+        shared_cache = {}
         for record in selected:
             manifest, raw = _read_fit(
-                _folder(self.directory, record["index"]) / "draws.npz", record
+                _folder(self.directory, record["index"]) / "draws.npz",
+                record,
+                **({"shared_cache": shared_cache} if "output_shared" in record else {}),
             )
             key = (
                 manifest["layout"],

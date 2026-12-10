@@ -201,6 +201,9 @@ class _ExplicitSession:
         self._model = model
         self._library = library
         self._metadata_value = metadata
+        # All inference options and bound data are fixed for the session's
+        # lifetime. Public metadata is always returned as a detached copy.
+        self._encoded_checkpoint_metadata = None
         self._native = native
         self._bound = bound
         self._names = tuple(
@@ -253,10 +256,14 @@ class _ExplicitSession:
         """Atomically save all numerical algorithm state, not just its position."""
         with self._lock:
             self._require_open()
-            if _checkpoint.library_digest(self._library) != self._metadata_value["library_sha256"]:
-                raise RuntimeError("Compiled model file changed after session construction")
-            return _checkpoint.write_checkpoint(
-                path, self._metadata_value, self._native.checkpoint(), overwrite=overwrite
+            _checkpoint._verify_libraries((self,))
+            if self._encoded_checkpoint_metadata is None:
+                self._encoded_checkpoint_metadata = _checkpoint.canonical_json(self._metadata_value)
+            return _checkpoint._write_encoded_checkpoint(
+                path,
+                self._encoded_checkpoint_metadata,
+                self._native.checkpoint(),
+                overwrite=overwrite,
             )
 
     def checkpoint(self, path, *, overwrite=False):

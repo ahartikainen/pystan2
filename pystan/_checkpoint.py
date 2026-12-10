@@ -30,6 +30,17 @@ def library_digest(library):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def _verify_libraries(sessions):
+    """Hash each distinct binary once per save, not once per chain or path."""
+    digests = {}
+    for session in sessions:
+        path = Path(session._library.path).resolve()
+        if path not in digests:
+            digests[path] = library_digest(session._library)
+        if digests[path] != session._metadata_value["library_sha256"]:
+            raise RuntimeError("Compiled model file changed after session construction")
+
+
 def environment():
     from . import MATH_VERSION, STAN_VERSION, __version__
 
@@ -45,21 +56,35 @@ def environment():
 
 def write_checkpoint(path, metadata, state, *, overwrite=False):
     """Publish a complete archive atomically; refuse an existing path by default."""
+    return _write_encoded_checkpoint(path, canonical_json(metadata), state, overwrite=overwrite)
+
+
+def _write_encoded_checkpoint(path, encoded_metadata, state, *, overwrite=False):
+    """Write a self-contained v1 archive using frozen canonical metadata bytes.
+
+    Only internal session-owned immutable metadata may be prepared once and
+    reused. The state and complete envelope are still hashed on every save.
+    Keep the canonical key order used by the public checkpoint format.
+    """
     path = Path(path)
     if not isinstance(state, bytes) or not 0 < len(state) <= _MAX_STATE:
         raise ValueError("Invalid native checkpoint size")
-    envelope = {
-        "format": _FORMAT,
-        "schema": _SCHEMA,
-        "metadata": metadata,
-        "state_sha256": digest(state),
-    }
-    encoded = canonical_json(envelope)
+    prefix = b'{"format":' + canonical_json(_FORMAT)
+    body = (
+        b',"metadata":'
+        + encoded_metadata
+        + b',"schema":'
+        + canonical_json(_SCHEMA)
+        + b',"state_sha256":'
+        + canonical_json(digest(state))
+        + b"}"
+    )
+    encoded = prefix + body
     if len(encoded) > _MAX_MANIFEST:
         raise ValueError("Checkpoint manifest too large")
-    # The checksum includes metadata and payload identity, not only the native
-    # state. This detects accidental corruption, not malicious authorship.
-    manifest = canonical_json({**envelope, "manifest_sha256": digest(encoded)})
+    # Preserve the manifest checksum and canonical key ordering without
+    # walking the (potentially large) JSON metadata a second time.
+    manifest = prefix + b',"manifest_sha256":' + canonical_json(digest(encoded)) + body
     if len(manifest) > _MAX_MANIFEST:
         raise ValueError("Checkpoint manifest too large")
     if path.exists() and not overwrite:

@@ -1,7 +1,6 @@
 """Explicit Pathfinder search and checkpointable independent path collections."""
 
 import os
-from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
 from threading import RLock
@@ -10,7 +9,7 @@ import numpy as np
 
 from . import _checkpoint
 from ._optimizer_state import _CODES, _check_model, _ExplicitSession
-from ._sampler_collection import _pack, _unpack
+from ._sampler_collection import _pack, _TaskPool, _unpack
 from ._stream import allocate_draws, complete_draws
 from .fit import PATHFINDER_COLUMNS, _Layout
 from .model import _int, _optimizer_options, _real, _seed
@@ -447,7 +446,9 @@ class PathfinderCollection:
     def _initialize(self, sessions, workers):
         self._lock = RLock()
         self._sessions = tuple(sessions)
+        self._encoded_checkpoint_metadata = None
         self._parallel_paths = workers
+        self._tasks = _TaskPool(workers)
         self._failed = self._closed = False
 
         def common(session):
@@ -513,8 +514,7 @@ class PathfinderCollection:
 
     def _run(self, fn):
         try:
-            with ThreadPoolExecutor(max_workers=self._parallel_paths) as pool:
-                return tuple(pool.map(fn, enumerate(self._sessions)))
+            return self._tasks.map(fn, enumerate(self._sessions))
         except BaseException:
             self._failed = True
             raise
@@ -625,11 +625,20 @@ class PathfinderCollection:
     def save(self, path, *, overwrite=False):
         with self._lock:
             self._require_open()
-            for s in self._sessions:
-                if _checkpoint.library_digest(s._library) != s._metadata_value["library_sha256"]:
-                    raise RuntimeError("Compiled model file changed after session construction")
-            return _checkpoint.write_checkpoint(
-                path, self.metadata, _pack(self._sessions, magic=b"PSPATHS1"), overwrite=overwrite
+            _checkpoint._verify_libraries(self._sessions)
+            if self._encoded_checkpoint_metadata is None:
+                self._encoded_checkpoint_metadata = _checkpoint.canonical_json(
+                    {
+                        "kind": "pathfinder_collection",
+                        "parallel_paths": self._parallel_paths,
+                        "members": [s._metadata_value for s in self._sessions],
+                    }
+                )
+            return _checkpoint._write_encoded_checkpoint(
+                path,
+                self._encoded_checkpoint_metadata,
+                _pack(self._sessions, magic=b"PSPATHS1"),
+                overwrite=overwrite,
             )
 
     checkpoint = save
@@ -718,6 +727,7 @@ class PathfinderCollection:
 
     def close(self):
         with self._lock:
+            self._tasks.close()
             for s in self._sessions:
                 s.close()
             self._closed = True

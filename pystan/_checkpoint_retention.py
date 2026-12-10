@@ -50,10 +50,17 @@ class CheckpointStorage:
     draw_bytes: int
     metadata_bytes: int
     diagnostic_bytes: int = 0
+    shared_manifest_bytes: int = 0
 
     @property
     def total_bytes(self):
-        return self.state_bytes + self.draw_bytes + self.metadata_bytes + self.diagnostic_bytes
+        return (
+            self.state_bytes
+            + self.draw_bytes
+            + self.metadata_bytes
+            + self.diagnostic_bytes
+            + self.shared_manifest_bytes
+        )
 
 
 def _atomic_json(path, value):

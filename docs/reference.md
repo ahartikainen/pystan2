@@ -1430,6 +1430,12 @@ draw archives and commit records are retained. `retained_checkpoints`, `state_at
 `storage()`, and `verify()` inspect the compacted journal. A retired native state
 cannot be recovered; the latest state is always retained. Journals written without
 retention remain readable; older PyStan versions cannot reopen a pruned journal.
+New sampling journals accept `compact_draws=True` to deduplicate checksummed
+immutable draw metadata in shared manifests (schemas 10 and 11);
+`storage().shared_manifest_bytes` measures these files. Substep jobs accept
+`checkpoint_interval` (positive seconds) to group partial calls until the target
+time, pause or a completed algorithm boundary. This is not a hard deadline.
+See [Reducing journal overhead](workflows.md#reducing-journal-overhead).
 `on_progress` accepts a callback on construction, resume, or an individual job;
 `CheckpointEvent` publishes each committed generation's per-task `ProgressEvent`
 objects and `CheckpointTrace` batches. `iter_diagnostics()`, `diagnostics_at()` and

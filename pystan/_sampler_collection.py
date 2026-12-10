@@ -45,6 +45,35 @@ def _unpack(raw, count, *, magic=_MAGIC):
         raise ValueError("Trailing sampler collection checkpoint bytes")
 
 
+class _TaskPool:
+    """Reuse a bounded worker pool, with a join barrier on any failed call."""
+
+    def __init__(self, workers):
+        self.workers = workers
+        self._pool = None
+
+    def map(self, fn, items):
+        if self.workers == 1:
+            return tuple(map(fn, items))
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(
+                max_workers=self.workers, thread_name_prefix="pystan-task"
+            )
+        try:
+            futures = [self._pool.submit(fn, item) for item in items]
+            return tuple(f.result() for f in futures)
+        except BaseException:
+            # Do not let an unfinished chain mutate native state after a
+            # failed round returns to the journal's recovery code.
+            self.close()
+            raise
+
+    def close(self):
+        if self._pool is not None:
+            self._pool.shutdown(wait=True, cancel_futures=True)
+            self._pool = None
+
+
 def _workers(value, count):
     return (
         min(count, os.cpu_count() or 1)
@@ -138,7 +167,9 @@ class SamplerCollection(_SamplerBlocks):
     def _initialize(self, sessions, workers):
         self._lock = RLock()
         self._sessions = tuple(sessions)
+        self._encoded_checkpoint_metadata = None
         self._parallel_chains = workers
+        self._tasks = _TaskPool(workers)
         self._failed = False
         self._closed = False
         # All stateful blocks must align exactly and share one model layout.
@@ -233,16 +264,21 @@ class SamplerCollection(_SamplerBlocks):
         """Atomically publish all chain states in one checksummed ZIP."""
         with self._lock:
             self._require_open()
-            if len({s.iteration for s in self.state}) != 1:
+            # Only the iteration cursor is needed for synchronization; do not
+            # materialize the full inverse metrics or detached state snapshots.
+            if len({s._native.inspect()[0] for s in self._sessions}) != 1:
                 raise RuntimeError("Cannot checkpoint unsynchronized chains")
-            for session in self._sessions:
-                if (
-                    _checkpoint.library_digest(session._library)
-                    != session._metadata_value["library_sha256"]
-                ):
-                    raise RuntimeError("Compiled model file changed after session construction")
-            return _checkpoint.write_checkpoint(
-                path, self.metadata, _pack(self._sessions), overwrite=overwrite
+            _checkpoint._verify_libraries(self._sessions)
+            if self._encoded_checkpoint_metadata is None:
+                self._encoded_checkpoint_metadata = _checkpoint.canonical_json(
+                    {
+                        "kind": "sampler_collection",
+                        "parallel_chains": self.parallel_chains,
+                        "members": [s._metadata_value for s in self._sessions],
+                    }
+                )
+            return _checkpoint._write_encoded_checkpoint(
+                path, self._encoded_checkpoint_metadata, _pack(self._sessions), overwrite=overwrite
             )
 
     def checkpoint(self, path, *, overwrite=False):
@@ -300,11 +336,7 @@ class SamplerCollection(_SamplerBlocks):
 
             try:
                 items = tuple(zip(self._sessions, before, strict=True))
-                if self.parallel_chains == 1:
-                    results = tuple(map(run, items))
-                else:
-                    with ThreadPoolExecutor(max_workers=self.parallel_chains) as pool:
-                        results = tuple(pool.map(run, items))
+                results = self._tasks.map(run, items)
                 if limit is None:
                     return results
                 return tuple(s for s, _ in results), tuple(t for _, t in results)
@@ -342,11 +374,7 @@ class SamplerCollection(_SamplerBlocks):
                 return session.advance_leapfrogs_traced(n, max_events=limit)
 
             try:
-                if self.parallel_chains == 1:
-                    results = tuple(map(run, self._sessions))
-                else:
-                    with ThreadPoolExecutor(max_workers=self.parallel_chains) as pool:
-                        results = tuple(pool.map(run, self._sessions))
+                results = self._tasks.map(run, self._sessions)
                 if limit is None:
                     states, traces = results, None
                 else:
@@ -440,11 +468,7 @@ class SamplerCollection(_SamplerBlocks):
                 )
 
         try:
-            if self.parallel_chains == 1:
-                traces = tuple(run(i) for i in range(len(self._sessions)))
-            else:
-                with ThreadPoolExecutor(max_workers=self.parallel_chains) as pool:
-                    traces = tuple(pool.map(run, range(len(self._sessions))))
+            traces = self._tasks.map(run, range(len(self._sessions)))
             states = self.state
             if any(state.iteration != before + n for state in states):
                 raise RuntimeError("Incomplete sampler collection block")
@@ -463,6 +487,7 @@ class SamplerCollection(_SamplerBlocks):
 
     def close(self):
         with self._lock:
+            self._tasks.close()
             for session in self._sessions:
                 session.close()
             self._closed = True

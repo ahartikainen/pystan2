@@ -97,7 +97,7 @@ jobs:
       - if: matrix.comparison == 'substeps'
         run: |
           python -m pip install psutil
-          python -m benchmarks.substeps --rss-interval 0.02 --output reports/substeps.json
+          python -m benchmarks.substeps --journal-optimizations --rss-interval 0.02 --output reports/substeps.json
       - if: matrix.comparison == 'memory-stress'
         run: |
           python -m pip install psutil

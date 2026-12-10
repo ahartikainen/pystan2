@@ -827,8 +827,9 @@ directories are ignored on resume. A failed block poisons the live run;
 `resume_run()`. No automatic retry of a deterministic failing step is attempted.
 A process failure loses at most the uncommitted block after the last published
 generation. Use `block_size=1` for the finest available checkpoint boundary.
-There is no checkpoint inside a native transition, gradient evaluation, or
-line search. Initial native context construction is not checkpointed.
+Ordinary blockwise execution does not checkpoint inside a native transition
+or update. The opt-in substep modes below offer finer boundaries; individual
+model evaluations and initial native context construction remain atomic.
 
 The journal is designed for a trusted local filesystem supporting atomic
 same-directory rename and OS file locks. It is not a power-loss-safe or
@@ -1873,3 +1874,65 @@ remain quadratic (factorizations can be cubic); do not infer a maximum safe
 model dimension or a production performance guarantee from this Gaussian
 benchmark. ADVI/optimizer/Pathfinder memory scaling and cross-platform peak
 memory measurements require separate experiments.
+
+### Reducing journal overhead
+
+Ordinary blockwise checkpoints and strict substep commits remain the defaults.
+Checkpoint preparation reuses immutable native metadata and collection worker
+pools. Each save still checks the current model binary, hashing a shared binary
+only once per collection save. Standalone native archives remain self-contained.
+
+New sampling journals can opt into a shared draw manifest:
+
+```python
+from pystan import CheckpointRetention
+
+with model.checkpoint_run(
+    "efficient-run",
+    data,
+    chains=4,
+    num_warmup=500,
+    seed=42,
+    compact_draws=True,
+    retention=CheckpointRetention(keep_last=2),
+) as run:
+    run.warmup(leapfrog_block_size=4, checkpoint_interval=0.1)
+    run.advance(1000, leapfrog_block_size=4, checkpoint_interval=0.1)
+    run.verify()
+    fit = run.fit()
+```
+
+`compact_draws=True` stores shared model/data/layout information and identical
+sampling-tuning records once in content-addressed `manifests/*.json` files.
+Draw archives retain the original numerical values, with references to these
+checksummed files. `storage().shared_manifest_bytes` accounts for the shared
+files. Assembly caches at most the last base and tuning record within one read
+operation; independent reads verify the content again. `verify()` checks each
+referenced manifest once per verification pass, as well as the entire commit
+chain, state and output checksums and retirement records. A failed publication
+can leave an unreferenced manifest; these files are not reclaimed
+implicitly. Back up the entire journal directory, including `manifests/`.
+Schemas 10 and 11 are not readable by older PyStan releases. Existing journals
+remain readable and retain their original format; no in-place conversion or
+physical consolidation of old draw archives is performed.
+
+`checkpoint_interval` is a positive target duration in seconds, available on
+`warmup`, `adapt`, `advance`, `submit` and the persistent notebook configuration
+when a leapfrog or evaluation block size is supplied. The runner groups partial
+native calls into a durable commit, stopping the group when the interval is
+reached, an algorithm boundary is ready, or pause is requested. Completed draws
+or updates are still committed separately. This does not impose a hard
+latency bound: one native call, serialization and filesystem work can take
+longer than the interval. A crash can discard more uncommitted substeps than
+strict per-call checkpointing; previously published generations are unaffected.
+Manual substep calls retain their original commit behavior. Native trace limits
+apply per task per grouped commit, with exact emitted-event counts and the
+retained prefix. Grouping changes the generation boundaries of traces, not the
+underlying numerical operations. The option uses the existing native entry
+points rather than a new C++ batch driver.
+
+For paired strict, compact and time-grouped benchmark variants:
+
+```sh
+python -m benchmarks.substeps --dimensions 8 128 --warmup 12 --draws 16 --block-sizes 4 --repeats 3 --journal-optimizations --checkpoint-interval 0.1 --output journal.json
+```

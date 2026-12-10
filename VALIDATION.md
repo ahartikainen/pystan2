@@ -1474,3 +1474,51 @@ for deferred step-size searches. New partial journal generations use schemas
 remain unchanged. Newton Hessian/solve, Pathfinder proposal generation and
 final PSIS output, model evaluations and NUTS merges remain atomic. Windows
 and macOS validation is outstanding.
+
+### Stage 9.9: checkpoint metadata and scheduling optimization
+
+Linux x86-64, Python 3.13.5, Clang 17 `-O2`, Stan 2.40.0 / Math 5.4.0,
+pybind11 3.1.0. No native numerical code or ABI changes. Cached metadata
+preserves the original canonical v1 standalone checkpoint envelope. Shared
+binary digests are reused only within each collection save. New compact draw
+journals opt in to schemas 10 and 11 and remain fully checksummed.
+
+The 19 focused tests passed (11.34 s): 10 metadata/storage/scheduling tests
+and 9 real-Stan cases. They cover exact canonical checkpoint bytes, detached
+metadata, legacy/compact round trips, shared manifest corruption (including
+following a successful read), interrupted publication, trace prefix bounds,
+worker reuse and failure barriers, adaptive static HMC and multichain NUTS
+with deferred step-size searches, all three optimizers, both ADVI families,
+multipath Pathfinder, and pausing/reopening an in-flight trajectory. The new
+native cases compare actual final payload bytes, saved outputs and complete
+untruncated event sequences with strict or ordinary execution.
+
+The paired benchmark archived parent `fc37a55dd306b8e8d4fb0e13abe6b740aba4db8f`
+and used the same compiler, native bridge, Stan tree, model, input data, RNG,
+block size (4 leapfrogs), two parallel chains, 12 warmup and 16 posterior draws
+per chain, rolling retention (2 states), and three repetitions per variant.
+All 72 runs (30 baseline, 42 optimized) matched the ordinary reference's warmup,
+posterior and final raw native state digests, including across revisions.
+Median posterior seconds and logical final journal bytes:
+
+| Parameters | Baseline strict s | Optimized strict s | Compact s | Compact/grouped s | Baseline bytes | Compact bytes | Compact/grouped bytes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 0.484859 | 0.359582 | 0.382803 | 0.187271 | 207910 | 159202 | 108504 |
+| 128 | 11.095975 | 4.111189 | 3.849183 | 0.859237 | 6380354 | 651584 | 464209 |
+
+At dimension 128 the strict format retains all 445 generations; the grouped
+configuration retains 57 generation records, with a 0.1-second interval target.
+Median result assembly decreases from 0.129518 s to 0.013566 s for the strict
+compact configuration. Time grouping is not a hard deadline; it trades the
+maximum uncommitted work for fewer publications. The cheap Gaussian models
+are not representative of all inference workloads. No new RSS measurements
+were made in this paired benchmark. The complete historical journal is still
+verified; shared files are hashed once per distinct digest per verification
+pass. The new format does not combine old draw files, change standalone native
+checkpoints, or move the continuation loop into C++.
+
+Full regression after all changes: **516 non-native passed, 2 intentional
+skips** (68.57 s), **287 native passed** (88.21 s), no failures. Both Ruff
+0.17.6 checks passed (141 formatted files). No additional native rebuild is
+needed for these Python-only changes. Cross-platform performance and behavior
+remain for CI; this validation uses the local Linux environment.
