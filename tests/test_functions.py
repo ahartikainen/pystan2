@@ -255,6 +255,31 @@ def test_native_arrays_and_matrices(functions):
 
 @pytest.mark.native
 @NATIVE
+def test_native_empty_container_values(functions):
+    for value in ([], (), np.array([]), np.empty(0, dtype=np.int64)):
+        y = functions.integer_array(value)
+        assert y.shape == (0,) and y.dtype == np.int32
+    for name in ("matrix_identity", "array_identity", "vector_array"):
+        f = functions[name]
+        for value, shape in (([], (0, 0)), ([[], []], (2, 0))):
+            assert f(value).shape == shape
+            out = f.batch([value, value])
+            assert out.shape == (2, *shape) and out.dtype == np.float64
+    for value, shape in (([], (0, 0, 0)), ([[], []], (2, 0, 0))):
+        assert functions.matrix_array(value).shape == shape
+    assert functions.matrix_identity(np.empty((0, 4))).shape == (0, 4)
+    assert functions.matrix_identity(np.empty((4, 0))).shape == (4, 0)
+    y = functions.integer_array.batch([[], [], []])
+    assert y.shape == (3, 0) and y.dtype == np.int32
+    with pytest.raises(TypeError, match="integer"):
+        functions.integer_array([0.0])
+    with pytest.raises(TypeError, match="Ambiguous"):
+        functions.ambiguous([])
+    assert functions.ambiguous.overload("vector")([]) == 0
+
+
+@pytest.mark.native
+@NATIVE
 def test_native_rng(functions):
     expected = functions.draw_rng(1.0, seed=42, chain=1)
     assert functions.draw_rng(1.0, seed=42, chain=1) == expected

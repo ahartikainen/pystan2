@@ -143,7 +143,7 @@ functions, not a change to model draw extraction or parameter constraints.
 ## Native batches
 
 `function.batch(*args, method="value", wrt=None, direction=None,
-broadcast=(), threads=1)` evaluates a homogeneous batch in a single native
+broadcast=(), threads=1, result_shape=None)` evaluates a homogeneous batch in a single native
 call. Every non-broadcast positional argument has a leading batch dimension
 `B` followed by its usual Stan shape. Use `broadcast=(...)` to share arguments
 across rows; this does not change whether they are differentiated. One integer
@@ -185,9 +185,57 @@ lists/tuples of rows, e.g. `f.score.batch([(2., 3, [1., 2.]), (1., 4, [2., 3.])]
 A tuple result is stacked recursively fieldwise; an array-of-tuples result
 is a list of rows of nested lists/tuples, with matching structural shapes
 required across rows. Scalar numeric results are NumPy arrays of the usual
-Stan `real`/`int`/`complex` dtype. Empty batches, all-shared/no-argument calls, RNG and
-void functions are not supported by this initial batch API. Empty *coordinate*
-dimensions are supported. For RNG functions use ordinary seeded calls.
+Stan `real`/`int`/`complex` dtype. All-shared/no-argument calls, RNG and void
+functions remain unsupported. For RNG functions use ordinary seeded calls.
+
+### Empty inputs and zero-row batches
+
+An empty Python sequence has no element dtype. In a selected Stan signature,
+empty numeric values are normalized to the declared type (`int32`, `float64`,
+`complex128`), including NumPy's default-float empty arrays supplied to integer
+arrays. Nonempty floating-point values are never truncated to integers. If
+multiple overloads have equal cost for an untyped empty list, select an exact
+signature with `overload(...)`; a typed NumPy array retains its dtype preference.
+Missing trailing dimensions after an empty axis are completed with zeros. An
+explicit matrix shape such as `(0, 5)` or `(5, 0)` is retained, but an empty
+outer Stan array cannot retain the shapes of nonexistent children.
+
+Distinguish a nonempty batch with zero coordinates from a batch with zero rows:
+
+```python
+# Three evaluations of a vector-valued input with zero coordinates.
+x = np.empty((3, 0))
+v, g, h = functions.quadratic.batch(x, 2.0, broadcast=1, wrt=0, method="hessian")
+# v.shape == (3,), g.shape == (3, 0), h.shape == (3, 0, 0)
+
+# Zero evaluations, each with a three-coordinate input shape.
+x = np.empty((0, 3))
+v, g, h = functions.quadratic.batch(x, 2.0, broadcast=1, wrt=0, method="hessian")
+# v.shape == (0,), g.shape == (0, 3), h.shape == (0, 3, 3)
+y, j = functions.transform.batch(x, method="jacobian", result_shape=(2,))
+# y.shape == (0, 2), j.shape == (0, 2, 3)
+```
+
+A zero-row batch does not evaluate a dummy input or compile a derivative
+variant. Scalar result shapes are known from the signature; for dynamic numeric
+containers, `result_shape` specifies the per-row shape, without the batch axis.
+For tuple results, provide a tuple/list of field shapes (scalar fields use `()`
+or `None`); for arrays of tuples, provide a nested sequence of element shape
+specifications, with `[]` for an empty array. All-scalar tuples can infer their
+shapes without `result_shape`. An array-of-tuples result remains an empty list
+for zero rows. The supplied result shape is a declaration by the caller, not
+an evaluated or validated function output. `result_shape` is accepted only for
+zero-row batches.
+
+The derivative input size is inferred from explicit numeric column dimensions
+and broadcast values, or from fixed scalar tuple fields. For a varying tuple
+with differentiable dynamically sized fields and no rows, there is no way to
+infer their dimensions. Broadcast that argument or exclude it using `wrt` if
+another active argument is present. For an empty array-of-tuples column, use an
+explicit shaped ndarray when nonzero per-row array extents are needed. All
+argument, method and HVP-direction validation still applies. Zero-row batches
+cannot establish whether a function's operations compile for a requested AD
+type; the first nonempty batch performs that compilation and evaluation.
 
 The native loop uses one lock and TBB arena for the whole batch and a fresh
 nested reverse-AD scope for each evaluation. Rows execute sequentially;
@@ -208,8 +256,8 @@ existing scalar and legacy framed batch calls remain compatible.
 The native tests require the pinned Stan 2.40.0 / Math 5.4.0 tree.
 
 ```sh
-python -m pytest -q tests/test_functions.py tests/test_function_gradient.py tests/test_function_jacobian_hessian.py tests/test_function_hvp_batch.py tests/test_function_structured.py -m 'not native'
-PYSTAN_RUN_NATIVE=1 python -m pytest -v tests/test_functions.py tests/test_function_gradient.py tests/test_function_jacobian_hessian.py tests/test_function_hvp_batch.py tests/test_function_structured.py -m native
+python -m pytest -q tests/test_functions.py tests/test_function_gradient.py tests/test_function_jacobian_hessian.py tests/test_function_hvp_batch.py tests/test_function_structured.py tests/test_function_empty.py -m 'not native'
+PYSTAN_RUN_NATIVE=1 python -m pytest -v tests/test_functions.py tests/test_function_gradient.py tests/test_function_jacobian_hessian.py tests/test_function_hvp_batch.py tests/test_function_structured.py tests/test_function_empty.py -m native
 ```
 
 The native tests compare analytical scalar and container derivatives, selected

@@ -230,6 +230,26 @@ def test_native_empty_jacobian(native_functions):
 
 @pytest.mark.native
 @NATIVE
+def test_native_zero_rank_completion_and_derivatives(native_functions):
+    f = native_functions
+    for name in ("matrix_result", "array_result", "array_vector_result"):
+        call = f[name]
+        for x, shape in (([], (0, 0)), ([[], [], []], (3, 0))):
+            value, jac = call.jacobian(x)
+            assert value.shape == shape and jac.shape == (0, 0)
+            assert value.dtype == jac.dtype == np.float64
+            value, jac = call.batch([x, x], method="jacobian")
+            assert value.shape == (2, *shape) and jac.shape == (2, 0, 0)
+    f = f.weighted
+    value, g = f.gradient([], 2.0, wrt=0)
+    assert value == 0 and g.shape == (0,)
+    v, g, h = f.batch([[], []], 2.0, broadcast=1, method="hessian", wrt=0)
+    assert v.shape == (2,) and g.shape == (2, 0) and h.shape == (2, 0, 0)
+    np.testing.assert_array_equal(v, [0.0, 0.0])
+
+
+@pytest.mark.native
+@NATIVE
 def test_native_scalar_hessian_and_jacobian(native_functions):
     f = native_functions.quadratic
     for x, y in ((2.0, 3.0), (-1.0, 4.0), (0.0, 0.0)):

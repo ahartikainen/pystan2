@@ -324,6 +324,37 @@ def test_native_arrays_of_tuples(native_functions):
 
 @pytest.mark.native
 @NATIVE
+def test_native_empty_complex_and_tuple_containers(native_functions):
+    f = native_functions
+    for name, value, shape in (
+        ("cv", [], (0,)),
+        ("cr", np.array([]), (0,)),
+        ("cm", [], (0, 0)),
+        ("cm", [[], []], (2, 0)),
+        ("cm", np.empty((0, 3)), (0, 3)),
+        ("ca", [], (0, 0)),
+        ("cma", [[], []], (2, 0, 0)),
+    ):
+        result = f[name](value)
+        assert result.shape == shape and result.dtype == np.complex128
+    for x in ([], np.array([]), np.empty(0, dtype=object)):
+        assert f.at_identity(x) == []
+        assert f.at_identity.jacobian(x)[1].shape == (0, 0)
+    for column in ([[], []], np.empty((2, 0)), np.empty((2, 0), dtype=object)):
+        v, j = f.at_identity.batch(column, method="jacobian")
+        assert v == [[], []] and j.shape == (2, 0, 0)
+    v, g, h = f.sum_tuple.hessian((2.0, 3, []))
+    assert v == 4
+    np.testing.assert_array_equal(g, [4.0])
+    np.testing.assert_array_equal(h, [[2.0]])
+    v, g, hv = f.sum_tuple.batch([(2.0, 3, []), (3.0, 1, [])], method="hvp", direction=[2.0])
+    np.testing.assert_array_equal(v, [4.0, 9.0])
+    np.testing.assert_array_equal(g, [[4.0], [6.0]])
+    np.testing.assert_array_equal(hv, [[4.0], [4.0]])
+
+
+@pytest.mark.native
+@NATIVE
 def test_native_compact_shared_payload_and_errors(native_functions, capsys):
     f = native_functions.shared_dot
     x, y = np.arange(8.0), np.arange(2048.0)

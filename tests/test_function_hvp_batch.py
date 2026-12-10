@@ -70,7 +70,6 @@ def test_batch_contract_and_lazy_build(monkeypatch, tmp_path):
         f.hvp(1.0, 2.0, direction=[1.0])
     for args, kwargs in [
         (([1.0], [1.0, 2.0]), {}),
-        (([], []), {}),
         (([1.0], 2.0), {}),
         (([1.0], 2.0), {"broadcast": (1, 1)}),
         (([1.0], [2.0]), {"method": "invalid"}),
@@ -81,6 +80,9 @@ def test_batch_contract_and_lazy_build(monkeypatch, tmp_path):
     ]:
         with pytest.raises(ValueError):
             f.batch(*args, **kwargs)
+    assert f.batch([], []).shape == (0,)
+    empty_v, empty_g, empty_hv = f.batch([], [], method="hvp", direction=[1.0, 2.0])
+    assert empty_v.shape == (0,) and empty_g.shape == empty_hv.shape == (0, 2)
     assert not builds and not calls
     value, grad, hv = f.hvp(1.0, 2.0, direction=[1.0, 2.0], wrt=(1, 0))
     assert value == 4

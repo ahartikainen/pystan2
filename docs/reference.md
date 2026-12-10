@@ -573,9 +573,14 @@ names that collide with mapping methods. Function arguments are positional.
 `functions.center.signatures` lists the exposed overloads. Python integer values
 prefer integer overloads, and real values prefer real over complex overloads.
 A real value may be promoted to complex with zero imaginary part; complex values
-never implicitly narrow to real and real values never implicitly narrow to integers.
-When vectors, row vectors and arrays have identical Python shapes, resolve the
-ambiguity explicitly, for example `functions.f.overload("vector")(values)`.
+never implicitly narrow to real and nonempty real values never implicitly narrow
+to integers. Empty numeric inputs are converted to the selected Stan dtype,
+including a default-float `np.array([])` supplied to an integer array. Plain
+empty Python lists/tuples contain no element-type evidence; if equally suitable
+overloads remain, select one explicitly, e.g. `functions.f.overload("array[] int")([])`.
+An explicitly typed NumPy array retains its dtype preference, and exact rank
+is preferred over completing missing dimensions. When vectors, row vectors
+and arrays have identical Python shapes, use `functions.f.overload("vector")(values)`.
 
 | Stan type | Python input | Python result |
 | --- | --- | --- |
@@ -587,13 +592,19 @@ ambiguity explicitly, for example `functions.f.overload("vector")(values)`.
 | `complex_vector`, `complex_row_vector`, `complex_matrix` | corresponding complex or real array-like | complex128 ndarray |
 | `array[...]` of numeric types | rectangular array-like | ndarray, array axes first, then element axes |
 | `tuple(...)` | positional tuple or list, recursively typed fields | Python tuple with individually typed fields |
-| `array[...] tuple(...)` | nested lists/tuples of tuple elements | nested lists with tuple elements |
+| `array[...] tuple(...)` | nested lists/tuples of tuple elements, or an empty numeric/object ndarray | nested lists with tuple elements |
 | `void` | normal arguments | `None` |
 
 Matrix values preserve row/column order irrespective of input memory layout.
-Integers are range-checked and integer array results use int32. Empty outer
-arrays cannot carry child dimensions in Stan's native `std::vector` representation;
-unknown child dimensions are returned as zero. Numeric arrays must be rectangular.
+Integers are range-checked and integer array results use int32. If an empty
+argument ends in a zero-length axis and lacks trailing dimensions, fill only
+those missing dimensions with zeros to match the declared rank. For example,
+`[]` supplied to a matrix is `(0, 0)`, `[[], []]` is `(2, 0)`, and an explicit
+`np.empty((0, 5))` keeps `(0, 5)`. Explicit shapes and all nonempty arguments
+are still validated; other rank mismatches and invalid dtypes are rejected.
+Empty outer arrays cannot carry child dimensions in Stan's native `std::vector`
+representation; unknown child dimensions are returned as zero. Numeric arrays
+must be rectangular.
 Tuple fields retain their individual shapes and dtypes and do not become object
 arrays. Tuple-array inputs and outputs are represented structurally, rather than
 coerced to a rectangular numeric array. Complex coordinates are stored as two
@@ -625,8 +636,11 @@ not a holomorphic derivative or a Wirtinger convention.
 `StanFunction.batch` adds a leading batch dimension for deterministic numeric
 values and all four derivative methods, using one native call. Tuple arguments
 are sequences of rows and scalar tuple outputs stack fieldwise. Arrays of tuples
-remain nested lists per row. Shared argument wire values are transmitted once. Non-scalar
-Hessian tensors are not yet exposed.
+remain nested lists per row. Shared argument wire values are transmitted once.
+Zero-row batches return correctly typed empty outputs without native evaluation;
+container-valued outputs need an explicit `result_shape` when no rows exist to
+establish their dimensions (see the [batch API](function-gradients.md#native-batches)).
+Non-scalar Hessian tensors are not yet exposed.
 This is a separate, versioned C ABI; inference model and checkpoint formats are
 unchanged. Only compile trusted code, as with `StanModel`.
 

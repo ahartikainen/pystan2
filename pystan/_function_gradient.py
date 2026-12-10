@@ -515,10 +515,14 @@ class GradientCompiler:
             raise RuntimeError("Invalid standalone function HVP result shape")
         return float(result[0]), result[1 : 1 + n], result[1 + n :]
 
-    def batch(self, sig, rows, wrt, threads, method, direction):
+    def batch(self, sig, rows, wrt, threads, method, direction, *, result_shape=None):
         active = _active_arguments(sig, wrt, method)
-        n = sum(_functions._coordinates(rows[0][i], sig.arguments[i]) for i in active)
         b = len(rows)
+        if b:
+            first = rows[0]
+            n = sum(_functions._coordinates(first[i], sig.arguments[i]) for i in active)
+        else:
+            n = sum(rows.empty_coordinates(i) for i in active)
         secondary = None
         if method == "jacobian":
             wire = replace(sig, index=0)
@@ -541,6 +545,14 @@ class GradientCompiler:
             else:
                 raise ValueError(f"HVP batch direction must have shape ({n},) or ({b}, {n})")
             wire = self._hvp_wire(sig)
+        if b == 0:
+            value, m = _functions._empty_batch_result(sig.result, result_shape)
+            if method == "jacobian":
+                return value, np.empty((0, m, n))
+            gradient = np.empty((0, n))
+            if method == "gradient":
+                return value, gradient
+            return value, gradient, np.empty((0, n, n) if method == "hessian" else (0, n))
         library = self._library(sig, active, method)
         results = library.evaluate_batch(wire, rows, threads, secondary_result=secondary)
         if method == "jacobian":

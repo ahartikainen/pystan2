@@ -1870,3 +1870,40 @@ patch base is `ee0d593`; the supplied CI run checked out `0fa7b68f`.
   instantiation; failures remain explicit. Windows/macOS, alternative build
   profiles, clean-wheel installation and the full inference/non-native suite
   were not rerun for this revision.
+
+
+### Zero-size standalone containers and legacy extraction
+
+- Empty numeric arguments now use the selected Stan dtype, not NumPy's
+  default float64 for an untyped empty sequence. Numeric empty ndarrays retain
+  their dtype preference for overload resolution, and a default-float empty
+  ndarray may satisfy a declared integer array. Untyped empty sequences no
+  longer resolve equal-rank integer/real/complex/tuple overloads by accidental
+  float inference; ambiguous calls require explicit selection. Nonempty
+  invalid dtype, rank, rectangularity and integer range checks remain strict.
+- Complete missing trailing dimensions after a zero-length axis with zeros;
+  preserve explicit matrix extents and all observable nested-array extents.
+  The existing native codec cannot preserve dimensions beyond an empty outer
+  std::vector, so those unknown extents remain canonical zeros. Empty numeric
+  and object ndarrays can also represent arrays of tuples with no elements.
+- Zero-row batches return typed empty arrays/structures and derivative arrays
+  without calling or compiling a native AD function. Dynamic output shapes
+  must be declared with `result_shape`; dynamic varying tuple-field input
+  dimensions cannot be inferred without rows. Broadcasting or excluding the
+  unknown argument allows the supported cases. Ordinary nonempty batches with
+  zero-coordinate arguments execute their primal/AD functions normally.
+- Legacy `fit.extract(permuted=True)` preserves declared empty variables,
+  including explicit dtype overrides, rather than silently skipping them.
+  No changes to the native model or standalone ABI or checkpoint formats.
+- Real Stan 2.40.0 / Math 5.4.0, stanc3 2.40.0, Clang 17, Python 3.13,
+  cached Linux -O1 builds: **35 passed** targeted native tests, 55 deselected.
+  Includes all 31 previous standalone/model-exposure regression tests plus
+  four new native cases (empty value/container conversion, empty derivatives,
+  complex/tuple containers, and model-data/parameter zero-size shapes using
+  both Python lists and default-float ndarrays). Targeted non-native function,
+  fit, public-interface and documentation tests: **79 passed, 3 skipped**,
+  35 deselected. Skips: ArviZ 0.x-only compatibility and two tests requiring
+  h5netcdf. Ruff 0.17.6 lint and formatting passed (162 files). Native model test
+  includes an ordinary nonempty scalar parameter alongside empty parameters;
+  complete zero-parameter inference algorithms are not claimed validated.
+  Full inference suite, Windows/macOS and clean-wheel installation not rerun.

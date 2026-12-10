@@ -69,6 +69,10 @@ def test_legacy_and_pickle(fit):
     ex = fit.extract(permuted=True)
     assert ex["theta"].shape == (15,)
     assert ex["matrix"].shape == (15, 2, 3)
+    assert ex["empty"].shape == (15, 0)
+    assert fit.extract("empty", permuted=False)["empty"].shape == (5, 3, 0)
+    empty = fit.extract("empty", permuted=True, dtypes={"empty": np.int32})["empty"]
+    assert empty.shape == (15, 0) and empty.dtype == np.int32
     np.testing.assert_array_equal(ex["matrix"][:, 0, 0] - ex["theta"], 100)
     assert fit.flatnames[-1] == "lp__"
     assert "matrix[2,3]" in fit.flatnames

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes as ct
+import math
 import operator
 import re
 import struct
@@ -224,30 +225,31 @@ def _encode_array(array, t):
     ).tobytes(order="C")
 
 
-def _argument(value, t):
-    """Return wire value and promotion cost. Never truncate floats to int."""
-    if t.base == "tuple":
-        if not isinstance(value, (tuple, list)):
-            raise TypeError(f"Expected a tuple/list for {t.stan}")
-        if t.arrays:
-            if len(value) > 2**31 - 1:
-                raise ValueError("Stan function dimensions must fit in a signed 32-bit integer")
-            converted = [_argument(item, t.inner) for item in value]
-            return [item for item, _ in converted], sum(cost for _, cost in converted)
-        if len(value) != len(t.fields):
-            raise TypeError(f"Expected {len(t.fields)} fields for {t.stan}")
-        converted = [_argument(item, field) for item, field in zip(value, t.fields, strict=True)]
-        return tuple(item for item, _ in converted), sum(cost for _, cost in converted)
-    try:
-        array = np.asarray(value)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise TypeError(f"Expected {t.stan}: {exc}") from exc
-    if array.ndim != t.rank:
-        raise TypeError(f"Expected {t.stan} with rank {t.rank}, got shape {array.shape}")
+def _untyped_empty(value):
+    # Python sequences of empty sequences contain neither values nor dtype
+    # evidence. An ndarray, even an empty one, carries a declared dtype.
+    return isinstance(value, (list, tuple)) and all(_untyped_empty(v) for v in value)
+
+
+def _ranked_array(array, rank, stan):
+    missing = rank - array.ndim
+    if missing:
+        if missing < 0 or not array.ndim or array.shape[-1] != 0:
+            raise TypeError(f"Expected {stan} with rank {rank}, got shape {array.shape}")
+        # A trailing empty axis has no children from which to infer more
+        # dimensions. Complete the unknown extents with zeros, never with
+        # guessed nonzero lengths. Prefer an exact rank during overload lookup.
+        array = array.reshape((*array.shape, *((0,) * missing)))
     if any(n > 2**31 - 1 for n in array.shape):
         raise ValueError("Stan function dimensions must fit in a signed 32-bit integer")
+    return array, 4 * missing
+
+
+def _numeric_argument(value, array, t):
+    array, rank_cost = _ranked_array(array, t.rank, t.stan)
     kind = array.dtype.kind
     if t.base == "int":
+        # np.array([]) defaults to float64. There are no values to truncate.
         if kind not in "iu" and not (array.size == 0 and kind == "f"):
             raise TypeError(f"Expected integer arguments for {t.stan}")
         if array.size and (int(array.min()) < -(2**31) or int(array.max()) >= 2**31):
@@ -261,7 +263,44 @@ def _argument(value, t):
         if kind not in "iuf":
             raise TypeError(f"Expected real arguments for {t.stan}")
         cost = int(kind in "iu")
-    return array, cost
+    if array.size == 0:
+        if _untyped_empty(value):
+            cost = 0  # Do not let NumPy's default float dtype break a tie.
+        elif isinstance(value, range):
+            cost = 0 if t.base == "int" else 2 if t.complex else 1
+        array = array.astype(t.dtype, copy=False)
+    return array, rank_cost + cost
+
+
+def _argument(value, t):
+    """Return wire value and promotion cost. Never truncate floats to int."""
+    if t.base == "tuple":
+        if t.arrays and isinstance(value, np.ndarray) and value.size == 0:
+            if value.dtype.kind not in "iufcO":
+                raise TypeError(f"Expected an empty numeric/object array for {t.stan}")
+            value, penalty = _ranked_array(value, t.arrays, t.stan)
+            # A numeric ndarray is stronger evidence for a numeric overload
+            # than for an array of heterogeneous tuples.
+            penalty += 3 if value.dtype.kind != "O" else 0
+            return value.tolist(), penalty
+        if not isinstance(value, (tuple, list)):
+            raise TypeError(f"Expected a tuple/list for {t.stan}")
+        if t.arrays:
+            if len(value) > 2**31 - 1:
+                raise ValueError("Stan function dimensions must fit in a signed 32-bit integer")
+            if not value:
+                return [], 4 * (t.arrays - 1)
+            converted = [_argument(item, t.inner) for item in value]
+            return [item for item, _ in converted], sum(cost for _, cost in converted)
+        if len(value) != len(t.fields):
+            raise TypeError(f"Expected {len(t.fields)} fields for {t.stan}")
+        converted = [_argument(item, field) for item, field in zip(value, t.fields, strict=True)]
+        return tuple(item for item, _ in converted), sum(cost for _, cost in converted)
+    try:
+        array = np.asarray(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise TypeError(f"Expected {t.stan}: {exc}") from exc
+    return _numeric_argument(value, array, t)
 
 
 class _Reader:
@@ -506,6 +545,52 @@ def _stack_batch(results, t=None):
         raise ValueError("Standalone batch requires equal result shapes for every row") from exc
 
 
+def _empty_batch_result(t, shape):
+    """Return a typed zero-row value and its per-row AD coordinate count."""
+    if t.base == "tuple":
+        if t.arrays:
+            if not isinstance(shape, (tuple, list)):
+                raise ValueError(f"Zero-row batch requires result_shape for {t.stan}")
+            return [], sum(_empty_batch_result(t.inner, item)[1] for item in shape)
+        if shape is None:
+            shape = (None,) * len(t.fields)
+        if not isinstance(shape, (tuple, list)) or len(shape) != len(t.fields):
+            raise ValueError(f"result_shape must specify {len(t.fields)} tuple fields")
+        values, counts = zip(
+            *(
+                _empty_batch_result(field, item)
+                for field, item in zip(t.fields, shape, strict=True)
+            ),
+            strict=True,
+        )
+        return values, sum(counts)
+    if shape is None:
+        if t.rank:
+            raise ValueError(f"Zero-row batch requires result_shape for {t.stan}")
+        shape = ()
+    try:
+        dims = tuple(_integer(n, "result_shape dimension", 0, 2**31 - 1) for n in shape)
+    except TypeError as exc:
+        raise ValueError(f"result_shape must specify dimensions for {t.stan}") from exc
+    if len(dims) != t.rank:
+        raise ValueError(f"result_shape for {t.stan} must have rank {t.rank}")
+    n = math.prod(dims) * (2 if t.complex else 1) if t.differentiable else 0
+    return np.empty((0, *dims), dtype=t.dtype), n
+
+
+def _fixed_coordinates(t):
+    if not t.differentiable:
+        return 0
+    if t.rank:
+        raise ValueError(
+            "Zero-row derivative batch cannot infer active tuple field dimensions; "
+            "broadcast the structured argument or exclude it with wrt"
+        )
+    if t.base == "tuple":
+        return sum(_fixed_coordinates(field) for field in t.fields)
+    return 2 if t.complex else 1
+
+
 class _BatchRows(Sequence):
     """Re-iterable batch rows, without a Python list/ndarray object per cell."""
 
@@ -533,6 +618,27 @@ class _BatchRows(Sequence):
             else np.asarray(col[index])
             for i, (col, t) in enumerate(zip(self.columns, self.types, strict=True))
         ]
+
+    def empty_coordinates(self, i):
+        """Coordinate count without accessing a nonexistent first batch row."""
+        t, column = self.types[i], self.columns[i]
+        if i in self.shared:
+            return _coordinates(column, t)
+        if not t.differentiable:
+            return 0
+        if t.base != "tuple":
+            return math.prod(column.shape[1:]) * (2 if t.complex else 1)
+        if t.arrays:
+            # Empty Python columns have no evidence of nonzero array extents.
+            # A shaped empty ndarray can supply the array extents explicitly.
+            count = math.prod(column.shape[1:]) if isinstance(column, np.ndarray) else 0
+            if count == 0:
+                return 0
+            leaf = t
+            while leaf.arrays:
+                leaf = leaf.inner
+            return count * _fixed_coordinates(leaf)
+        return _fixed_coordinates(t)
 
     def with_column(self, t, column, shared):
         return _BatchRows(
@@ -679,8 +785,8 @@ class StanFunction:
             raise ValueError(
                 "batch requires a leading batch axis on each non-broadcast argument"
             ) from exc
-        if size == 0 or not same:
-            raise ValueError("batch axes must have the same nonzero length")
+        if not same:
+            raise ValueError("batch axes must have the same length")
         matches, errors = [], []
         for sig in candidates:
             values, cost = [], 0
@@ -689,25 +795,36 @@ class StanFunction:
                     if i in shared:
                         value, c = _argument(args[i], t)
                     elif t.base == "tuple":
-                        if not isinstance(args[i], (list, tuple)):
+                        value = args[i]
+                        c = 0
+                        if isinstance(value, np.ndarray) and value.size == 0:
+                            if value.dtype.kind not in "iufcO" or (size and not t.arrays):
+                                raise TypeError("Tuple batches require a list or tuple of rows")
+                            value, c = _ranked_array(value, t.arrays + 1, t.stan)
+                            c += 3 if value.dtype.kind != "O" else 0
+                        elif not isinstance(value, (list, tuple)):
                             raise TypeError("Tuple batches require a list or tuple of rows")
-                        value, c = _argument(args[i][0], t)
-                        shape = _value_shape(value, t)
-                        # Validate before dispatch, including integer bounds and
-                        # fixed leaf shapes for differentiation and batching.
-                        for row in range(1, size):
-                            other, extra = _argument(args[i][row], t)
-                            if _value_shape(other, t) != shape:
-                                raise ValueError(
-                                    "Standalone batch requires equal argument shapes for every row"
-                                )
-                            c = max(c, extra)
+                        if size:
+                            first, cost_first = _argument(value[0], t)
+                            shape = _value_shape(first, t)
+                            row_cost = cost_first
+                            # Validate before dispatch, including integer bounds and
+                            # fixed leaf shapes for differentiation and batching.
+                            for row in range(1, size):
+                                other, extra = _argument(value[row], t)
+                                if _value_shape(other, t) != shape:
+                                    raise ValueError(
+                                        "Standalone batch requires equal argument shapes for every row"
+                                    )
+                                row_cost = max(row_cost, extra)
+                            c = max(c, row_cost)
+                        elif isinstance(value, (list, tuple)):
+                            c = 4 * t.arrays
                     else:
                         a = arrays[i]
                         if a is None:
                             raise TypeError(f"Expected rectangular batch for {t.stan}")
-                        _, c = _argument(a, replace(t, arrays=t.arrays + 1))
-                        value, _ = _argument(a[0], t)
+                        value, c = _numeric_argument(args[i], a, replace(t, arrays=t.arrays + 1))
                     values.append(value)
                     cost += c
                 matches.append((cost, sig, values))
@@ -719,25 +836,33 @@ class StanFunction:
         best = [(sig, vals) for cost, sig, vals in matches if cost == minimum]
         if len(best) != 1:
             raise TypeError("Ambiguous Stan overload; use overload(*types)")
-        sig, values = best[0]
+        sig, columns = best[0]
         if sig.rng or sig.result.base == "void":
             raise ValueError("batch requires a deterministic non-void Stan function")
-        columns = [
-            values[i] if i in shared else args[i] if t.base == "tuple" else arrays[i]
-            for i, t in enumerate(sig.arguments)
-        ]
         return sig, _BatchRows(sig.arguments, columns, shared, size)
 
-    def batch(self, *args, method="value", wrt=None, direction=None, broadcast=(), threads=1):
+    def batch(
+        self,
+        *args,
+        method="value",
+        wrt=None,
+        direction=None,
+        broadcast=(),
+        threads=1,
+        result_shape=None,
+    ):
         """Evaluate a deterministic function or its derivatives in one native call.
 
-        Non-broadcast arguments have a common nonempty leading batch axis.
+        Non-broadcast arguments have a common leading batch axis.
         ``broadcast`` lists shared positional argument indices. ``method`` is
         value, gradient, jacobian, hessian or hvp. HVP directions have shape
         (N,) (shared) or (B, N). Results add a leading batch axis; all rows
         must have equal result shapes. Tuple arguments use lists of rows, and
         scalar tuple results stack fieldwise. Native evaluations are sequential,
-        with ``threads`` controlling Stan's per-call TBB arena.
+        with ``threads`` controlling Stan's per-call TBB arena. A zero-row batch
+        performs no evaluations. Use ``result_shape`` for its dynamic result
+        dimensions (a numeric shape tuple, or a recursively structured shape
+        for tuple/tuple-array results).
         """
         if method not in ("value", "gradient", "jacobian", "hessian", "hvp"):
             raise ValueError("Unknown standalone batch method")
@@ -749,11 +874,17 @@ class StanFunction:
             raise ValueError("wrt is only supported for derivatives")
         threads = _integer(threads, "threads", 1, 2**31 - 1)
         sig, rows = self._batch_rows(args, broadcast)
+        if len(rows) and result_shape is not None:
+            raise ValueError("result_shape is only supported for zero-row batches")
         if method == "value":
+            if not len(rows):
+                return _empty_batch_result(sig.result, result_shape)[0]
             return _stack_batch(self._library.evaluate_batch(sig, rows, threads), sig.result)
         if self._gradient_compiler is None:
             raise RuntimeError("No standalone derivative compiler is attached to this callable")
-        return self._gradient_compiler.batch(sig, rows, wrt, threads, method, direction)
+        return self._gradient_compiler.batch(
+            sig, rows, wrt, threads, method, direction, result_shape=result_shape
+        )
 
     def __call__(self, *args, seed=None, chain=1, threads=1):
         sig, values = self._resolve(args)

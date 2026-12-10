@@ -486,8 +486,6 @@ class StanFit(Result):
                 continue
             arr = self._layout.variable(name, raw)
             if permuted:
-                if arr.size == 0:
-                    continue
                 arr = np.concatenate(
                     [arr[p, chain, ...] for chain, p in enumerate(self._permutations)]
                 )
