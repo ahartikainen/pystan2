@@ -8,7 +8,7 @@ import zipfile
 
 from . import _build, _bundle
 
-_METHODS = frozenset({"gradient", "jacobian", "hessian", "hvp", "jvp", "vjp"})
+_METHODS = frozenset({"gradient", "jacobian", "hessian", "hvp", "jvp", "vjp", "third_product"})
 _MAX_VARIANTS = 65536
 
 

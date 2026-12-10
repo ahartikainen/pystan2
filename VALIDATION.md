@@ -1998,3 +1998,53 @@ patch base is `ee0d593`; the supplied CI run checked out `0fa7b68f`.
 - Windows/macOS, clean wheel installation and full inference regressions
   were not rerun. Seeded RNG batching and third-order derivatives remain
   outside this revision's scope.
+
+### Seeded RNG batches and contracted third derivatives
+
+- Add seed-aware packed, compact, parallel and segmented standalone entry
+  points without changing the existing ABI-1 calls. Each batch row uses
+  Stan's RNG constructor with the explicit uint32 seed and its consecutive
+  chain ID; validate the full nonempty range before dispatch. Chunk offsets
+  preserve the sequence, including the first dynamic-shape evaluation.
+  No-argument and entirely broadcast batches accept explicit `batch_size`.
+  RNG calls are value-only. Reproducibility requires a compatible native
+  build and deterministic non-RNG arithmetic; overlapping seed/chain ranges
+  repeat streams. The copied all-shared layout still repeats argument frames.
+- `third_product` contracts two fixed real directions into the third
+  derivative of a scalar real function and returns the primal, gradient
+  and contracted vector. Use one nested `fvar<fvar<var>>` evaluation and
+  two reverse sweeps, without finite differences or a dense Hessian/tensor.
+  Supports selected arguments, complex real coordinates, tuples, empty axes,
+  common or per-row directions, parallel batches, streaming, borrowed buffers
+  and portable bundle preparation. Only operations with the necessary Stan
+  Math AD instantiation compile. This is not a bound-model third-derivative
+  or RMHMC metric API.
+- Fixed the standalone parser's treatment of multiline C++ tuple argument
+  types emitted by stanc. Regression tests cover the parser and real
+  structured third-order compilation.
+- Linux Stan 2.40.0 / Math 5.4.0, stanc3 2.40.0, Clang 17, Python 3.13.5,
+  NumPy 2.3.5, -O1: targeted new native tests **7 passed**, 4 deselected;
+  targeted non-native function, public-interface, fit, documentation and
+  model-bundle tests **121 passed, 3 skipped**, 55 deselected. Previous native
+  standalone regression run **54 passed**, 97 deselected (48 existing plus
+  six new tests; the enhanced seven-test run includes those six). Native tests
+  include exact RNG stream equivalence, resuming, scheduling, empty/dynamic
+  shapes, error recovery, legacy-symbol fallback, chain overflow and
+  concurrent callers; analytical polynomial, lognormal, complex/tuple,
+  constant-branch and 12,000-coordinate nonlinear derivative references.
+  Ruff 0.17.6 lint/format (169 files) and `git diff --check` passed.
+- Windows/macOS, clean wheel installation and full inference regressions
+  were not rerun.
+- Reproduce paired warm timings with
+  `python -m benchmarks.standalone_rng_third --repeats 5`. All five cases
+  passed exact RNG or analytical derivative checks. For 4,096 scalar normal
+  draws, individual/serial-batch/four-worker-batch/four-worker-borrowed
+  medians were 135.574/79.599/40.226/59.567 ms (3.37x for four workers
+  versus individual calls). For 256 rows of 64 normal draws, corresponding
+  times were 9.696/4.994/3.247/4.358 ms (2.99x). For a sum of exponentials
+  at 128/1,024/12,000 active coordinates, HVP medians were 0.056/0.173/1.545 ms,
+  third product medians 0.087/0.504/3.818 ms. The latter returns 96,000 bytes
+  for the contracted derivative at 12,000 coordinates, versus 13.824 TB
+  for a hypothetical dense third tensor. Five alternating warm repetitions,
+  no concurrent regression compilation, BLAS one thread; synthetic timings
+  exclude compilation and are not general speedup guarantees.

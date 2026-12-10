@@ -211,7 +211,7 @@ def test_native_batch_values_and_derivatives(native_functions):
         expected_hv = np.einsum("bij,bj->bi", h, np.broadcast_to(direction, (len(x), 2)))
         np.testing.assert_allclose(hv, expected_hv)
     np.testing.assert_array_equal(native_functions.integer_identity.batch([-2, 4]), [-2, 4])
-    with pytest.raises(ValueError, match="deterministic"):
+    with pytest.raises(ValueError, match="explicit seed"):
         native_functions.draw_rng.batch([1.0, 2.0])
 
 

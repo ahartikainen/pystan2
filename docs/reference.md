@@ -629,20 +629,27 @@ Current scope: functions with implicit model target/Jacobian accumulators
 (`_lp`, `_jacobian`) or unrecognized concrete types are not exposed. Their
 names and reasons are available in `functions.unsupported`; if no supported
 wrapper remains, compilation raises an error. The [standalone derivative API](function-gradients.md)
-provides `gradient`, mixed-mode `hessian` and matrix-free `hvp` for scalar-real
-results, and `jacobian`, matrix-free `jvp` and `vjp` for differentiable real,
+provides `gradient`, mixed-mode `hessian`, matrix-free `hvp` and
+`third_product` for scalar-real results, and `jacobian`, matrix-free `jvp` and `vjp` for differentiable real,
 complex or tuple results. All use
 ordered active argument selection, C-order array flattening, tuple field order,
 and real/imaginary coordinate pairs for complex elements. Integer tuple fields
 are passive and omitted from derivative axes. This is real-coordinate AD,
 not a holomorphic derivative or a Wirtinger convention.
-`StanFunction.batch` adds a leading batch dimension for deterministic numeric
-values and all six derivative methods, using memory-aware native chunks.
+`StanFunction.batch` adds a leading batch dimension for numeric values and
+all seven derivative methods, using memory-aware native chunks. RNG functions
+support value-only batches with explicit `seed` and optional starting `chain`;
+row `i` matches a single call with `chain+i`. All-shared or no-argument batches
+require `batch_size`. Third products return `(value, gradient, T)` where
+`T = grad_x(u.T @ H(x) @ v)` for fixed real `direction=u` and
+`second_direction=v` (defaults to `u`). Neither a Hessian nor a third-order
+tensor is constructed. Not all Stan operations support nested third-order AD.
 `batch_workers` opts into parallel rows in one TBB arena (`threads=1`);
 `chunk_bytes` and `chunk_rows` tune temporary encoded data sizes and rows per
 call. Tuple arguments
 are sequences of rows and scalar tuple outputs stack fieldwise. Arrays of tuples
-remain nested lists per row. Shared argument wire values are transmitted once per chunk.
+remain nested lists per row. With mixed shared and varying inputs, shared
+argument wire values are transmitted once per chunk.
 Zero-row batches return correctly typed empty outputs without native evaluation;
 container-valued outputs need an explicit `result_shape` when no rows exist to
 establish their dimensions (see the [batch API](function-gradients.md#native-batches)).
@@ -822,8 +829,9 @@ Selected columns require one directional derivative each. A full diagonal
 still needs D directions; no sparse/coloring speedup is implied. These are
 unconstrained-coordinate derivatives including the Jacobian by default.
 The portable bundle records the derivative mode, not host-specific CPU flags.
-Exact third derivatives require additional concrete-model support and are not
-implemented here.
+Exact third derivatives of a bound model log density require additional
+concrete-model support and are not implemented here. Standalone scalar
+functions support contracted third derivatives through `third_product()`.
 
 ### Experimental native scalar external functions
 

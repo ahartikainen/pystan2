@@ -27,7 +27,7 @@ _MAX_SEGMENTS = 65536
 # wrapper format changes. C++ types in generated dispatch are whitelisted.
 _MARKER = re.compile(r"(?m)^// \[\[stan::function\]\]\s*$")
 _WRAPPER = re.compile(r"\s*(.*?)\b([A-Za-z_]\w*)\s*\((.*?)\)\s*\{", re.S)
-_ARGUMENT = re.compile(r"const\s+(.+?)\s*&\s*([A-Za-z_]\w*)$")
+_ARGUMENT = re.compile(r"const\s+(.+?)\s*&\s*([A-Za-z_]\w*)$", re.S)
 
 
 def _split_cpp(text):
@@ -548,7 +548,20 @@ class _Library:
             if call is not None:
                 call.argtypes = argtypes
                 call.restype = ct.c_int
+        self.seeded_batch_calls = {}
+        for parallel, shared, suffix in (
+            (False, False, ""),
+            (False, True, "_shared"),
+            (True, False, "_parallel"),
+            (True, True, "_shared_parallel"),
+        ):
+            call = getattr(self.dll, "ps_functions_batch_seeded" + suffix, None)
+            if call is not None:
+                call.argtypes = argtypes
+                call.restype = ct.c_int
+                self.seeded_batch_calls[parallel, shared] = call
         self.segment_call = getattr(self.dll, "ps_functions_segments", None)
+        self.seeded_segment_call = getattr(self.dll, "ps_functions_segments_seeded", None)
         self.segment_free = getattr(self.dll, "ps_functions_segments_free", None)
         if self.segment_call is not None and self.segment_free is not None:
             self.segment_call.argtypes = [
@@ -563,10 +576,13 @@ class _Library:
                 ct.POINTER(ct.c_void_p),
             ]
             self.segment_call.restype = ct.c_int
+            if self.seeded_segment_call is not None:
+                self.seeded_segment_call.argtypes = self.segment_call.argtypes
+                self.seeded_segment_call.restype = ct.c_int
             self.segment_free.argtypes = [ct.c_void_p]
             self.segment_free.restype = None
         else:
-            self.segment_call = None
+            self.segment_call = self.seeded_segment_call = None
         self.free = self.dll.ps_functions_free
         self.free.argtypes = [ct.c_void_p]
         self.free.restype = None
@@ -613,8 +629,9 @@ class _Library:
             if owner.value:
                 free(owner)
 
-    def _borrow(self, sig, rows, seed, chain, threads, *, batch=False, workers=1):
-        if self.segment_call is None:
+    def _borrow(self, sig, rows, seed, chain, threads, *, batch=False, workers=1, seeded=False):
+        call = self.seeded_segment_call if seeded else self.segment_call
+        if call is None:
             return None
         try:
             segments = _Segments(sig, rows)
@@ -622,7 +639,7 @@ class _Library:
             # Highly nested input can cost more in descriptors than copying.
             return None
         return self._request(
-            self.segment_call,
+            call,
             (
                 sig.index,
                 segments.frames,
@@ -665,12 +682,19 @@ class _Library:
         self._finish(reader)
         return result
 
-    def _batch_entry(self, rows, workers):
-        if workers > 1:
+    def _batch_entry(self, rows, workers, *, seeded=False):
+        if seeded:
+            plain = self.seeded_batch_calls.get((workers > 1, False))
+            shared = self.seeded_batch_calls.get((workers > 1, True))
+        elif workers > 1:
             plain, shared = self.parallel_batch_call, self.parallel_shared_batch_call
         else:
             plain, shared = self.batch_call, self.shared_batch_call
-        compact = shared is not None and isinstance(rows, _BatchRows) and bool(rows.shared)
+        compact = (
+            shared is not None
+            and isinstance(rows, _BatchRows)
+            and 0 < len(rows.shared) < len(rows.types)
+        )
         call = shared if compact else plain
         if call is None:
             raise _build.BuildError(
@@ -679,16 +703,34 @@ class _Library:
         return call, compact
 
     def evaluate_batch(
-        self, sig, rows, threads, *, secondary_result=None, workers=1, message_sink=None, copy=True
+        self,
+        sig,
+        rows,
+        threads,
+        *,
+        secondary_result=None,
+        workers=1,
+        message_sink=None,
+        copy=True,
+        seed=None,
+        chain=1,
     ):
+        seeded = seed is not None
+        if seeded != sig.rng:
+            raise ValueError("Standalone RNG batches require an explicit seed")
+        seed = 0 if seed is None else seed
         reader = (
-            None if copy else self._borrow(sig, rows, 0, 1, threads, batch=True, workers=workers)
+            None
+            if copy
+            else self._borrow(
+                sig, rows, seed, chain, threads, batch=True, workers=workers, seeded=seeded
+            )
         )
         if reader is None:
-            call, compact = self._batch_entry(rows, workers)
+            call, compact = self._batch_entry(rows, workers, seeded=seeded)
             payload = _batch_payload(sig, rows, compact=compact)
             reader = self._invoke(
-                call, sig, payload, 0, 1, workers if workers > 1 else threads, copy=copy
+                call, sig, payload, seed, chain, workers if workers > 1 else threads, copy=copy
             )
         if reader.count() != len(rows):
             raise RuntimeError("Invalid standalone function batch result count")
@@ -883,6 +925,8 @@ def _iter_batch_chunks(
     copy=True,
     messages=None,
     materialized=False,
+    seed=None,
+    chain=1,
 ):
     size = len(rows)
     if output_bytes is None and secondary_result is None:
@@ -895,7 +939,9 @@ def _iter_batch_chunks(
             )
 
     check_limit()
-    _, compact = library._batch_entry(rows, options.workers)
+    _, compact = library._batch_entry(
+        rows, options.workers, **({} if seed is None else {"seeded": True})
+    )
     base, per_row = _batch_input_sizes(sig, rows, compact)
     expected_shape = None
     start = 0
@@ -911,6 +957,7 @@ def _iter_batch_chunks(
                 secondary_result=secondary_result,
                 workers=options.workers,
                 message_sink=chunk_messages,
+                **({} if seed is None else {"seed": seed, "chain": chain + start}),
                 **({} if copy else {"copy": False}),
             )
         except RuntimeError as exc:
@@ -977,6 +1024,8 @@ def _execute_batch(
     validate=None,
     copy=True,
     stream=False,
+    seed=None,
+    chain=1,
 ):
     """Stream native chunks or fill final arrays in row order."""
 
@@ -993,6 +1042,8 @@ def _execute_batch(
             copy=copy,
             messages=messages,
             materialized=materialized,
+            seed=seed,
+            chain=chain,
         )
 
     if stream:
@@ -1265,6 +1316,25 @@ class StanFunction:
             raise RuntimeError("No standalone derivative compiler is attached to this callable")
         return self._gradient_compiler.hvp(sig, values, direction, wrt, threads, copy=copy)
 
+    def third_product(
+        self, *args, direction, second_direction=None, wrt=None, threads=1, copy=True
+    ):
+        """Return (value, gradient, D^3 f[direction, second_direction, :]).
+
+        The directions are fixed flat real vectors in selected argument order.
+        ``second_direction`` defaults to ``direction``. This evaluates one
+        forward-over-forward-over-reverse tape and performs two reverse sweeps;
+        neither a dense Hessian nor a third-order tensor is constructed.
+        Dot the returned vector with a third direction for a scalar derivative.
+        """
+        _check_copy(copy)
+        sig, values = self._resolve(args)
+        if self._gradient_compiler is None:
+            raise RuntimeError("No standalone derivative compiler is attached to this callable")
+        return self._gradient_compiler.third_product(
+            sig, values, direction, second_direction, wrt, threads, copy=copy
+        )
+
     def jvp(self, *args, direction, wrt=None, threads=1, copy=True):
         """Return (value, J @ direction) using a single forward-mode call.
 
@@ -1294,7 +1364,7 @@ class StanFunction:
             sig, values, cotangent, wrt, threads, "vjp", copy=copy
         )
 
-    def _batch_rows(self, args, broadcast):
+    def _batch_rows(self, args, broadcast, batch_size=None):
         if isinstance(broadcast, (int, np.integer)):
             broadcast = (broadcast,)
         shared = tuple(_integer(i, "broadcast index", 0, len(args) - 1) for i in broadcast)
@@ -1315,17 +1385,24 @@ class StanFunction:
         varying = [
             arrays[i] if arrays[i] is not None else a for i, a in enumerate(args) if i not in shared
         ]
+        if batch_size is not None:
+            batch_size = _integer(batch_size, "batch_size", 0, 2**32 - 1)
         if not varying:
-            raise ValueError("batch requires a leading batch axis on each non-broadcast argument")
-        try:
-            size = len(varying[0])
-            same = all(len(a) == size for a in varying)
-        except TypeError as exc:
-            raise ValueError(
-                "batch requires a leading batch axis on each non-broadcast argument"
-            ) from exc
-        if not same:
-            raise ValueError("batch axes must have the same length")
+            if batch_size is None:
+                raise ValueError("batch requires a leading batch axis or explicit batch_size")
+            size = batch_size
+        else:
+            try:
+                size = len(varying[0])
+                same = all(len(a) == size for a in varying)
+            except TypeError as exc:
+                raise ValueError(
+                    "batch requires a leading batch axis on each non-broadcast argument"
+                ) from exc
+            if not same or (batch_size is not None and size != batch_size):
+                raise ValueError(
+                    "batch axes must have the same length as each other and batch_size"
+                )
         matches, errors = [], []
         for sig in candidates:
             values, cost = [], 0
@@ -1376,8 +1453,8 @@ class StanFunction:
         if len(best) != 1:
             raise TypeError("Ambiguous Stan overload; use overload(*types)")
         sig, columns = best[0]
-        if sig.rng or sig.result.base == "void":
-            raise ValueError("batch requires a deterministic non-void Stan function")
+        if sig.result.base == "void":
+            raise ValueError("batch requires a non-void Stan function")
         return sig, _BatchRows(sig.arguments, columns, shared, size)
 
     def batch(
@@ -1386,6 +1463,7 @@ class StanFunction:
         method="value",
         wrt=None,
         direction=None,
+        second_direction=None,
         cotangent=None,
         broadcast=(),
         threads=1,
@@ -1395,12 +1473,23 @@ class StanFunction:
         result_shape=None,
         copy=True,
         stream=False,
+        seed=None,
+        chain=1,
+        batch_size=None,
     ):
-        """Evaluate a homogeneous deterministic batch in native chunks.
+        """Evaluate a homogeneous batch in native chunks.
 
-        Non-broadcast arguments have a common leading batch axis. Methods:
-        value, gradient, jacobian, hessian, hvp, jvp and vjp. Directions for
-        hvp/jvp have shape (N,) or (B,N); vjp cotangents (M,) or (B,M).
+        Non-broadcast arguments have a common leading batch axis; use explicit
+        ``batch_size`` when every argument is broadcast or there are no arguments.
+        RNG functions require ``method="value"`` and an explicit uint32 seed;
+        row i matches a single call with the same seed and ``chain + i``.
+        Chain IDs must fit uint32. RNG streams are independent of chunking and
+        worker scheduling within a compatible Stan build; non-RNG arithmetic
+        must also be deterministic for bitwise identical results. Methods:
+        value, gradient, jacobian, hessian, hvp, jvp, vjp and third_product.
+        Directions for hvp/jvp/third_product have shape (N,) or (B,N);
+        third_product accepts an optional second_direction (defaults to direction).
+        VJP cotangents have shape (M,) or (B,M).
         ``threads`` controls internal Stan parallelism on the serial path.
         ``batch_workers`` > 1 opts into parallel rows in one TBB arena and
         requires threads=1. ``chunk_bytes`` targets the combined encoded input
@@ -1417,11 +1506,22 @@ class StanFunction:
         _check_copy(copy)
         if not isinstance(stream, bool):
             raise TypeError("stream must be a boolean")
-        if method not in ("value", "gradient", "jacobian", "hessian", "hvp", "jvp", "vjp"):
+        if method not in (
+            "value",
+            "gradient",
+            "jacobian",
+            "hessian",
+            "hvp",
+            "jvp",
+            "vjp",
+            "third_product",
+        ):
             raise ValueError("Unknown standalone batch method")
-        if method not in {"hvp", "jvp"} and direction is not None:
-            raise ValueError("direction is only supported for hvp and jvp")
-        if method in {"hvp", "jvp"} and direction is None:
+        if method not in {"hvp", "jvp", "third_product"} and direction is not None:
+            raise ValueError("direction is only supported for hvp, jvp and third_product")
+        if method != "third_product" and second_direction is not None:
+            raise ValueError("second_direction is only supported for third_product")
+        if method in {"hvp", "jvp", "third_product"} and direction is None:
             raise ValueError(f"{method} requires direction")
         if method != "vjp" and cotangent is not None:
             raise ValueError("cotangent is only supported for vjp")
@@ -1431,7 +1531,18 @@ class StanFunction:
             raise ValueError("wrt is only supported for derivatives")
         threads = _integer(threads, "threads", 1, 2**31 - 1)
         options = _BatchOptions.validate(batch_workers, chunk_bytes, chunk_rows, threads)
-        sig, rows = self._batch_rows(args, broadcast)
+        sig, rows = self._batch_rows(args, broadcast, batch_size)
+        chain = _integer(chain, "chain", 1, 2**32 - 1)
+        if sig.rng:
+            if method != "value":
+                raise ValueError("Stan RNG functions do not support derivatives")
+            if seed is None:
+                raise ValueError("Stan RNG batches require an explicit seed")
+            seed = _integer(seed, "seed", 0, 2**32 - 1)
+            if len(rows) and len(rows) - 1 > 2**32 - 1 - chain:
+                raise ValueError("Standalone RNG chain range exceeds uint32")
+        elif seed is not None or chain != 1:
+            raise ValueError("seed and non-default chain are only supported for Stan RNG functions")
         if len(rows) and result_shape is not None:
             raise ValueError("result_shape is only supported for zero-row batches")
         if method == "value":
@@ -1439,7 +1550,15 @@ class StanFunction:
                 value = _empty_batch_result(sig.result, result_shape)[0]
                 return iter(()) if stream else _result_array(value, copy)
             return _execute_batch(
-                self._library, sig, rows, threads, options, copy=copy, stream=stream
+                self._library,
+                sig,
+                rows,
+                threads,
+                options,
+                copy=copy,
+                stream=stream,
+                seed=seed,
+                chain=chain,
             )
         if self._gradient_compiler is None:
             raise RuntimeError("No standalone derivative compiler is attached to this callable")
@@ -1454,6 +1573,7 @@ class StanFunction:
             result_shape=result_shape,
             copy=copy,
             stream=stream,
+            **({"second_direction": second_direction} if method == "third_product" else {}),
         )
 
     def iter_batch(self, *args, **kwargs):

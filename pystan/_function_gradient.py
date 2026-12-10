@@ -1,4 +1,4 @@
-"""Lazy first- and second-order AD for the pinned stanc standalone function ABI."""
+"""Lazy standalone automatic differentiation for the pinned stanc ABI."""
 
 from __future__ import annotations
 
@@ -375,21 +375,28 @@ def _gradient_dispatch(cpp, sig, active, *, jacobian=False, vjp=False):
     return "\n".join(lines) + "\n"
 
 
-def _hessian_dispatch(cpp, sig, active, *, hvp=False):
+def _hessian_dispatch(cpp, sig, active, *, hvp=False, third=False):
     target = _target(cpp, sig)
     lines, names = _decode_arguments(sig)
-    if hvp:
-        # Extra wire argument, not part of the Stan overload.
+    if hvp or third:
+        # Extra wire arguments, not part of the Stan overload.
         lines.insert(-1, "auto direction = Codec<Eigen::VectorXd>::read(args);")
+    if third:
+        lines.insert(-1, "auto second_direction = Codec<Eigen::VectorXd>::read(args);")
     lines.append("std::vector<double> flat;")
     for i in active:
         lines.append(f"MixedInput<{sig.arguments[i].cpp}, double>::append(arg{i}, flat);")
     lines.append("const size_t n = flat.size();")
-    if hvp:
+    if hvp or third:
+        label = "third product" if third else "HVP"
         lines += [
-            'require(size_t(direction.size()) == n, "Wrong standalone HVP direction length");',
-            'require(n <= (ps_state::max_bytes / 8 - 3) / 2, "Standalone HVP exceeds the 1 GiB ABI limit");',
+            f'require(size_t(direction.size()) == n, "Wrong standalone {label} direction length");',
+            f'require(n <= (ps_state::max_bytes / 8 - 3) / 2, "Standalone {label} exceeds the 1 GiB ABI limit");',
         ]
+        if third:
+            lines.append(
+                'require(size_t(second_direction.size()) == n, "Wrong standalone third product second direction length");'
+            )
     else:
         # Guard quadratic allocation for native callers as well as Python.
         lines += [
@@ -419,7 +426,28 @@ def _hessian_dispatch(cpp, sig, active, *, hvp=False):
         "return value;",
         "};",
     ]
-    if hvp:
+    if third:
+        lines += [
+            # The two forward layers encode independent fixed directions. The
+            # mixed epsilon coefficient is u^T H(x) v; reverse AD gives its
+            # gradient without constructing a Hessian or third-order tensor.
+            "out.u64(1 + 2 * n);",
+            "if (n == 0) { out.ieee(f(x)); return; }",
+            "using First = stan::math::fvar<stan::math::var>;",
+            "using Mixed = stan::math::fvar<First>;",
+            "Eigen::Matrix<Mixed, -1, 1> coordinates(n);",
+            "for (Eigen::Index i = 0; i < x.size(); ++i)",
+            "  coordinates(i) = Mixed(First(x(i), direction(i)), First(second_direction(i), 0.0));",
+            "auto value = f(coordinates);",
+            "out.ieee(value.val_.val_.val());",
+            "stan::math::set_zero_all_adjoints_nested();",
+            "stan::math::grad(value.val_.val_.vi_);",
+            "for (Eigen::Index i = 0; i < x.size(); ++i) out.ieee(coordinates(i).val_.val_.adj());",
+            "stan::math::set_zero_all_adjoints_nested();",
+            "stan::math::grad(value.d_.d_.vi_);",
+            "for (Eigen::Index i = 0; i < x.size(); ++i) out.ieee(coordinates(i).val_.val_.adj());",
+        ]
+    elif hvp:
         lines += [
             # A single fvar<var> evaluation supplies both the primal and the
             # directional derivative. Sweep each output on the same tape.
@@ -511,9 +539,11 @@ class GradientCompiler:
         key = (sig.index, active, method)
         with self._lock:
             if key not in self._libraries:
-                if method in {"hessian", "hvp"}:
+                if method in {"hessian", "hvp", "third_product"}:
                     helper = _HESSIAN_INPUT
-                    dispatch = _hessian_dispatch(self._cpp, sig, active, hvp=method == "hvp")
+                    dispatch = _hessian_dispatch(
+                        self._cpp, sig, active, hvp=method == "hvp", third=method == "third_product"
+                    )
                 elif method == "jvp":
                     helper = _HESSIAN_INPUT + _FORWARD_OUTPUT
                     dispatch = _jvp_dispatch(self._cpp, sig, active)
@@ -529,7 +559,9 @@ class GradientCompiler:
                     path = _build.build_model(
                         source,
                         self._root,
-                        derivatives="second" if method in {"hessian", "hvp", "jvp"} else "first",
+                        derivatives="second"
+                        if method in {"hessian", "hvp", "jvp", "third_product"}
+                        else "first",
                         _standalone_functions=True,
                         **self._options,
                     )
@@ -627,6 +659,32 @@ class GradientCompiler:
             raise RuntimeError("Invalid standalone function HVP result shape")
         return float(result[0]), result[1 : 1 + n], result[1 + n :]
 
+    def third_product(self, sig, values, direction, second_direction, wrt, threads, *, copy=True):
+        active = _active_arguments(sig, wrt, "third_product")
+        threads = _functions._integer(threads, "threads", 1, 2**31 - 1)
+        n = sum(_functions._coordinates(values[i], sig.arguments[i]) for i in active)
+        direction = self._direction(direction, n, "Third product direction")
+        second = (
+            direction
+            if second_direction is None
+            else self._direction(second_direction, n, "Third product second_direction")
+        )
+        if (1 + 2 * n) * 8 + 16 > _functions._ABI_LIMIT:
+            raise ValueError("Standalone third product exceeds the 1 GiB ABI limit")
+        wire = self._hvp_wire(sig)
+        wire = replace(wire, arguments=(*wire.arguments, wire.arguments[-1]))
+        result = self._library(sig, active, "third_product").evaluate(
+            wire,
+            [*values, direction, second],
+            0,
+            1,
+            threads,
+            **({} if copy else {"copy": False}),
+        )
+        if result.shape != (1 + 2 * n,):
+            raise RuntimeError("Invalid standalone function third product result shape")
+        return float(result[0]), result[1 : 1 + n], result[1 + n :]
+
     def product(self, sig, values, direction, wrt, threads, method, *, copy=True):
         active = _active_arguments(sig, wrt, method)
         threads = _functions._integer(threads, "threads", 1, 2**31 - 1)
@@ -668,6 +726,7 @@ class GradientCompiler:
         result_shape=None,
         copy=True,
         stream=False,
+        second_direction=None,
     ):
         active = _active_arguments(sig, wrt, method)
         b = len(rows)
@@ -697,7 +756,11 @@ class GradientCompiler:
                 )
         else:
             wire = replace(sig, index=0, result=_functions._type("std::vector<double>"))
-            words = 1 + n + (n * n if method == "hessian" else n if method == "hvp" else 0)
+            words = (
+                1
+                + n
+                + (n * n if method == "hessian" else n if method in {"hvp", "third_product"} else 0)
+            )
             output_bytes = (words + 1) * 8
         # Preserve the limit for materialized results, including the previous
         # dense Hessian preflight (before lazy compilation).
@@ -710,24 +773,35 @@ class GradientCompiler:
             )
         ):
             raise ValueError("Standalone derivative batch exceeds the 1 GiB ABI limit")
-        if method in {"hvp", "jvp", "vjp"}:
+        if method in {"hvp", "jvp", "vjp", "third_product"}:
             width = m if method == "vjp" else n
-            label = "VJP cotangent" if method == "vjp" else f"{method.upper()} direction"
-            directions = np.asarray(direction)
-            if directions.ndim == 1:
-                shared = self._direction(directions, width, label)
-                rows = rows.with_column(vector, shared, True)
-            elif (
-                directions.ndim == 2
-                and directions.shape[0] == b
-                and (width is None or directions.shape[1] == width)
-            ):
-                directions, _ = _functions._argument(directions, replace(vector, arrays=1))
-                rows = rows.with_column(vector, directions, False)
-            else:
+
+            def direction_column(arg, label):
+                directions = np.asarray(arg)
+                if directions.ndim == 1:
+                    return self._direction(directions, width, label), True
+                if (
+                    directions.ndim == 2
+                    and directions.shape[0] == b
+                    and (width is None or directions.shape[1] == width)
+                ):
+                    return _functions._argument(directions, replace(vector, arrays=1))[0], False
                 dim = "M" if width is None else str(width)
                 raise ValueError(f"{label} must have shape ({dim},) or ({b}, {dim})")
-            wire = replace(wire, arguments=(*sig.arguments, vector))
+
+            label = "VJP cotangent" if method == "vjp" else f"{method.upper()} direction"
+            column, shared = direction_column(direction, label)
+            rows = rows.with_column(vector, column, shared)
+            wire = replace(wire, arguments=(*wire.arguments, vector))
+            if method == "third_product":
+                if second_direction is None:
+                    second, shared_second = column, shared
+                else:
+                    second, shared_second = direction_column(
+                        second_direction, "Third product second_direction"
+                    )
+                rows = rows.with_column(vector, second, shared_second)
+                wire = replace(wire, arguments=(*wire.arguments, vector))
         if b == 0:
             if stream:
                 return iter(())

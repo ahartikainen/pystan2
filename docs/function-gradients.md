@@ -2,11 +2,13 @@
 
 Standalone deterministic functions can be differentiated without binding model
 data or running a sampler. Scalar `real` results support gradients, Jacobians,
-Hessians and Hessian-vector products (HVPs); real, complex and tuple results
-with differentiable coordinates support Jacobians, Jacobian-vector products
+Hessians, Hessian-vector products (HVPs) and contracted third derivatives;
+real, complex and tuple results with differentiable coordinates support
+Jacobians, Jacobian-vector products
 (JVPs) and vector-Jacobian products (VJPs). All these methods support
 real, complex and tuple arguments when the selected Stan operations support
-the necessary AD instantiations. Deterministic non-void calls can be batched.
+the necessary AD instantiations. Non-void calls can be batched, including
+seeded RNG functions (value-only).
 
 ```python
 import numpy as np
@@ -38,8 +40,9 @@ y, vj = functions.transform.vjp([2.0, 3.0], cotangent=[1.0, 2.0])
 ```
 
 Gradient, Jacobian and Hessian accept `(*args, wrt=None, threads=1)`;
-`hvp` and `jvp` additionally require the keyword `direction`; `vjp` requires
-`cotangent`. All accept the optional `copy=False` described below. Let `N` be the
+`hvp`, `jvp` and `third_product` additionally require the keyword `direction`;
+`third_product` accepts optional `second_direction` (defaults to `direction`);
+`vjp` requires `cotangent`. All accept the optional `copy=False` described below. Let `N` be the
 number of selected real input coordinates and `M` the number of differentiable
 real output coordinates (one for a real scalar; two for a complex scalar).
 
@@ -49,6 +52,7 @@ real output coordinates (one for a real scalar; two for a complex scalar).
 | `jacobian` | `(value, ndarray[M, N])` | real, complex, numeric containers, tuples with differentiable fields | reverse |
 | `hessian` | `(float, ndarray[N], ndarray[N, N])` | `real` | forward over reverse |
 | `hvp` | `(float, ndarray[N], ndarray[N])` | `real` | forward over reverse |
+| `third_product` | `(float, ndarray[N], ndarray[N])` | `real` | forward over forward over reverse |
 | `jvp` | `(value, ndarray[M])` | same as `jacobian` | forward |
 | `vjp` | `(value, ndarray[N])` | same as `jacobian` | reverse |
 
@@ -71,6 +75,19 @@ real output coordinates (one for a real scalar; two for a complex scalar).
   derivative outputs contain `N` entries. Tape storage depends on the
   Stan expression; the transport and derivative output scale linearly in `N`.
   Empty active containers return empty gradient and HVP arrays.
+- `third_product` computes the vector `T = grad_x(u.T @ H(x) @ v)` for
+  fixed real directions `u` and `v`, each of length `N`. Equivalently,
+  `T[i] = sum_jk d³f/(dx_i dx_j dx_k) * u[j] * v[k]`. It evaluates one
+  `fvar<fvar<var>>` tape and makes two reverse sweeps, for the gradient and
+  the mixed forward coefficient. No dense Hessian or third-order tensor
+  is constructed. Both returned derivative vectors have length `N`, including
+  zero for empty active inputs. AD tape memory depends on the expression.
+  A scalar third directional derivative along `u` is `T @ u` when `v = u`;
+  more generally `T @ w` contracts with a third fixed direction `w`.
+  This is the derivative with the directions held constant, not a derivative
+  of position-dependent direction vectors or a complete RMHMC metric API.
+  Some Stan functions lack this nested AD instantiation: unsupported operations
+  cause a native compilation error, not a finite-difference fallback.
 - `jvp` computes `J @ direction` in one forward-mode evaluation with
   `fvar<double>` inputs. `vjp` computes `J.T @ cotangent` by adding the seed
   to each output variable's adjoint and sweeping the nested tape once.
@@ -108,7 +125,7 @@ real output coordinates (one for a real scalar; two for a complex scalar).
 - Each overload/active-index/method combination is compiled lazily and cached.
   The value-only function library is unchanged. The derivative variants
   reuse the standalone C ABI, native thread arena and nested AD scope.
-  Hessians, HVPs and JVPs select the mixed-mode build configuration (JVPs
+  Hessians, HVPs, third products and JVPs select the mixed-mode build configuration (JVPs
   use only forward dual numbers); gradients, Jacobians and VJPs use the
   first-order configuration. Model plugins and their ABI
   are unaffected. Functions exposed from a model use the same frozen source
@@ -200,10 +217,13 @@ values, gradients, hv = functions.quadratic.batch(
 | `jacobian` | `(B, *value_shape)`, `(B, M, N)` |
 | `hessian` | `(B,)`, `(B, N)`, `(B, N, N)` |
 | `hvp` | `(B,)`, `(B, N)`, `(B, N)` |
+| `third_product` | `(B,)`, `(B, N)`, `(B, N)` |
 | `jvp` | `(B, *value_shape)`, `(B, M)` |
 | `vjp` | `(B, *value_shape)`, `(B, N)` |
 
-HVP and JVP directions can be shared `(N,)` or individual `(B, N)`.
+HVP, JVP and both third-product directions can be shared `(N,)` or individual
+`(B, N)`. Each direction is independently broadcast; omitted second direction
+uses the first.
 VJP cotangents can be shared `(M,)` or individual `(B, M)`. Overload
 resolution happens once; all rows must share the same argument structure and
 shapes. Numeric columns infer dtype from the whole column. Tuple columns are
@@ -211,8 +231,78 @@ lists/tuples of rows, e.g. `f.score.batch([(2., 3, [1., 2.]), (1., 4, [2., 3.])]
 A tuple result is stacked recursively fieldwise; an array-of-tuples result
 is a list of rows of nested lists/tuples, with matching structural shapes
 required across rows. Scalar numeric results are NumPy arrays of the usual
-Stan `real`/`int`/`complex` dtype. All-shared/no-argument calls, RNG and void
-functions remain unsupported. For RNG functions use ordinary seeded calls.
+Stan `real`/`int`/`complex` dtype. All-shared or no-argument calls require
+explicit `batch_size` (an integer from 0 to 2³²−1); if varying columns also
+exist, the declared size must match their common length. Void functions are
+not batched. All-shared inputs currently use repeated packed framing when
+`copy=True`; borrowed segmented transport can reuse their buffers directly.
+
+### Seeded RNG batches
+
+An `_rng` function requires `seed` and supports optional `chain` (default 1)
+in both `batch` and `iter_batch`. RNG methods support `method="value"` only.
+Each zero-based row `i` constructs the same pinned Stan RNG as a scalar call
+with `seed=seed, chain=chain+i`. Chunk offsets are applied before native
+execution, including the first actual row of a dynamically sized result.
+This deliberately uses separate streams per row rather than a single
+continuously advanced RNG state. The same seed/chain range and input values
+provide the same per-row RNG streams on the same compatible build regardless
+of worker count, chunk size, transport or materialization. Values also match
+when non-RNG arithmetic is deterministic under the chosen thread settings.
+No bitwise portability across
+Stan/Boost versions, compiler platforms or floating-point configurations is
+promised. To resume with a sliced input, use `chain=original_chain+start`;
+using the same seed and overlapping chain ranges repeats those streams.
+The entire nonempty chain range must fit unsigned 32-bit IDs (1 through
+2³²−1); zero rows consume no stream. Seeds are unsigned 32-bit (including 0).
+
+```python
+rng = pystan.compile_functions("""
+functions {
+  real sample_rng(real mu, real sigma) { return normal_rng(mu, sigma); }
+  real unit_rng() { return normal_rng(0, 1); }
+}
+""")
+x = np.arange(10.0)
+y = rng.sample_rng.batch(x, 1.0, broadcast=1, seed=42, chain=10, batch_workers=4, chunk_rows=3)
+np.testing.assert_array_equal(
+    y, [rng.sample_rng(a, 1.0, seed=42, chain=10 + i) for i, a in enumerate(x)]
+)
+z = rng.unit_rng.batch(batch_size=1000, seed=42, chain=100)
+```
+
+### Contracted third derivatives
+
+```python
+f = pystan.compile_functions("""
+functions {
+  real cubic(vector x) { return sum(x .* x .* x); }
+}
+""")
+x = np.array([2.0, 3.0])
+u = np.array([1.0, 2.0])
+v = np.array([3.0, 4.0])
+value, gradient, t = f.cubic.third_product(x, direction=u, second_direction=v)
+# value == 35, gradient == [12, 27], t == [18, 48]
+scalar_third = t @ u  # 114 = D^3 f[u,v,u]
+values, gradients, products = f.cubic.batch(
+    np.stack([x, x + 1]),
+    method="third_product",
+    direction=u,
+    second_direction=v,
+    batch_workers=2,
+)
+f.cubic.prepare("third_product")
+f.save("third-functions.zip")
+```
+
+The same `wrt`, streaming, chunk, worker, borrowed-buffer, empty-coordinate
+and bundle semantics apply as for HVPs.
+
+For paired warm-call measurements of seeded RNG batching and contracted
+third derivatives, run `python -m benchmarks.standalone_rng_third --repeats 5`.
+The benchmark checks exact RNG equivalence and analytical derivative
+references before reporting median timings.
 
 ### Empty inputs and zero-row batches
 
@@ -299,8 +389,8 @@ y, vj = functions.transform.batch(
 - Every row has a fresh nested reverse-AD scope and independent result/message
   buffers. The C ABI still serializes separate calls into a library (ctypes
   releases the GIL). Parallel workers join before ordered merge. Functions
-  must be deterministic and suitable for concurrent evaluation; RNG and void
-  batching remain unsupported. Independent calls to different libraries may
+  must be suitable for concurrent evaluation; seeded RNG batches initialize
+  an independent row stream (void batching is unsupported). Independent calls to different libraries may
   run concurrently, so the arena budget is not a process-wide thread limit.
 - Successful values, derivatives and buffered Stan `print` messages retain
   input row order. A failure reports the global zero-based row index, even
@@ -316,7 +406,8 @@ y, vj = functions.transform.batch(
   uses the first actual row once to determine its wire size and shape; no
   extra/dummy evaluation occurs. Remaining chunks use that estimate and must
   have equal result shapes, or the batch raises an error.
-- Shared arguments and shared derivative seeds are encoded once per chunk;
+- With mixed varying/shared arguments, shared arguments and shared derivative
+  seeds are encoded once per chunk;
   numerical columns are sliced as views. Native code reconstructs shared
   input per row, with scratch storage per worker on the parallel path.
   Numeric outputs are stacked once per chunk and copied into the final
@@ -395,7 +486,7 @@ writable = g.copy()
 ## Streaming batch results
 
 `iter_batch(*args, **kwargs)` accepts the same options as `batch`, including
-all seven methods, broadcast, derivative directions, thread/chunk options,
+all eight methods, broadcast, derivative directions, seed/chain and thread/chunk options,
 empty-result shape declarations and `copy=False`. It lazily yields
 `FunctionBatchChunk(start, stop, result)` in original order. `start` and `stop`
 are half-open global row indices, and `result` has the same structure as
@@ -430,8 +521,8 @@ chunks. Stop early or call the iterator's `close()` to avoid future native
 calls. The iterator retains normalized input columns, not a stream of input
 rows; keep their storage valid and unmodified for the whole iteration. The
 caller controls how many yielded chunks to retain. Chunk budgets estimate
-encoded sizes and are not hard process-memory limits. No RNG batches or
-third-order derivatives are added by these extensions.
+encoded sizes and are not hard process-memory limits. RNG streams and
+third-product directions retain their global row semantics across chunks.
 
 
 ## Validation
@@ -439,8 +530,8 @@ third-order derivatives are added by these extensions.
 The native tests require the pinned Stan 2.40.0 / Math 5.4.0 tree.
 
 ```sh
-python -m pytest -q tests/test_functions.py tests/test_function_gradient.py tests/test_function_jacobian_hessian.py tests/test_function_hvp_batch.py tests/test_function_structured.py tests/test_function_empty.py tests/test_function_products_parallel.py tests/test_function_streaming.py -m 'not native'
-PYSTAN_RUN_NATIVE=1 python -m pytest -v tests/test_functions.py tests/test_function_gradient.py tests/test_function_jacobian_hessian.py tests/test_function_hvp_batch.py tests/test_function_structured.py tests/test_function_empty.py tests/test_function_products_parallel.py tests/test_function_streaming.py -m native
+python -m pytest -q tests/test_functions.py tests/test_function_gradient.py tests/test_function_jacobian_hessian.py tests/test_function_hvp_batch.py tests/test_function_structured.py tests/test_function_empty.py tests/test_function_products_parallel.py tests/test_function_streaming.py tests/test_function_rng_third.py -m 'not native'
+PYSTAN_RUN_NATIVE=1 python -m pytest -v tests/test_functions.py tests/test_function_gradient.py tests/test_function_jacobian_hessian.py tests/test_function_hvp_batch.py tests/test_function_structured.py tests/test_function_empty.py tests/test_function_products_parallel.py tests/test_function_streaming.py tests/test_function_rng_third.py -m native
 ```
 
 The native tests compare analytical scalar and container derivatives, selected

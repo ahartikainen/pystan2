@@ -219,7 +219,7 @@ extern "C" PS_FUNCTION_EXPORT int ps_functions_call(uint32_t index, const uint8_
 
 // Additive ABI-1 entry point. Each frame has its own decoder and AD scope;
 // errors discard the whole response, with the failing row identified.
-static int ps_functions_batch_impl(bool shared_layout, bool parallel_rows, uint32_t index, const uint8_t* input,
+static int ps_functions_batch_impl(bool shared_layout, bool parallel_rows, bool seeded, uint32_t index, const uint8_t* input,
     size_t input_size, uint32_t seed, uint32_t chain, int32_t threads, uint8_t** result,
     size_t* result_size, char* error, size_t error_size) noexcept {
   if (result) *result = nullptr;
@@ -231,6 +231,7 @@ static int ps_functions_batch_impl(bool shared_layout, bool parallel_rows, uint3
     ps_state::Decoder batch(input, input_size);
     const size_t count = batch.count(batch.remaining / 8);
     require(count > 0, "Invalid standalone batch count");
+    require(!seeded || count - 1 <= UINT32_MAX - chain, "Standalone RNG chain range exceeds uint32");
     struct Frame { const uint8_t* data = nullptr; size_t size = 0; };
     auto frame = [&]() {
       const size_t size = batch.count(batch.remaining);
@@ -332,8 +333,8 @@ static int ps_functions_batch_impl(bool shared_layout, bool parallel_rows, uint3
                 Encoder output;
                 std::ostringstream stream;
                 stan::math::nested_rev_autodiff nested;
-                // The Python API only permits deterministic functions here.
-                auto rng = stan::services::util::create_rng(seed, chain);
+                // Each seeded row owns its stream, independent of scheduling.
+                auto rng = stan::services::util::create_rng(seed, seeded ? chain + static_cast<uint32_t>(row) : chain);
                 dispatch(index, args, rng, stream, output);
                 args.done();
                 auto text = stream.str();
@@ -392,7 +393,10 @@ static int ps_functions_batch_impl(bool shared_layout, bool parallel_rows, uint3
           }
           Decoder args(row_frame.data, row_frame.size);
           stan::math::nested_rev_autodiff nested;
-          dispatch(index, args, rng, messages, response);
+          if (seeded) {
+            auto row_rng = stan::services::util::create_rng(seed, chain + static_cast<uint32_t>(row));
+            dispatch(index, args, row_rng, messages, response);
+          } else dispatch(index, args, rng, messages, response);
           args.done();
         } catch (const std::exception& e) {
           throw std::runtime_error("Standalone batch row " + std::to_string(row) + ": " + e.what());
@@ -422,14 +426,14 @@ static int ps_functions_batch_impl(bool shared_layout, bool parallel_rows, uint3
 extern "C" PS_FUNCTION_EXPORT int ps_functions_batch(uint32_t index, const uint8_t* input,
     size_t input_size, uint32_t seed, uint32_t chain, int32_t threads, uint8_t** result,
     size_t* result_size, char* error, size_t error_size) noexcept {
-  return ps_functions_batch_impl(false, false, index, input, input_size, seed, chain, threads,
+  return ps_functions_batch_impl(false, false, false, index, input, input_size, seed, chain, threads,
                                  result, result_size, error, error_size);
 }
 // Additive ABI-1 compact layout: shared argument frames are stored once.
 extern "C" PS_FUNCTION_EXPORT int ps_functions_batch_shared(uint32_t index, const uint8_t* input,
     size_t input_size, uint32_t seed, uint32_t chain, int32_t threads, uint8_t** result,
     size_t* result_size, char* error, size_t error_size) noexcept {
-  return ps_functions_batch_impl(true, false, index, input, input_size, seed, chain, threads,
+  return ps_functions_batch_impl(true, false, false, index, input, input_size, seed, chain, threads,
                                  result, result_size, error, error_size);
 }
 
@@ -438,20 +442,47 @@ extern "C" PS_FUNCTION_EXPORT int ps_functions_batch_shared(uint32_t index, cons
 extern "C" PS_FUNCTION_EXPORT int ps_functions_batch_parallel(uint32_t index, const uint8_t* input,
     size_t input_size, uint32_t seed, uint32_t chain, int32_t workers, uint8_t** result,
     size_t* result_size, char* error, size_t error_size) noexcept {
-  return ps_functions_batch_impl(false, true, index, input, input_size, seed, chain, workers,
+  return ps_functions_batch_impl(false, true, false, index, input, input_size, seed, chain, workers,
                                  result, result_size, error, error_size);
 }
 extern "C" PS_FUNCTION_EXPORT int ps_functions_batch_shared_parallel(uint32_t index, const uint8_t* input,
     size_t input_size, uint32_t seed, uint32_t chain, int32_t workers, uint8_t** result,
     size_t* result_size, char* error, size_t error_size) noexcept {
-  return ps_functions_batch_impl(true, true, index, input, input_size, seed, chain, workers,
+  return ps_functions_batch_impl(true, true, false, index, input, input_size, seed, chain, workers,
+                                 result, result_size, error, error_size);
+}
+
+// Seeded entry points retain the legacy deterministic batch ABI. The caller
+// supplies the first row's chain ID; all subsequent IDs are consecutive.
+extern "C" PS_FUNCTION_EXPORT int ps_functions_batch_seeded(uint32_t index,
+    const uint8_t* input, size_t input_size, uint32_t seed, uint32_t chain, int32_t threads,
+    uint8_t** result, size_t* result_size, char* error, size_t error_size) noexcept {
+  return ps_functions_batch_impl(false, false, true, index, input, input_size, seed, chain, threads,
+                                 result, result_size, error, error_size);
+}
+extern "C" PS_FUNCTION_EXPORT int ps_functions_batch_seeded_shared(uint32_t index,
+    const uint8_t* input, size_t input_size, uint32_t seed, uint32_t chain, int32_t threads,
+    uint8_t** result, size_t* result_size, char* error, size_t error_size) noexcept {
+  return ps_functions_batch_impl(true, false, true, index, input, input_size, seed, chain, threads,
+                                 result, result_size, error, error_size);
+}
+extern "C" PS_FUNCTION_EXPORT int ps_functions_batch_seeded_parallel(uint32_t index,
+    const uint8_t* input, size_t input_size, uint32_t seed, uint32_t chain, int32_t threads,
+    uint8_t** result, size_t* result_size, char* error, size_t error_size) noexcept {
+  return ps_functions_batch_impl(false, true, true, index, input, input_size, seed, chain, threads,
+                                 result, result_size, error, error_size);
+}
+extern "C" PS_FUNCTION_EXPORT int ps_functions_batch_seeded_shared_parallel(uint32_t index,
+    const uint8_t* input, size_t input_size, uint32_t seed, uint32_t chain, int32_t threads,
+    uint8_t** result, size_t* result_size, char* error, size_t error_size) noexcept {
+  return ps_functions_batch_impl(true, true, true, index, input, input_size, seed, chain, threads,
                                  result, result_size, error, error_size);
 }
 
 // Additive ABI-1 input path. Row offsets index borrowed immutable segments;
 // the Python caller keeps all backing arrays alive until this call returns.
 // Output uses the same wire format; a separate opaque owner retains the encoder allocation.
-extern "C" PS_FUNCTION_EXPORT int ps_functions_segments(uint32_t index,
+static int ps_functions_segments_impl(bool seeded, uint32_t index,
     const ps_functions::Segment* segments, size_t segment_count,
     const size_t* offsets, size_t rows, int32_t batch, int32_t parallel,
     uint32_t seed, uint32_t chain, int32_t threads, uint8_t** result,
@@ -467,6 +498,8 @@ extern "C" PS_FUNCTION_EXPORT int ps_functions_segments(uint32_t index,
     require(rows > 0 && rows <= 65536 && (batch || rows == 1) &&
             (!parallel || (batch && threads <= 256)) && segment_count <= 1048576 &&
             (segments || segment_count == 0), "Invalid standalone segmented batch size");
+    require(!seeded || (batch && rows - 1 <= UINT32_MAX - chain),
+            "Standalone RNG chain range exceeds uint32");
     require(offsets[0] == 0 && offsets[rows] == segment_count,
             "Invalid standalone segment offsets");
     for (size_t row = 0; row < rows; ++row)
@@ -501,7 +534,7 @@ extern "C" PS_FUNCTION_EXPORT int ps_functions_segments(uint32_t index,
               try {
                 Encoder out;
                 std::ostringstream text;
-                auto rng = stan::services::util::create_rng(seed, chain);
+                auto rng = stan::services::util::create_rng(seed, seeded ? chain + static_cast<uint32_t>(row) : chain);
                 evaluate(row, out, text, rng);
                 auto str = text.str();
                 {
@@ -536,7 +569,12 @@ extern "C" PS_FUNCTION_EXPORT int ps_functions_segments(uint32_t index,
       stan::math::ChainableStack stack;
       auto rng = stan::services::util::create_rng(seed, chain);
       for (size_t row = 0; row < rows; ++row) {
-        try { evaluate(row, response, messages, rng); }
+        try {
+          if (seeded) {
+            auto row_rng = stan::services::util::create_rng(seed, chain + static_cast<uint32_t>(row));
+            evaluate(row, response, messages, row_rng);
+          } else evaluate(row, response, messages, rng);
+        }
         catch (const std::exception& e) {
           if (!batch) throw;
           throw std::runtime_error("Standalone batch row " + std::to_string(row) + ": " + e.what());
@@ -561,6 +599,22 @@ extern "C" PS_FUNCTION_EXPORT int ps_functions_segments(uint32_t index,
     ps_functions::error(error, error_size, e.what());
   } catch (...) { ps_functions::error(error, error_size, "Unknown standalone segmented exception"); }
   return 1;
+}
+extern "C" PS_FUNCTION_EXPORT int ps_functions_segments(uint32_t index,
+    const ps_functions::Segment* segments, size_t segment_count,
+    const size_t* offsets, size_t rows, int32_t batch, int32_t parallel,
+    uint32_t seed, uint32_t chain, int32_t threads, uint8_t** result,
+    size_t* result_size, char* error, size_t error_size, void** owner) noexcept {
+  return ps_functions_segments_impl(false, index, segments, segment_count, offsets, rows,
+      batch, parallel, seed, chain, threads, result, result_size, error, error_size, owner);
+}
+extern "C" PS_FUNCTION_EXPORT int ps_functions_segments_seeded(uint32_t index,
+    const ps_functions::Segment* segments, size_t segment_count,
+    const size_t* offsets, size_t rows, int32_t batch, int32_t parallel,
+    uint32_t seed, uint32_t chain, int32_t threads, uint8_t** result,
+    size_t* result_size, char* error, size_t error_size, void** owner) noexcept {
+  return ps_functions_segments_impl(true, index, segments, segment_count, offsets, rows,
+      batch, parallel, seed, chain, threads, result, result_size, error, error_size, owner);
 }
 extern "C" PS_FUNCTION_EXPORT void ps_functions_segments_free(void* owner) noexcept {
   delete static_cast<std::vector<uint8_t>*>(owner);
