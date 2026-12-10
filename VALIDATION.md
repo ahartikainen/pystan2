@@ -1367,3 +1367,71 @@ The non-native run preceded the two test/benchmark setup corrections; no
 production inference code changed. Cross-platform validation, a graphical
 Jupyter frontend check, and the separate minimum/legacy dependency matrix
 remain outside this local result.
+
+### Stage 9.5 - large-dimensional memory stress testing
+
+Base revision `edc3e61`. The new `benchmarks.memory_stress` harness compares
+ordinary Stan, explicitly resumed NUTS and selected durable journal cases
+in separate fresh worker processes. It prepares the native model/services
+before timing, records whole-process OS peak RSS and sampled per-phase RSS
+(including Linux anonymous and file-backed pages), and hashes numerical
+output and final native state. Each substep case restores an actual partial
+trajectory; the two adaptive cases restore during both warmup and sampling.
+The report includes the benchmark source SHA-256, model source SHA-256,
+compiler/build information and sampling settings. No inference code or
+checkpoint format changed.
+
+Local Linux x86-64, Python 3.13.5, Clang 17 `-O2`, Stan 2.40.0 / Math 5.4.0,
+4 GiB cgroup memory limit, four-CPU quota, single-threaded BLAS, 20 ms RSS
+sampling, 2304 MiB sampled worker ceiling:
+
+- Large profile: **41/41 isolated workers, 18 configurations**, 21 exact
+  non-baseline draw/state identity comparisons, 18 partial-state restores.
+  The 16 trajectory cases include up to 16,384 parameters/four chains,
+  depth 10, all three metrics, and diagonal/dense warmup. A selected durable
+  4,096-parameter, two-chain case commits partial trees and completed draws
+  with rolling retention. All equivalence checks passed; no OOM events.
+- Four diagonal chains, depth 6, two draws/chain: ordinary/resumable peak
+  process RSS in MiB was 45.3/50.3 at 1,024 parameters, 62.3/87.1 at 4,096,
+  and 132.0/219.7 at 16,384. At 4,096 parameters and 64 draws/chain,
+  256 transitions (16,128 leapfrogs) reproduced the baseline with peak
+  73.7/96.9 MiB RSS, and a 6.254 MiB maximum observed partial payload.
+- Two diagonal chains, 4,096 parameters: actual depths 4/8/10 (15/255/1023
+  leaves per trajectory) produced observed maximum partial codec sizes of
+  2.127/3.127/5.128 MiB. These are sampled at the returned boundaries,
+  not mathematical bounds; the shallow case uses a smaller block budget.
+- Two dense chains, depth 4: at 256/1,024/2,048 parameters, completed native
+  payload sizes were 2.005/32.016/128.032 MiB and observed maximum partial
+  payload sizes 2.127/32.502/129.002 MiB. Resumable whole-process peak RSS
+  was 55.8/308.8/602.0 MiB. The ordinary 2,048-parameter run reached
+  602.8 MiB. Dense metric validation/storage dominates this workload.
+- Output stress: 16 parameters, 8,192 generated values, four chains, depth
+  1, output blocks of 32 draws/chain. Increasing the number of draws/chain
+  from 128 to 1,024 increases the output from 32.090 to 256.719 MiB;
+  journal-writing peak process RSS was 78.7 and 80.3 MiB. The largest
+  output's in-memory and memory-mapped assemblies in separate workers
+  matched ordinary Stan and the actual mapped-file backing was verified.
+  Sampled anonymous RSS growth during assembly was 275.55 versus
+  18.89 MiB (93.1% lower); total peak RSS remained about 320 MiB in both,
+  since mapped pages were resident. This is not a hard RAM cap.
+- The first smoke run incorrectly required the result ndarray itself to
+  be a `memmap` instance. PyStan's array is a view of the mapping. The
+  benchmark now checks the base allocation chain and file path; all smoke
+  and large runs subsequently passed without changing production code.
+
+The stress harness's process timeout and sampled RSS guard are not hard
+resource limits. Sampling can miss transient peaks, and OS high-water and
+sampled RSS counters can differ slightly. These Gaussian workloads are
+not representative of all Stan model/autodiff memory costs, do not prove
+asymptotic bounds or absence of leaks, and do not establish safe maximum
+parameter counts. Large-dimensional ADVI/optimizer/Pathfinder memory
+profiles and non-Linux measurements remain outside this benchmark's scope.
+
+Full local regression after the implementation (including the independently
+compiled CmdStan 2.40.0 and optional dependencies): **506 non-native passed,
+2 intentional skips** (67.12 s); **260 native passed** (40.60 s). The eight
+new tests exercise ndarray mapping detection, invalid/missing identity
+handling, the actual worker RSS/timeout guards and a real-Stan isolated
+smoke profile with warmup, partial restoration, durable commits and both
+assembly backings. Ruff 0.17.6 lint/format checks passed. There were no
+production numerical or ABI changes.

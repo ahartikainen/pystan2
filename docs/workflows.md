@@ -1712,3 +1712,61 @@ and all committed draws; retention removes old native states only.
 interpret a small correlated Gaussian benchmark as a universal performance
 result. Model cost, depth, chain imbalance, parameter dimension, metric,
 filesystem, generated quantities and recording frequency all affect overhead.
+
+### Large-dimensional memory stress testing
+
+The performance workflow also offers a `memory-stress` comparison, with a
+selectable `memory_profile` input. Its standard profile runs in a separate process for each variant, to avoid
+attributing an earlier variant's allocator high-water mark to a later one.
+A larger opt-in profile covers up to 16,384 parameters with four diagonal
+metric chains, depth-10 NUTS, two 2,048-parameter dense metric chains,
+adaptive warmup and a 64-draw-per-chain repeated-substep workload with a restore.
+The model is an independent Gaussian with scalar input dimensions, so input
+data does not introduce a separate quadratic covariance matrix.
+
+```bash
+python -m pip install psutil
+python -m benchmarks.memory_stress --profile large --rss-limit-mib 2304 --output memory-stress.json
+```
+
+The `smoke`, `standard` and `large` profiles use fixed reproducible cases.
+The model and native services are prepared before the isolated workers run.
+Each substep worker observes serialized payload sizes at block boundaries
+and restores an actual unfinished trajectory before continuing. A selected
+case also uses durable partial journal commits. A separate pair of output
+workloads keeps model dimension small while increasing generated quantities
+and saved draws. The same journal is assembled in two fresh workers, once
+with an ordinary in-memory result and once with a `.npy` memory-mapped
+result. Both must match the independent ordinary Stan draws and completed
+native-state checksum, and the mapped array's actual backing file is checked.
+
+The report distinguishes:
+
+- Whole-worker operating-system peak RSS (including startup, native code and
+  Python state inspection), and sampled per-phase RSS start/end/peak/growth.
+- Linux anonymous versus file-backed RSS, where available. A memory map can
+  have high RSS while its pages are resident; a lower anonymous allocation
+  is the useful distinction. RSS alone does not measure disk-backed savings.
+- Raw completed and maximum observed partial codec sizes, not an upper bound
+  on in-flight stack memory. The sample interval and leapfrog block size can
+  miss short-lived peaks and larger intermediate payloads.
+- Actual depth and leapfrog counts, digests, restoration count, journal disk
+  use, and per-phase timings. Compilation is excluded from timed phases.
+
+`--block-size` sets the requested leapfrog budget; for shallow trees the probe
+reduces it to expose unfinished frames. `--draw-block` sets the journal output
+block size. `--rss-interval` controls sampling, `--timeout` is a per-worker
+wall-clock guard, and `--rss-limit-mib` is a best-effort sampled worker RSS
+ceiling (0 disables it). These guards are not OS resource limits and cannot
+prevent every instantaneous allocation or account for all child processes.
+The JSON report is updated as workers finish, including failure diagnostics,
+and the command fails if a worker fails or a required identity differs.
+Temporary checkpoints, mapped arrays and journals are removed after the case.
+No fixed RSS or timing threshold is imposed on the ordinary CI smoke test.
+
+The large profile is intended for a machine with several GiB of RAM and
+adequate temporary disk space. Dense metric storage and repeated validation
+remain quadratic (factorizations can be cubic); do not infer a maximum safe
+model dimension or a production performance guarantee from this Gaussian
+benchmark. ADVI/optimizer/Pathfinder memory scaling and cross-platform peak
+memory measurements require separate experiments.
