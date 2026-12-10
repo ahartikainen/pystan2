@@ -105,6 +105,7 @@ class CheckpointNotebookInference:
         leapfrog_block_size=None,
         evaluation_block_size=None,
         checkpoint_interval=None,
+        native_batch=True,
         on_progress=None,
         auto_result=True,
         result_options=None,
@@ -136,6 +137,9 @@ class CheckpointNotebookInference:
                 raise ValueError("Choose trace_steps or native_trace_limit, not both")
         if on_progress is not None and not callable(on_progress):
             raise TypeError("on_progress must be callable or None")
+        if type(native_batch) is not bool:
+            raise TypeError("native_batch must be a bool")
+        self._native_batch = native_batch
         self._on_progress = on_progress
         self._checkpoint_interval = (
             None
@@ -392,6 +396,7 @@ class CheckpointNotebookInference:
                 if self.leapfrog_field.value or self.evaluation_block_field.value
                 else None
             ),
+            native_batch=self._native_batch,
             on_progress=self._on_progress,
         )
         self._active_phase = phase

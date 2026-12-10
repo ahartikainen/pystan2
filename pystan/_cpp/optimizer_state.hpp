@@ -251,6 +251,7 @@ class Optimizer final : public AlgorithmState,
   }
   bool in_flight() const noexcept { return flight_.has_value(); }
   size_t attempts() const noexcept { return flight_ ? flight_->attempts : 0; }
+  size_t evaluation_count() const { return this->_func.fevals(); }
   void evaluate(size_t count) override {
     require_valid();
     if (!count || this->_itNum == (std::numeric_limits<size_t>::max)()-1)
@@ -275,6 +276,12 @@ class Optimizer final : public AlgorithmState,
       if (!this->_xk.allFinite() || !this->_gk.allFinite() || !std::isfinite(this->_fk))
         throw std::runtime_error("Nonfinite explicit optimizer state");
     } catch (...) { poisoned_=true; throw; }
+  }
+  ps_cursor_info cursor() const override {
+    require_valid();
+    uint32_t flags = PS_CURSOR_EVALUATION;
+    if (flight_) flags |= PS_CURSOR_IN_FLIGHT;
+    return {this->_itNum, attempts(), 0, 0, flags, code_};
   }
   std::vector<double> details() const override {
     require_valid();

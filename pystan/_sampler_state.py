@@ -663,7 +663,7 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
         """Internal journal access to all scalar warmup columns."""
         with self._lock:
             self._require_open()
-            iteration, _, _, _, _, _ = self._native.inspect()
+            iteration = self._iteration()
             total = self._metadata_value["settings"]["warmup"]
             remaining = total - iteration
             if remaining <= 0:
@@ -686,7 +686,7 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
         n = _int(n, "n", 1)
         with self._lock:
             self._require_open()
-            if self._native.inspect()[0] < self._metadata_value["settings"]["warmup"]:
+            if self._iteration() < self._metadata_value["settings"]["warmup"]:
                 raise ValueError("Complete adaptive warmup before drawing posterior samples")
             return self._draw_block(n, phase=0, coords=coords, dims=dims, draws_path=draws_path)
 
@@ -705,7 +705,7 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
         n = _int(n, "n", 1)
         with self._lock:
             self._require_open()
-            if self.state.warmup_remaining:
+            if self._iteration() < self._metadata_value["settings"]["warmup"]:
                 raise ValueError("Complete adaptive warmup before drawing posterior samples")
             return self._draw_block(
                 n,
@@ -729,7 +729,7 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
 
         if trace_limit is not None and not self._native.supports_trace(True):
             raise RuntimeError("Model binary lacks explicit sampler tracing; rebuild it")
-        before = self._native.inspect()[0]
+        before = self._iteration()
         layout = self._layout()
         raw, marker = allocate_draws((n, 1, len(layout.columns)), draws_path)
         try:

@@ -209,6 +209,12 @@ template<bool Jacobian> class NewtonState final : public AlgorithmState {
       scope.finish();
     } catch (...) { poisoned_=true; throw; }
   }
+  ps_cursor_info cursor() const override {
+    require_valid();
+    uint32_t flags = PS_CURSOR_EVALUATION;
+    if (flight_) flags |= PS_CURSOR_IN_FLIGHT;
+    return {iteration_, flight_ ? flight_->attempts : 0, 0, 0, flags, code_};
+  }
   std::vector<double> details() const override {
     require_valid();
     return {flight_?static_cast<double>(flight_->attempts):0.0,

@@ -7,6 +7,7 @@ from ._checkpoint_notebook import CheckpointNotebookInference
 from ._checkpoint_progress import CheckpointEvent, CheckpointTrace
 from ._checkpoint_retention import CheckpointRetention, CheckpointStorage
 from ._checkpoint_run import CheckpointRun, RunStatus
+from ._continuation import ContinuationCursor
 from ._csv import load_csv
 from ._evaluation_trace import EvaluationKind, EvaluationTrace
 from ._external import ExternalFunction
@@ -59,6 +60,7 @@ __all__ = [
     "InferenceRuns",
     "InferenceSession",
     "CheckpointRun",
+    "ContinuationCursor",
     "CheckpointRetention",
     "CheckpointStorage",
     "CheckpointNotebookInference",

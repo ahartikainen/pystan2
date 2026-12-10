@@ -666,6 +666,75 @@ extern "C" int ps_state_evaluate_steps(void* ptr, size_t n, ps_history_fn sink, 
   catch (...) { message(err, cap, "Unknown native Monte Carlo step error"); }
   return -1;
 }
+extern "C" int ps_state_cursor(void* ptr, ps_cursor_info* info, char* err, size_t cap) noexcept {
+  try {
+    if (!ptr || !info) throw std::invalid_argument("Invalid continuation cursor request");
+    *info = static_cast<ps::AlgorithmState*>(ptr)->cursor();
+    return 0;
+  } catch (const std::exception& e) { message(err, cap, e.what()); }
+  catch (...) { message(err, cap, "Unknown native cursor error"); }
+  return -1;
+}
+extern "C" int ps_state_batch(void* ptr, int32_t mode, size_t n, double interval,
+    ps_cancel_fn stop, void* stop_arg, ps_history_fn sink, void* arg,
+    uint64_t* blocks, char* err, size_t cap) noexcept {
+  try {
+    if (!ptr || !blocks || !n || n > static_cast<size_t>((std::numeric_limits<int>::max)()) ||
+        mode < 0 || mode > 2 || !std::isfinite(interval) || interval < 0)
+      throw std::invalid_argument("Invalid native continuation batch request");
+    *blocks = 0;
+    auto& state = *static_cast<ps::AlgorithmState*>(ptr);
+    auto cursor = state.cursor();
+    if (mode == 1) {
+      if (!(cursor.flags & PS_CURSOR_EVALUATION) || cursor.code)
+        throw std::invalid_argument("Evaluation batch requires an active evaluation session");
+    } else {
+      if (!(cursor.flags & PS_CURSOR_SAMPLER))
+        throw std::invalid_argument("Sampler batch requires a sampler session");
+      if (mode == 0) {
+        if ((cursor.flags & PS_CURSOR_PENDING) && (cursor.flags & PS_CURSOR_SEARCH))
+          throw std::invalid_argument("Complete the pending step-size search first");
+        if (cursor.flags & PS_CURSOR_READY) return 0;
+      } else {
+        if (!(cursor.flags & PS_CURSOR_DEFERRED) || !(cursor.flags & PS_CURSOR_ADAPTING) ||
+            !(cursor.flags & (PS_CURSOR_SEARCH | PS_CURSOR_READY)))
+          throw std::invalid_argument("No deferred step-size search or ready warmup trajectory");
+        if ((cursor.flags & PS_CURSOR_PENDING) && !(cursor.flags & PS_CURSOR_SEARCH)) return 0;
+      }
+    }
+    const auto iteration = cursor.iteration;
+    const auto started = Clock::now();
+    tbb::task_arena arena(1);
+    arena.execute([&]() {
+      stan::math::ChainableStack stack;
+      // Each chunk uses a fresh trace context, exactly as the individual ABI
+      // calls do; the caller owns one bounded sink across the whole batch.
+      do {
+        ps_state_trace::Scope scope(sink, arg);
+        if (mode == 0) state.step(n);
+        else state.evaluate(n);
+        scope.finish();
+        ++*blocks;
+        auto next = state.cursor();
+        if (mode != 1 && next.iteration != iteration)
+          throw std::runtime_error("Native sampler batch published a draw");
+        if (mode == 0 && (next.attempts <= cursor.attempts || next.attempts-cursor.attempts > n ||
+            (next.attempts-cursor.attempts != n && !(next.flags & PS_CURSOR_READY))))
+          throw std::runtime_error("Incomplete native leapfrog batch");
+        cursor = next;
+        if ((mode == 0 && (cursor.flags & PS_CURSOR_READY)) ||
+            (mode == 1 && !(cursor.flags & PS_CURSOR_IN_FLIGHT)) ||
+            (mode == 2 && !(cursor.flags & PS_CURSOR_SEARCH))) break;
+        // Always execute the first chunk so every unfinished chain/path
+        // participates in a synchronized round, even if a stop races dispatch.
+      } while (*blocks < static_cast<uint64_t>((std::numeric_limits<int>::max)()) &&
+               !(stop && stop(stop_arg)) && seconds(started, Clock::now()) < interval);
+    });
+    return 0;
+  } catch (const std::exception& e) { message(err, cap, e.what()); }
+  catch (...) { message(err, cap, "Unknown native continuation batch error"); }
+  return -1;
+}
 extern "C" int ps_state_inspect(void* ptr, ps_state_info* info, double* x, double* g,
     size_t n, char* err, size_t cap) noexcept {
   try {

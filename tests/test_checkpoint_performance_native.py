@@ -164,7 +164,9 @@ def test_grouped_pause_commits_partial(hmc_model, tmp_path, monkeypatch):
 
         with monkeypatch.context() as m:
             m.setattr(run, "_leapfrog_block", pause_after_first)
-            status = run.advance(4, leapfrog_block_size=1, checkpoint_interval=60)
+            status = run.advance(
+                4, leapfrog_block_size=1, checkpoint_interval=60, native_batch=False
+            )
         assert status.committed_budget == 0
         assert run.state.leapfrogs_completed == 1
         assert run.verify() == 2

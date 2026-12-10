@@ -216,6 +216,20 @@ class _ExplicitSession:
         if self._native is None:
             raise RuntimeError("Algorithm session is closed")
 
+    def _iteration(self):
+        with self._lock:
+            self._require_open()
+            if getattr(self._native, "supports_cursor", lambda: False)():
+                return self._native.cursor()[0]
+            return self._native.inspect()[0]
+
+    @property
+    def cursor(self):
+        """Inspect scalar continuation progress without copying numerical arrays."""
+        from ._continuation import cursor
+
+        return cursor(self)
+
     @property
     def metadata(self):
         """Detached checkpoint provenance, including the original bound data."""

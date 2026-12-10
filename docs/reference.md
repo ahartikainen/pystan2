@@ -1435,6 +1435,11 @@ immutable draw metadata in shared manifests (schemas 10 and 11);
 `storage().shared_manifest_bytes` measures these files. Substep jobs accept
 `checkpoint_interval` (positive seconds) to group partial calls until the target
 time, pause or a completed algorithm boundary. This is not a hard deadline.
+Time-grouped jobs use the optional native driver when both rebuilt binaries
+support it; `native_batch=False` selects Python grouping instead. Explicit
+sessions expose `cursor` (`ContinuationCursor`) for scalar progress without
+array export. Collections return cursors in task order; `CheckpointRun.cursor`
+reports only the latest committed scalar state, including on older journals.
 See [Reducing journal overhead](workflows.md#reducing-journal-overhead).
 `on_progress` accepts a callback on construction, resume, or an individual job;
 `CheckpointEvent` publishes each committed generation's per-task `ProgressEvent`

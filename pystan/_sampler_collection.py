@@ -216,6 +216,13 @@ class SamplerCollection(_SamplerBlocks):
             return tuple(session.state for session in self._sessions)
 
     @property
+    def cursor(self):
+        """Scalar continuation cursors in the original task order."""
+        with self._lock:
+            self._require_open()
+            return tuple(session.cursor for session in self._sessions)
+
+    @property
     def chain_ids(self):
         return tuple(session._metadata_value["settings"]["chain"] for session in self._sessions)
 
@@ -266,7 +273,7 @@ class SamplerCollection(_SamplerBlocks):
             self._require_open()
             # Only the iteration cursor is needed for synchronization; do not
             # materialize the full inverse metrics or detached state snapshots.
-            if len({s._native.inspect()[0] for s in self._sessions}) != 1:
+            if len({s._iteration() for s in self._sessions}) != 1:
                 raise RuntimeError("Cannot checkpoint unsynchronized chains")
             _checkpoint._verify_libraries(self._sessions)
             if self._encoded_checkpoint_metadata is None:
@@ -389,6 +396,11 @@ class SamplerCollection(_SamplerBlocks):
                 self._failed = True
                 raise
 
+    def _warmup_remaining(self):
+        self._require_open()
+        first = self._sessions[0]
+        return max(0, first._metadata_value["settings"]["warmup"] - first._iteration())
+
     def warmup(self, n=None, *, coords=None, dims=None, draws_path=None):
         """Advance each chain by n warmup transitions (or all remaining)."""
         return self._warmup(n, coords=coords, dims=dims, draws_path=draws_path)
@@ -399,7 +411,7 @@ class SamplerCollection(_SamplerBlocks):
         """Internal journal access to all scalar warmup columns."""
         with self._lock:
             self._require_open()
-            remaining = self.state[0].warmup_remaining
+            remaining = self._warmup_remaining()
             if not remaining:
                 raise ValueError("No adaptive warmup remains")
             n = remaining if n is None else _int(n, "n", 1)
@@ -414,7 +426,7 @@ class SamplerCollection(_SamplerBlocks):
         n = _int(n, "n", 1)
         with self._lock:
             self._require_open()
-            if self.state[0].warmup_remaining:
+            if self._warmup_remaining():
                 raise ValueError("Complete adaptive warmup before drawing posterior samples")
             return self._block(n, 0, coords, dims, draws_path)
 
@@ -433,7 +445,7 @@ class SamplerCollection(_SamplerBlocks):
         n = _int(n, "n", 1)
         with self._lock:
             self._require_open()
-            if self.state[0].warmup_remaining:
+            if self._warmup_remaining():
                 raise ValueError("Complete adaptive warmup before drawing posterior samples")
             return self._block(n, 0, coords, dims, draws_path, trace_limit=_limit(max_events))
 
@@ -448,7 +460,7 @@ class SamplerCollection(_SamplerBlocks):
         ):
             raise RuntimeError("Model binary lacks explicit sampler tracing; rebuild it")
         first = self._sessions[0]
-        before = self.state[0].iteration
+        before = first._iteration()
         layout = first._layout()
         raw, marker = allocate_draws((n, len(self._sessions), len(layout.columns)), draws_path)
 

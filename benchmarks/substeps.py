@@ -99,7 +99,8 @@ def _journal(
     mode="journal",
     checkpoint_interval=None,
 ):
-    compact = mode in {"journal-compact", "journal-coalesced"}
+    grouped = mode in {"journal-coalesced", "journal-coalesced-python"}
+    compact = grouped or mode == "journal-compact"
     timings = {}
     run, timings["create"] = _measure(
         lambda: model.checkpoint_run(
@@ -112,10 +113,16 @@ def _journal(
         rss_interval,
     )
     with run:
+        if mode == "journal-coalesced":
+            from pystan._continuation import supports_batch
+
+            if not supports_batch(run._session):
+                raise RuntimeError("Native batching benchmark requires rebuilt bridge and models")
         kwargs = dict(
             block_size=1,
             leapfrog_block_size=size,
-            checkpoint_interval=checkpoint_interval if mode == "journal-coalesced" else None,
+            checkpoint_interval=checkpoint_interval if grouped else None,
+            native_batch=mode != "journal-coalesced-python",
         )
         _, timings["warmup"] = _measure(lambda: run.warmup(**kwargs), rss_interval)
         _, timings["posterior"] = _measure(lambda: run.advance(draws, **kwargs), rss_interval)
@@ -200,6 +207,7 @@ def benchmark(
         variants.extend([("journal-transition", None), *(("journal", b) for b in block_sizes)])
     if journal_optimizations:
         variants.extend(("journal-compact", b) for b in block_sizes)
+        variants.extend(("journal-coalesced-python", b) for b in block_sizes)
         variants.extend(("journal-coalesced", b) for b in block_sizes)
     rng = np.random.default_rng(schedule_seed)
     entries = []
@@ -274,7 +282,7 @@ def main():
     parser.add_argument(
         "--journal-optimizations",
         action="store_true",
-        help="compare compact and time-coalesced journals",
+        help="compare compact, Python-coalesced and native-coalesced journals",
     )
     parser.add_argument("--checkpoint-interval", type=float, default=0.1)
     args = parser.parse_args()

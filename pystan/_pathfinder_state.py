@@ -475,6 +475,13 @@ class PathfinderCollection:
             return tuple(s.state for s in self._sessions)
 
     @property
+    def cursor(self):
+        """Scalar continuation cursors in the original task order."""
+        with self._lock:
+            self._require_open()
+            return tuple(session.cursor for session in self._sessions)
+
+    @property
     def metadata(self):
         return {
             "kind": "pathfinder_collection",

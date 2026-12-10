@@ -336,6 +336,13 @@ template<class Q> class Variational final : public AlgorithmState {
       }
     } catch (...) { poisoned_ = true; throw; }
   }
+  ps_cursor_info cursor() const override {
+    require_valid();
+    uint32_t flags = PS_CURSOR_EVALUATION;
+    if (pending_) flags |= PS_CURSOR_IN_FLIGHT;
+    if (adaptation_.active) flags |= PS_CURSOR_ADAPTING;
+    return {iteration_, pending_ ? pending_->attempts() : 0, 0, 0, flags, 0};
+  }
   void inspect(ps_state_info& info, double* x, double* g, size_t n) const override {
     require_valid();
     if (!x || !g || n != n_) throw std::invalid_argument("Wrong ADVI inspection shape");

@@ -302,6 +302,25 @@ template<class Sampler, int MetricKind, bool Adaptive, bool Static = false> clas
       } catch(...) { poisoned_=true; throw; }
     }
   }
+  ps_cursor_info cursor() const override {
+    require_valid();
+    const auto count = pending_ ? pending_cursor_ : flight_.cursor();
+    uint64_t limit = 0;
+    bool ready;
+    if constexpr (Static) {
+      limit = static_cast<uint64_t>(sampler_.get_L());
+      ready = flight_.active() && count == limit;
+    } else ready = flight_.ready();
+    if (pending_) ready = !search_.active();
+    uint32_t flags = PS_CURSOR_SAMPLER;
+    if (count) flags |= PS_CURSOR_IN_FLIGHT;
+    if (ready) flags |= PS_CURSOR_READY;
+    if (deferred_search_) flags |= PS_CURSOR_DEFERRED;
+    if (iteration_ < warmup_) flags |= PS_CURSOR_ADAPTING;
+    if (search_.active()) flags |= PS_CURSOR_SEARCH;
+    if (pending_) flags |= PS_CURSOR_PENDING;
+    return {iteration_, count, limit, search_.probes(), flags, 0};
+  }
   void inspect(ps_state_info& info, double* x, double* g, size_t n) const override {
     require_valid();
     if (n != n_ || !x || !g) throw std::invalid_argument("Wrong sampler inspection shape");

@@ -141,9 +141,7 @@ class Pathfinder final : public AlgorithmState {
   size_t attempts() const {
     if (!in_flight()) return 0;
     if (!candidate_) return search_->attempts();
-    ps_state_info actual{}; Eigen::VectorXd x(n_),g(n_);
-    search_->inspect(actual,x.data(),g.data(),n_);
-    return actual.evaluations-current_.evaluations+candidate_->cursor;
+    return search_->evaluation_count()-current_.evaluations+candidate_->cursor;
   }
   void update() {
     const Eigen::VectorXd previous_x = position_, previous_g = gradient_;
@@ -306,6 +304,12 @@ class Pathfinder final : public AlgorithmState {
       }
       if (candidate_ && count) evaluate_proposals(count);
     } catch (...) { poisoned_=true; throw; }
+  }
+  ps_cursor_info cursor() const override {
+    require_valid();
+    uint32_t flags = PS_CURSOR_EVALUATION;
+    if (in_flight()) flags |= PS_CURSOR_IN_FLIGHT;
+    return {current_.iteration, attempts(), 0, 0, flags, current_.code};
   }
   void inspect(ps_state_info& info, double* x, double* g, size_t n) const override {
     require_valid();

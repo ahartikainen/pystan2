@@ -34,6 +34,7 @@ from ._checkpoint_retention import (
     _policy,
     _save_policy,
 )
+from ._continuation import batch_group, snapshot_cursor, supports_batch
 from ._evaluation_trace import EvaluationTrace, _limit
 from ._optimizer_state import load_checkpoint
 from ._result_io import _SCHEMA, _decode, _encode, _from_result_manifest, _result_manifest
@@ -749,6 +750,7 @@ class CheckpointRun:
         self._model = model
         self._lock = RLock()
         self._stop = Event()
+        self._native_stop = None
         self._thread = None
         self._future = None
         self._session = None
@@ -1046,6 +1048,12 @@ class CheckpointRun:
             return deepcopy(self._snapshot)
 
     @property
+    def cursor(self):
+        """Constant-size progress at the last committed boundary, not live native state."""
+        with self._lock:
+            return snapshot_cursor(self._snapshot, self.kind)
+
+    @property
     def status(self):
         with self._lock:
             lifecycle = (
@@ -1168,6 +1176,13 @@ class CheckpointRun:
             for trace, parts, count in zip(first, pieces, seen, strict=True)
         )
 
+    def _group(self, mode, operation, done, size, limit, interval, native_stop):
+        if native_stop is not None:
+            return batch_group(
+                self._session, self._snapshot, mode, size, limit, interval, native_stop
+            )
+        return self._substep_group(operation, done, size, limit, interval)
+
     def _leapfrog_block(self, size, limit):
         if limit is None:
             return self._session.advance_leapfrogs(size), ()
@@ -1186,6 +1201,7 @@ class CheckpointRun:
         leapfrog_block_size,
         evaluation_block_size,
         checkpoint_interval=None,
+        native_stop=None,
     ):
         try:
             remaining = n
@@ -1203,12 +1219,14 @@ class CheckpointRun:
                 evaluations = ()
                 snapshot = None
                 if evaluation_block_size is not None:
-                    snapshot, evaluations = self._substep_group(
+                    snapshot, evaluations = self._group(
+                        "evaluation",
                         self._evaluate_block,
                         lambda s: not _in_flight(s),
                         evaluation_block_size,
                         native_trace_limit,
                         checkpoint_interval,
+                        native_stop,
                     )
                     if _in_flight(snapshot):
                         count = 0
@@ -1224,22 +1242,26 @@ class CheckpointRun:
                     and phase == "warmup"
                     and _stepsize_needed(self._snapshot)
                 ):
-                    snapshot, evaluations = self._substep_group(
+                    snapshot, evaluations = self._group(
+                        "stepsize",
                         self._stepsize_block,
                         lambda s: not any(x.stepsize_search_active for x in _states(s)),
                         leapfrog_block_size,
                         native_trace_limit,
                         checkpoint_interval,
+                        native_stop,
                     )
                     count = 0
                     record_phase = _STEPSIZE_PHASE
                 elif leapfrog_block_size is not None and not _ready(self._snapshot):
-                    snapshot, evaluations = self._substep_group(
+                    snapshot, evaluations = self._group(
+                        "leapfrog",
                         self._leapfrog_block,
                         _ready,
                         leapfrog_block_size,
                         native_trace_limit,
                         checkpoint_interval,
+                        native_stop,
                     )
                     count = 0  # In-flight generations do not consume the draw budget.
                     record_phase = "warmup_leapfrog" if phase == "warmup" else "leapfrog"
@@ -1324,6 +1346,7 @@ class CheckpointRun:
         leapfrog_block_size=None,
         evaluation_block_size=None,
         checkpoint_interval=None,
+        native_batch=True,
     ):
         """Start a background job; returns a concurrent.futures.Future[RunStatus].
 
@@ -1345,11 +1368,16 @@ class CheckpointRun:
         elapsed number of seconds. Readiness and pause still force a commit;
         completed transitions/updates are never deferred. It is not a hard
         deadline: native calls, state serialization and fsync may take longer.
+        native_batch uses the optional native driver for grouped calls, falling
+        back to Python for older model binaries. Set False to use the previous
+        Python grouping implementation for comparison.
         """
         size = _int(block_size, "block_size", 1)
         callback = self._on_progress if on_progress is None else on_progress
         if callback is not None and not callable(callback):
             raise TypeError("on_progress must be callable or None")
+        if type(native_batch) is not bool:
+            raise TypeError("native_batch must be a bool")
         if type(trace_steps) is not bool:
             raise TypeError("trace_steps must be a bool")
         if native_trace_limit is not None:
@@ -1381,6 +1409,11 @@ class CheckpointRun:
                     )
                 if not self._terminal(phase):
                     self._session._evaluation_state()
+            self._native_stop = None
+            if native_batch and checkpoint_interval is not None and supports_batch(self._session):
+                from ._native import Cancel
+
+                self._native_stop = Cancel()
             self._stop.clear()
             self._phase, self._requested, self._budget = phase, n, 0
             future = Future()
@@ -1399,6 +1432,7 @@ class CheckpointRun:
                     leapfrog_block_size,
                     evaluation_block_size,
                     checkpoint_interval,
+                    self._native_stop,
                 ),
                 name="pystan-checkpoint-run",
             )
@@ -1428,6 +1462,7 @@ class CheckpointRun:
         leapfrog_block_size=None,
         evaluation_block_size=None,
         checkpoint_interval=None,
+        native_batch=True,
     ):
         """Synchronously advance up to n main-phase steps in committed blocks."""
         return self._wait(
@@ -1441,6 +1476,7 @@ class CheckpointRun:
                 leapfrog_block_size=leapfrog_block_size,
                 evaluation_block_size=evaluation_block_size,
                 checkpoint_interval=checkpoint_interval,
+                native_batch=native_batch,
             )
         )
 
@@ -1553,6 +1589,7 @@ class CheckpointRun:
         native_trace_limit=None,
         leapfrog_block_size=None,
         checkpoint_interval=None,
+        native_batch=True,
     ):
         """Synchronously commit up to n adaptive sampler transitions per chain."""
         return self._wait(
@@ -1565,6 +1602,7 @@ class CheckpointRun:
                 native_trace_limit=native_trace_limit,
                 leapfrog_block_size=leapfrog_block_size,
                 checkpoint_interval=checkpoint_interval,
+                native_batch=native_batch,
             )
         )
 
@@ -1578,6 +1616,7 @@ class CheckpointRun:
         native_trace_limit=None,
         evaluation_block_size=None,
         checkpoint_interval=None,
+        native_batch=True,
     ):
         """Synchronously commit deferred ADVI eta-search updates."""
         return self._wait(
@@ -1590,12 +1629,16 @@ class CheckpointRun:
                 native_trace_limit=native_trace_limit,
                 evaluation_block_size=evaluation_block_size,
                 checkpoint_interval=checkpoint_interval,
+                native_batch=native_batch,
             )
         )
 
     def pause(self):
         """Request a stop between committed blocks; does not wait or discard output."""
         self._stop.set()
+        stop = getattr(self, "_native_stop", None)
+        if stop is not None:
+            stop.request()
 
     def recover(self):
         """Discard an uncommitted failed block, restoring the last durable state."""

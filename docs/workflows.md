@@ -1928,11 +1928,68 @@ strict per-call checkpointing; previously published generations are unaffected.
 Manual substep calls retain their original commit behavior. Native trace limits
 apply per task per grouped commit, with exact emitted-event counts and the
 retained prefix. Grouping changes the generation boundaries of traces, not the
-underlying numerical operations. The option uses the existing native entry
-points rather than a new C++ batch driver.
+underlying numerical operations. When supported, the optional native batch
+driver below removes repeated Python/native boundary calls.
 
 For paired strict, compact and time-grouped benchmark variants:
 
 ```sh
 python -m benchmarks.substeps --dimensions 8 128 --warmup 12 --draws 16 --block-sizes 4 --repeats 3 --journal-optimizations --checkpoint-interval 0.1 --output journal.json
+```
+
+### Scalar continuation cursors and native time grouping
+
+Use `session.cursor` (a `ContinuationCursor`) when only the continuation
+position is needed. It reports exact integer iteration and attempt counters,
+static-HMC leapfrog limit, step-size probe count, termination code and flags
+such as `in_flight`, `ready` and `adapting`, without exporting position,
+gradient, metric or approximation arrays. Collections return a tuple in
+chain/path order. `run.cursor` instead reports the **last committed** cursor
+without copying the full snapshot or querying an uncommitted live algorithm.
+
+```python
+with model.sampler(data, num_warmup=0, seed=42) as sampler:
+    sampler.advance_leapfrogs(2)
+    cursor = sampler.cursor
+    print(cursor.iteration, cursor.attempts, cursor.ready)
+```
+
+When `checkpoint_interval` is set and the compiled model and Python bridge
+support the optional native driver, time grouping executes successive bounded
+chunks inside one C++ arena, checks readiness, time and a cooperative pause
+flag between chunks, and exports only one full snapshot per active task at
+the end. Tracing retains the same bounded prefix and exact event count.
+All sampler metrics, initial and metric-window step-size searches, ADVI
+(including deferred eta adaptation), Newton/BFGS/LBFGS and single/multipath
+Pathfinder are supported. Ready or terminated tasks do not advance twice.
+Collections share a time target, not a simultaneous barrier after every
+chunk; each unfinished task performs at least one bounded chunk, so queued
+or long-running tasks can exceed the target. No completed draw or update is
+published early. An unsuccessful group is recovered from the previous
+committed generation, as before.
+
+Use `native_batch=False` on `submit`, `advance`, `warmup`, `adapt` or the
+persistent notebook to compare with the previous Python grouping. Existing
+compiled models automatically use Python grouping if the optional native
+symbols are missing. The standalone `session.cursor` requires those symbols;
+`run.cursor` also works with older journals because it uses committed scalar
+fields. Strict checkpointing without a time interval and all existing
+checkpoint schemas retain their previous semantics. New functionality
+requires rebuilding the bridge and model binaries, but the ABI version and
+serialized checkpoint formats have not changed. Existing checkpoints still
+require their exact original binary.
+
+The `--journal-optimizations` benchmark now includes both
+`journal-coalesced-python` and `journal-coalesced` (native), with identical
+algorithm configuration and a common time target. Timing differences need
+not imply identical numbers of partial generations; compare the recorded
+commit counts as well as exact numerical digests.
+
+The inspection-only benchmark measures both cursor and full-state reads on
+an O(K)-input Gaussian model with diagonal and dense metrics, checks the
+cursor against the full state, and verifies the native state digest before
+and after all reads:
+
+```sh
+python -m benchmarks.cursors --diagonal-dimensions 128 4096 16384 --dense-dimensions 128 1024 2048 --calls 50 --repeats 3 --output cursors.json
 ```

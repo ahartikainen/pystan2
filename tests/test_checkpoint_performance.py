@@ -229,3 +229,26 @@ def test_shared_manifest_cache_is_operation_local(fake_model, tmp_path):
             run.fit()
         with pytest.raises(ValueError, match="checksum"):
             run.verify()
+
+
+@pytest.mark.bridge
+def test_older_binary_falls_back_to_python_grouping(fake_model, tmp_path, monkeypatch):
+    from pystan._continuation import supports_batch
+    from tests.test_static_hmc_substeps import _OPTIONS
+
+    with fake_model.sampler(**_OPTIONS) as ordinary:
+        reference = ordinary.advance(3).draws()
+        final = ordinary._native.checkpoint()
+    with fake_model.checkpoint_run(tmp_path / "old", method="sampler", **_OPTIONS) as run:
+        assert not supports_batch(run._session)
+        with pytest.raises(RuntimeError, match="rebuilt"):
+            _ = run._session.cursor
+
+        def unsupported(*args):
+            pytest.fail("Old binary must not call native batch")
+
+        monkeypatch.setattr(_checkpoint_run, "batch_group", unsupported)
+        run.advance(3, leapfrog_block_size=1, checkpoint_interval=60)
+        np.testing.assert_array_equal(run.fit().draws(), reference)
+        assert run._session._native.checkpoint() == final
+        assert run.cursor.iteration == 3 and not run.cursor.in_flight

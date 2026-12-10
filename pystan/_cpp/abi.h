@@ -81,6 +81,18 @@ struct ps_state_info {
   int32_t code;
   double lp;
 };
+// Optional ABI-22 scalar continuation inspection. All counters are exact
+// integers; no positions, gradients, metrics or approximation matrices cross.
+enum ps_cursor_flags : uint32_t {
+  PS_CURSOR_SAMPLER = 1, PS_CURSOR_EVALUATION = 2, PS_CURSOR_READY = 4,
+  PS_CURSOR_IN_FLIGHT = 8, PS_CURSOR_SEARCH = 16, PS_CURSOR_PENDING = 32,
+  PS_CURSOR_ADAPTING = 64, PS_CURSOR_DEFERRED = 128
+};
+struct ps_cursor_info {
+  uint64_t iteration, attempts, limit, probes;
+  uint32_t flags;
+  int32_t code;
+};
 extern "C" {
 PS_EXPORT int ps_abi_version() noexcept;
 PS_EXPORT void* ps_create(const char*, uint32_t, char*, size_t) noexcept;
@@ -111,6 +123,13 @@ PS_EXPORT int ps_state_step(void*, size_t, char*, size_t) noexcept;
 PS_EXPORT int ps_state_evaluate_steps(void*, size_t, ps_history_fn, void*, char*, size_t) noexcept;
 // Optional ABI-22 extension: observe scalar events during a completed step block.
 PS_EXPORT int ps_state_step_trace(void*, size_t, ps_history_fn, void*, char*, size_t) noexcept;
+// mode: 0 leapfrog, 1 evaluation, 2 deferred step-size search. Each call
+// executes bounded chunks in one native arena, never begins another update,
+// and checks the cooperative stop/deadline between chunks. Zero seconds
+// means a single chunk. The optional sink counts all emitted events.
+PS_EXPORT int ps_state_cursor(void*, ps_cursor_info*, char*, size_t) noexcept;
+PS_EXPORT int ps_state_batch(void*, int32_t, size_t, double, ps_cancel_fn, void*,
+                             ps_history_fn, void*, uint64_t*, char*, size_t) noexcept;
 PS_EXPORT int ps_state_inspect(void*, ps_state_info*, double*, double*, size_t,
                                char*, size_t) noexcept;
 PS_EXPORT int ps_state_export(void*, uint8_t*, size_t, size_t*, char*, size_t) noexcept;

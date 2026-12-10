@@ -380,6 +380,8 @@ class NativeAlgorithm {
   decltype(&ps_state_step_trace) step_trace_;
   decltype(&ps_state_evaluate_steps) evaluate_steps_;
   decltype(&ps_state_inspect) inspect_;
+  decltype(&ps_state_cursor) cursor_;
+  decltype(&ps_state_batch) batch_;
   decltype(&ps_state_export) export_;
   decltype(&ps_state_details) details_;
   decltype(&ps_state_draw) draw_;
@@ -392,9 +394,10 @@ class NativeAlgorithm {
                   decltype(&ps_state_export) save, decltype(&ps_state_details) details,
                   decltype(&ps_state_draw) draw, size_t dimension,
                   decltype(&ps_state_step_trace) step_trace, decltype(&ps_state_draw_trace) draw_trace,
-                  decltype(&ps_state_evaluate_steps) evaluate_steps)
+                  decltype(&ps_state_evaluate_steps) evaluate_steps,
+                  decltype(&ps_state_cursor) cursor, decltype(&ps_state_batch) batch)
       : model_(std::move(m)), state_(state, destroy), step_(step), step_trace_(step_trace), evaluate_steps_(evaluate_steps), inspect_(inspect),
-        export_(save), details_(details), draw_(draw), draw_trace_(draw_trace), dimension_(dimension) {}
+        cursor_(cursor), batch_(batch), export_(save), details_(details), draw_(draw), draw_trace_(draw_trace), dimension_(dimension) {}
   void step(size_t n) {
     if (!n) throw py::value_error("Step count must be positive");
     std::array<char, 65536> error{};
@@ -430,6 +433,39 @@ class NativeAlgorithm {
     }
   };
  public:
+  bool supports_cursor() const noexcept { return cursor_ != nullptr; }
+  bool supports_batch() const noexcept { return cursor_ && batch_; }
+  py::tuple cursor() {
+    if (!cursor_) throw std::runtime_error("Model binary lacks native continuation cursors; rebuild it");
+    ps_cursor_info info{};
+    std::array<char, 65536> error{};
+    int code;
+    {
+      py::gil_scoped_release release;
+      std::lock_guard<std::mutex> lock(mutex_);
+      code = cursor_(state_.get(), &info, error.data(), error.size());
+    }
+    if (code) throw std::runtime_error(error.data());
+    return py::make_tuple(info.iteration, info.attempts, info.limit, info.probes, info.flags, info.code);
+  }
+  py::tuple batch(int mode, size_t n, double interval, size_t limit, Cancel& stop) {
+    if (!supports_batch()) throw std::runtime_error("Model binary lacks native continuation batching; rebuild it");
+    std::unique_ptr<EvaluationBuffer> buffer;
+    if (limit) buffer = std::make_unique<EvaluationBuffer>(limit);
+    std::array<char, 65536> error{};
+    uint64_t blocks = 0;
+    int code;
+    {
+      py::gil_scoped_release release;
+      std::lock_guard<std::mutex> lock(mutex_);
+      code = batch_(state_.get(), mode, n, interval, &Cancel::check, &stop,
+                    buffer ? &EvaluationBuffer::write : nullptr, buffer.get(), &blocks,
+                    error.data(), error.size());
+    }
+    if (code) throw std::runtime_error(error.data());
+    if (buffer) return py::make_tuple(blocks, buffer->result());
+    return py::make_tuple(blocks, py::none());
+  }
   bool supports_evaluations() const noexcept { return evaluate_steps_ != nullptr; }
   py::object evaluate_steps(size_t n, size_t limit) {
     if (!n) throw py::value_error("Evaluation count must be positive");
@@ -740,7 +776,9 @@ class Library {
                                                      step, inspect, save, details, draw, n,
                                                      optional_symbol<decltype(&ps_state_step_trace)>("ps_state_step_trace"),
                                                      optional_symbol<decltype(&ps_state_draw_trace)>("ps_state_draw_trace"),
-                                                     optional_symbol<decltype(&ps_state_evaluate_steps)>("ps_state_evaluate_steps"));
+                                                     optional_symbol<decltype(&ps_state_evaluate_steps)>("ps_state_evaluate_steps"),
+                                                     optional_symbol<decltype(&ps_state_cursor)>("ps_state_cursor"),
+                                                     optional_symbol<decltype(&ps_state_batch)>("ps_state_batch"));
     state.release();
     return result;
   }
@@ -1058,7 +1096,11 @@ PYBIND11_MODULE(_native, m) {
       .def("draw_into_trace", &NativeAlgorithm::draw_into_trace)
       .def("supports_trace", &NativeAlgorithm::supports_trace)
       .def("supports_evaluations", &NativeAlgorithm::supports_evaluations)
-      .def("evaluate_steps", &NativeAlgorithm::evaluate_steps);
+      .def("evaluate_steps", &NativeAlgorithm::evaluate_steps)
+      .def("supports_cursor", &NativeAlgorithm::supports_cursor)
+      .def("supports_batch", &NativeAlgorithm::supports_batch)
+      .def("cursor", &NativeAlgorithm::cursor)
+      .def("batch", &NativeAlgorithm::batch);
   py::class_<Library>(m, "Library")
       .def(py::init<const py::str&>()).def_property_readonly("path", &Library::path)
       .def("optimizer", &Library::algorithm_state, py::keep_alive<0,1>())
