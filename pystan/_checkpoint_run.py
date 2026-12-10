@@ -16,8 +16,8 @@ from filelock import FileLock
 
 from . import _checkpoint
 from ._checkpoint_progress import (
-    CheckpointTrace,
     _METHOD,
+    CheckpointTrace,
     _event,
     _observe,
     _sampling_traces,
@@ -172,7 +172,13 @@ def _read_traces(path, record):
         values.setflags(write=False)
         traces.append(
             CheckpointTrace(
-                record["index"], record["phase"], _METHOD[record["kind"]], task, resolution, columns, values
+                record["index"],
+                record["phase"],
+                _METHOD[record["kind"]],
+                task,
+                resolution,
+                columns,
+                values,
             )
         )
     return tuple(traces)
@@ -180,8 +186,7 @@ def _read_traces(path, record):
 
 def _write_evaluations(path, traces):
     payload = [
-        {"task_id": t.task_id, "seen": t.seen, "limit": t.limit, "values": t.values}
-        for t in traces
+        {"task_id": t.task_id, "seen": t.seen, "limit": t.limit, "values": t.values} for t in traces
     ]
     _write_file(path, _checkpoint.canonical_json(_encode(payload)))
 
@@ -229,7 +234,8 @@ def _records(root):
         if schema == _EVALUATION_SCHEMA_RUN:
             extra.add("evaluation_sha256")
         if (
-            set(record) != {
+            set(record)
+            != {
                 "schema",
                 "index",
                 "kind",
@@ -240,7 +246,8 @@ def _records(root):
                 "state_sha256",
                 "output_sha256",
                 "previous",
-            } | extra
+            }
+            | extra
             or schema not in {_SCHEMA_RUN, _TRACE_SCHEMA_RUN, _EVALUATION_SCHEMA_RUN}
             or record["index"] != i
             or record["kind"] not in _KINDS
@@ -301,7 +308,15 @@ class CheckpointRun:
     """
 
     def __init__(
-        self, model, directory, data=None, *, method="sample", retention=None, on_progress=None, **options
+        self,
+        model,
+        directory,
+        data=None,
+        *,
+        method="sample",
+        retention=None,
+        on_progress=None,
+        **options,
     ):
         if method not in _METHODS:
             raise ValueError(f"Unsupported checkpoint run method: {method}")
@@ -605,9 +620,12 @@ class CheckpointRun:
                             )
                         event = _event(self.kind, self.status, self._snapshot, traces)
                         if evaluations:
-                            event = replace(event, evaluations=tuple(
-                                replace(t, generation=record["index"]) for t in evaluations
-                            ))
+                            event = replace(
+                                event,
+                                evaluations=tuple(
+                                    replace(t, generation=record["index"]) for t in evaluations
+                                ),
+                            )
                         callback(event)
                     except BaseException as exc:
                         # Observers cannot roll back an already committed block.
@@ -624,8 +642,16 @@ class CheckpointRun:
         else:
             future.set_result(status)
 
-    def submit(self, n=None, *, block_size=100, phase="advance", on_progress=None,
-               trace_steps=False, native_trace_limit=None):
+    def submit(
+        self,
+        n=None,
+        *,
+        block_size=100,
+        phase="advance",
+        on_progress=None,
+        trace_steps=False,
+        native_trace_limit=None,
+    ):
         """Start a background job; returns a concurrent.futures.Future[RunStatus].
 
         Use asyncio.wrap_future in an async application. Future.cancel() cannot
@@ -673,33 +699,60 @@ class CheckpointRun:
             self.pause()
             raise
 
-    def advance(self, n=1, *, block_size=100, on_progress=None,
-                trace_steps=False, native_trace_limit=None):
+    def advance(
+        self, n=1, *, block_size=100, on_progress=None, trace_steps=False, native_trace_limit=None
+    ):
         """Synchronously advance up to n main-phase steps in committed blocks."""
         return self._wait(
             self.submit(
-                n, block_size=block_size, phase="advance", on_progress=on_progress,
-                trace_steps=trace_steps, native_trace_limit=native_trace_limit
+                n,
+                block_size=block_size,
+                phase="advance",
+                on_progress=on_progress,
+                trace_steps=trace_steps,
+                native_trace_limit=native_trace_limit,
             )
         )
 
-    def warmup(self, n=None, *, block_size=100, on_progress=None,
-                trace_steps=False, native_trace_limit=None):
+    def warmup(
+        self,
+        n=None,
+        *,
+        block_size=100,
+        on_progress=None,
+        trace_steps=False,
+        native_trace_limit=None,
+    ):
         """Synchronously commit up to n adaptive sampler transitions per chain."""
         return self._wait(
             self.submit(
-                n, block_size=block_size, phase="warmup", on_progress=on_progress,
-                trace_steps=trace_steps, native_trace_limit=native_trace_limit
+                n,
+                block_size=block_size,
+                phase="warmup",
+                on_progress=on_progress,
+                trace_steps=trace_steps,
+                native_trace_limit=native_trace_limit,
             )
         )
 
-    def adapt(self, n=None, *, block_size=100, on_progress=None,
-                trace_steps=False, native_trace_limit=None):
+    def adapt(
+        self,
+        n=None,
+        *,
+        block_size=100,
+        on_progress=None,
+        trace_steps=False,
+        native_trace_limit=None,
+    ):
         """Synchronously commit deferred ADVI eta-search updates."""
         return self._wait(
             self.submit(
-                n, block_size=block_size, phase="adapt", on_progress=on_progress,
-                trace_steps=trace_steps, native_trace_limit=native_trace_limit
+                n,
+                block_size=block_size,
+                phase="adapt",
+                on_progress=on_progress,
+                trace_steps=trace_steps,
+                native_trace_limit=native_trace_limit,
             )
         )
 
@@ -809,7 +862,13 @@ class CheckpointRun:
                 metadata_bytes += (folder / "commit.json").stat().st_size
             count = len(self._records)
             return CheckpointStorage(
-                count, retained, count - retained, state_bytes, draw_bytes, metadata_bytes, diagnostic_bytes
+                count,
+                retained,
+                count - retained,
+                state_bytes,
+                draw_bytes,
+                metadata_bytes,
+                diagnostic_bytes,
             )
 
     @property
@@ -905,7 +964,9 @@ class CheckpointRun:
             record = self._records[generation]
             if not record.get("evaluation_sha256"):
                 return ()
-            return _read_evaluations(_folder(self.directory, generation) / "evaluations.json", record)
+            return _read_evaluations(
+                _folder(self.directory, generation) / "evaluations.json", record
+            )
 
     def iter_evaluations(self, *, phase=None):
         """Stream internal events from committed blocks, including retired states."""
@@ -936,7 +997,9 @@ class CheckpointRun:
         if not record["rows"]:
             return ()
         manifest, raw = _read_fit(folder / "draws.npz", record)
-        return _sampling_traces(record, manifest["chain_ids"], manifest["layout"]["diagnostics"], raw)
+        return _sampling_traces(
+            record, manifest["chain_ids"], manifest["layout"]["diagnostics"], raw
+        )
 
     def iter_diagnostics(self, *, phase=None, include_initial=False):
         """Stream one task batch at a time from a snapshot of committed generations."""

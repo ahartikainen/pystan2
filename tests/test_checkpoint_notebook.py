@@ -23,6 +23,7 @@ async def _until(predicate):
 @pytest.mark.bridge
 def test_persistent_dashboard_exact_pause_resume(fake_model, widget_stub, tmp_path, monkeypatch):
     """Pause in a known warmup and posterior block, then continue without restarting."""
+
     async def exercise():
         path = tmp_path / "run"
         options = dict(seed=19, chain_ids=[3, 5], num_warmup=7, parallel_chains=2)
@@ -98,9 +99,10 @@ def test_persistent_dashboard_exact_pause_resume(fake_model, widget_stub, tmp_pa
             assert final.num_draws_sampling == 13
             assert final.num_draws_warmup == 7
             np.testing.assert_array_equal(final.draws(), expected.draws())
-            assert read_checkpoint(dashboard.run.checkpoint_path)[1] == read_checkpoint(
-                tmp_path / "expected.zip"
-            )[1]
+            assert (
+                read_checkpoint(dashboard.run.checkpoint_path)[1]
+                == read_checkpoint(tmp_path / "expected.zip")[1]
+            )
             for i, chain in enumerate(final.chain_ids):
                 assert dashboard.trace_snapshot()[chain] == tuple(
                     zip(range(10, 14), final["x"][-4:, i], strict=True)
@@ -383,9 +385,10 @@ def test_dashboard_pause_during_advi_adaptation(fake_model, widget_stub, tmp_pat
             fit = await dashboard.wait()
             assert not dashboard.run.state.adapting
             np.testing.assert_array_equal(fit.draws(), expected.draws())
-            assert read_checkpoint(dashboard.run.checkpoint_path)[1] == read_checkpoint(
-                tmp_path / "expected.zip"
-            )[1]
+            assert (
+                read_checkpoint(dashboard.run.checkpoint_path)[1]
+                == read_checkpoint(tmp_path / "expected.zip")[1]
+            )
         finally:
             release.set()
             await dashboard.aclose()

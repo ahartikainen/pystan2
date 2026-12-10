@@ -25,6 +25,7 @@ def test_sampling_progress_exact_rows(fake_model, tmp_path, algorithm):
         state = read_checkpoint(baseline.save(tmp_path / "baseline.zip"))[1]
     path = tmp_path / "run"
     with fake_model.checkpoint_run(path, **options) as run:
+
         def observe(event):
             assert get_ident() != caller
             assert isinstance(event, CheckpointEvent)
@@ -49,7 +50,7 @@ def test_sampling_progress_exact_rows(fake_model, tmp_path, algorithm):
             assert columns == ("iteration", *fit._layout.diagnostics)
             rows = np.concatenate([t.values for t in traces])
             np.testing.assert_array_equal(rows[:, 0], np.arange(1, 17))
-            np.testing.assert_array_equal(rows[:, 1:], expected[:, j, :len(columns) - 1])
+            np.testing.assert_array_equal(rows[:, 1:], expected[:, j, : len(columns) - 1])
             for e in events:
                 task = e.tasks[j]
                 values = e.traces[j].values
@@ -77,7 +78,10 @@ def test_sampling_progress_exact_rows(fake_model, tmp_path, algorithm):
         ("optimizer", {}),
         ("optimizer", {"algorithm": "Newton"}),
         ("vi", {"adapt_engaged": False, "eval_elbo": 3}),
-        ("vi", {"defer_adaptation": True, "adapt_iter": 5, "eval_elbo": 2, "algorithm": "fullrank"}),
+        (
+            "vi",
+            {"defer_adaptation": True, "adapt_iter": 5, "eval_elbo": 2, "algorithm": "fullrank"},
+        ),
         ("pathfinder", {}),
         ("pathfinders", {"num_paths": 2, "parallel_paths": 2}),
     ],
@@ -98,8 +102,9 @@ def test_step_traces_resume_and_retention(fake_model, tmp_path, method, options)
     events = []
     path = tmp_path / "run"
     policy = CheckpointRetention(keep_last=1, keep_initial=False)
-    with fake_model.checkpoint_run(path, method=method, retention=policy,
-                                   on_progress=events.append, **kwargs) as run:
+    with fake_model.checkpoint_run(
+        path, method=method, retention=policy, on_progress=events.append, **kwargs
+    ) as run:
         if options.get("defer_adaptation"):
             run.adapt(7, block_size=4, trace_steps=True)
         else:
@@ -123,8 +128,9 @@ def test_step_traces_resume_and_retention(fake_model, tmp_path, method, options)
         tails = run.diagnostic_tail(column, 3)
         if method == "vi":
             stride = options["eval_elbo"]
-            np.testing.assert_array_equal([x for x, _ in tails[1]],
-                                          np.arange(stride, 12, stride)[-3:])
+            np.testing.assert_array_equal(
+                [x for x, _ in tails[1]], np.arange(stride, 12, stride)[-3:]
+            )
         else:
             assert tails[1][-1][0] == 11
         if options.get("defer_adaptation"):
@@ -142,6 +148,7 @@ def test_callback_exception_stops_without_poisoning(fake_model, tmp_path):
     seen = []
     path = tmp_path / "run"
     with fake_model.checkpoint_run(path, method="sampler", seed=4) as run:
+
         def fail(event):
             seen.append(event)
             raise RuntimeError("observer failed")
@@ -155,8 +162,10 @@ def test_callback_exception_stops_without_poisoning(fake_model, tmp_path):
         run.advance(6)
         with fake_model.sampler(seed=4) as baseline:
             np.testing.assert_array_equal(run.fit().draws(), baseline.advance(9).draws())
+
         def pause(event):
             run.pause()
+
         run.advance(9, block_size=2, on_progress=pause)
         assert run.status.committed_budget == 2
         assert run.fit().num_draws_sampling == 11
@@ -168,9 +177,11 @@ def test_trace_commit_failure_and_corruption(fake_model, tmp_path, monkeypatch):
     events = []
     with fake_model.checkpoint_run(path, method="optimizer", on_progress=events.append) as run:
         original = _checkpoint_run._write_traces
+
         def fail(*args):
             original(*args)
             raise OSError("diagnostic write failed")
+
         monkeypatch.setattr(_checkpoint_run, "_write_traces", fail)
         with pytest.raises(OSError, match="diagnostic write failed"):
             run.advance(5, trace_steps=True)
@@ -231,8 +242,17 @@ def test_dashboard_durable_trace_and_phase(fake_model, widget_stub, tmp_path):
     async def exercise():
         path = tmp_path / "run"
         dashboard = CheckpointNotebookInference(
-            fake_model, path, method="vi", seed=7, adapt_iter=3, eval_elbo=1,
-            steps=9, block_size=4, trace="elbo", trace_steps=True, trace_points=4,
+            fake_model,
+            path,
+            method="vi",
+            seed=7,
+            adapt_iter=3,
+            eval_elbo=1,
+            steps=9,
+            block_size=4,
+            trace="elbo",
+            trace_steps=True,
+            trace_points=4,
             retention=CheckpointRetention(keep_last=1, keep_initial=False),
         )
         try:
@@ -244,7 +264,12 @@ def test_dashboard_durable_trace_and_phase(fake_model, widget_stub, tmp_path):
         finally:
             await dashboard.aclose()
         dashboard = CheckpointNotebookInference(
-            fake_model, path, resume=True, steps=0, trace="elbo", trace_points=4,
+            fake_model,
+            path,
+            resume=True,
+            steps=0,
+            trace="elbo",
+            trace_points=4,
         )
         try:
             dashboard.start()

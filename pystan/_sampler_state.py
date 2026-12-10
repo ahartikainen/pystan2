@@ -432,7 +432,9 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
         """
         return self._warmup(n, coords=coords, dims=dims, draws_path=draws_path)
 
-    def _warmup(self, n, *, coords=None, dims=None, draws_path=None, raw_fit=False, trace_limit=None):
+    def _warmup(
+        self, n, *, coords=None, dims=None, draws_path=None, raw_fit=False, trace_limit=None
+    ):
         """Internal journal access to all scalar warmup columns."""
         with self._lock:
             self._require_open()
@@ -445,8 +447,13 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
             if n > remaining:
                 raise ValueError("Warmup block exceeds the configured warmup schedule")
             return self._draw_block(
-                n, phase=1, coords=coords, dims=dims, draws_path=draws_path, raw_warmup=raw_fit,
-                trace_limit=trace_limit
+                n,
+                phase=1,
+                coords=coords,
+                dims=dims,
+                draws_path=draws_path,
+                raw_warmup=raw_fit,
+                trace_limit=trace_limit,
             )
 
     def advance(self, n=1, *, coords=None, dims=None, draws_path=None):
@@ -462,8 +469,9 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
         """Return (labeled warmup, native evaluation trace) for this block."""
         from ._evaluation_trace import _limit
 
-        return self._warmup(n, coords=coords, dims=dims, draws_path=draws_path,
-                            trace_limit=_limit(max_events))
+        return self._warmup(
+            n, coords=coords, dims=dims, draws_path=draws_path, trace_limit=_limit(max_events)
+        )
 
     def advance_traced(self, n=1, *, max_events=10000, coords=None, dims=None, draws_path=None):
         """Return (posterior fit, native evaluation trace) for this block."""
@@ -474,8 +482,14 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
             self._require_open()
             if self.state.warmup_remaining:
                 raise ValueError("Complete adaptive warmup before drawing posterior samples")
-            return self._draw_block(n, phase=0, coords=coords, dims=dims, draws_path=draws_path,
-                                    trace_limit=_limit(max_events))
+            return self._draw_block(
+                n,
+                phase=0,
+                coords=coords,
+                dims=dims,
+                draws_path=draws_path,
+                trace_limit=_limit(max_events),
+            )
 
     def _layout(self):
         columns = (
@@ -483,7 +497,9 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
         )
         return _Layout.from_metadata(self._bound.metadata, columns)[0]
 
-    def _draw_block(self, n, *, phase, coords, dims, draws_path, raw_warmup=False, trace_limit=None):
+    def _draw_block(
+        self, n, *, phase, coords, dims, draws_path, raw_warmup=False, trace_limit=None
+    ):
         from ._evaluation_trace import EvaluationTrace
 
         if trace_limit is not None and not self._native.supports_trace(True):
@@ -497,8 +513,13 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
                 self._native.draw_into(raw, 0, phase)
             else:
                 values, seen = self._native.draw_into_trace(raw, 0, phase, trace_limit)
-                trace = EvaluationTrace(self._metadata_value["settings"]["chain"],
-                                        "warmup" if phase else "posterior", values, seen, trace_limit)
+                trace = EvaluationTrace(
+                    self._metadata_value["settings"]["chain"],
+                    "warmup" if phase else "posterior",
+                    values,
+                    seen,
+                    trace_limit,
+                )
             fit = self._make_fit(raw, before, phase, coords, dims, (self.state,))
             result = (
                 _warmup_tree(fit, before, self._metadata_value["settings"]["warmup"])

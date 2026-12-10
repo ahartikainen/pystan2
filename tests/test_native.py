@@ -1613,7 +1613,9 @@ def test_native_checkpoint_run_sampling(models, tmp_path, algorithm, rolling, na
         expected = read_checkpoint(baseline.save(tmp_path / "baseline.zip"))[1]
     directory = tmp_path / "run"
     policy = CheckpointRetention(keep_last=1, keep_initial=False) if rolling else None
-    with model.checkpoint_run(directory, data, parallel_chains=2, retention=policy, **options) as run:
+    with model.checkpoint_run(
+        directory, data, parallel_chains=2, retention=policy, **options
+    ) as run:
         run.warmup(9, block_size=4, native_trace_limit=native_trace_limit)
     with model.resume_run(directory) as run:
         run.warmup(block_size=7, native_trace_limit=native_trace_limit)
@@ -1624,7 +1626,9 @@ def test_native_checkpoint_run_sampling(models, tmp_path, algorithm, rolling, na
         fit = run.fit()
         assert fit.chain_ids == (3, 5)
         assert fit.num_draws_warmup == 40
-        np.testing.assert_array_equal(fit.draws(inc_warmup=True), np.concatenate((warmup, posterior)))
+        np.testing.assert_array_equal(
+            fit.draws(inc_warmup=True), np.concatenate((warmup, posterior))
+        )
         assert read_checkpoint(run.checkpoint_path)[1] == expected
         assert [event.phase for event in events] == ["posterior", "posterior"]
         for j, chain in enumerate(fit.chain_ids):
@@ -1698,15 +1702,21 @@ def test_native_checkpoint_run_other_methods(models, tmp_path, method, rolling, 
     policy = CheckpointRetention(keep_last=1, keep_initial=False) if rolling else None
     with model.checkpoint_run(directory, data, method=method, retention=policy, **options) as run:
         if method == "vi":
-            run.adapt(7, block_size=3, trace_steps=trace_steps, native_trace_limit=native_trace_limit)
+            run.adapt(
+                7, block_size=3, trace_steps=trace_steps, native_trace_limit=native_trace_limit
+            )
         else:
             run.advance(1, trace_steps=trace_steps, native_trace_limit=native_trace_limit)
     with model.resume_run(directory) as run:
         if method == "vi":
             run.adapt(block_size=17, trace_steps=trace_steps, native_trace_limit=native_trace_limit)
-            run.advance(6, block_size=2, trace_steps=trace_steps, native_trace_limit=native_trace_limit)
+            run.advance(
+                6, block_size=2, trace_steps=trace_steps, native_trace_limit=native_trace_limit
+            )
         else:
-            run.advance(5, block_size=2, trace_steps=trace_steps, native_trace_limit=native_trace_limit)
+            run.advance(
+                5, block_size=2, trace_steps=trace_steps, native_trace_limit=native_trace_limit
+            )
         assert read_checkpoint(run.checkpoint_path)[1] == expected
         traces = list(run.iter_diagnostics(phase="advance"))
         assert traces
@@ -1717,10 +1727,20 @@ def test_native_checkpoint_run_other_methods(models, tmp_path, method, rolling, 
             kinds = {int(k) for t in batches for k in t.values[:, 1]}
             required = {
                 "optimizer": {EvaluationKind.OPTIMIZER_EVALUATION},
-                "vi": {EvaluationKind.ADVI_GRADIENT_SAMPLE, EvaluationKind.ADVI_DENSITY_SAMPLE,
-                       EvaluationKind.ADVI_GRADIENT, EvaluationKind.ADVI_ELBO},
-                "pathfinder": {EvaluationKind.PATHFINDER_DENSITY, EvaluationKind.PATHFINDER_CANDIDATE},
-                "pathfinders": {EvaluationKind.PATHFINDER_DENSITY, EvaluationKind.PATHFINDER_CANDIDATE},
+                "vi": {
+                    EvaluationKind.ADVI_GRADIENT_SAMPLE,
+                    EvaluationKind.ADVI_DENSITY_SAMPLE,
+                    EvaluationKind.ADVI_GRADIENT,
+                    EvaluationKind.ADVI_ELBO,
+                },
+                "pathfinder": {
+                    EvaluationKind.PATHFINDER_DENSITY,
+                    EvaluationKind.PATHFINDER_CANDIDATE,
+                },
+                "pathfinders": {
+                    EvaluationKind.PATHFINDER_DENSITY,
+                    EvaluationKind.PATHFINDER_CANDIDATE,
+                },
             }[method]
             assert required <= kinds
             if method == "vi":

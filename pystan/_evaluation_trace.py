@@ -48,26 +48,38 @@ class EvaluationTrace:
     limit: int
     generation: int | None = None
     columns: ClassVar[tuple[str, ...]] = (
-        "iteration", "event", "trial", "status", "accepted", "step_scale",
-        "value", "gradient_norm", "auxiliary",
+        "iteration",
+        "event",
+        "trial",
+        "status",
+        "accepted",
+        "step_scale",
+        "value",
+        "gradient_norm",
+        "auxiliary",
     )
 
     def __post_init__(self):
         rows = self.values
         if (
-            type(self.task_id) is not int or self.task_id < 1
+            type(self.task_id) is not int
+            or self.task_id < 1
             or self.phase not in {"advance", "adapt", "warmup", "posterior"}
-            or type(self.limit) is not int or not 1 <= self.limit <= _MAX_EVENTS
-            or type(self.seen) is not int or self.seen < 0
+            or type(self.limit) is not int
+            or not 1 <= self.limit <= _MAX_EVENTS
+            or type(self.seen) is not int
+            or self.seen < 0
             or self.generation is not None
             and (type(self.generation) is not int or self.generation < 1)
-            or not isinstance(rows, np.ndarray) or rows.dtype != np.float64
+            or not isinstance(rows, np.ndarray)
+            or rows.dtype != np.float64
             or rows.shape != (min(self.seen, self.limit), len(self.columns))
         ):
             raise ValueError("Invalid native evaluation batch")
         iteration = rows[:, 0]
         if (
-            not np.isfinite(iteration).all() or (iteration < 1).any()
+            not np.isfinite(iteration).all()
+            or (iteration < 1).any()
             or (iteration >= 2**53).any()
             or (iteration != np.floor(iteration)).any()
             or (np.diff(iteration) < 0).any()
@@ -85,12 +97,18 @@ class EvaluationTrace:
         import xarray as xr
 
         return xr.Dataset(
-            {name: ("observation", self.values[:, i]) for i, name in enumerate(self.columns[1:], 1)},
+            {
+                name: ("observation", self.values[:, i])
+                for i, name in enumerate(self.columns[1:], 1)
+            },
             coords={"iteration": ("observation", self.values[:, 0].astype(np.int64))},
             attrs={
-                "task_id": self.task_id, "phase": self.phase,
+                "task_id": self.task_id,
+                "phase": self.phase,
                 "generation": -1 if self.generation is None else self.generation,
-                "seen": self.seen, "limit": self.limit, "truncated": int(self.truncated),
+                "seen": self.seen,
+                "limit": self.limit,
+                "truncated": int(self.truncated),
                 "event_codes": ", ".join(f"{int(k)}={k.name}" for k in EvaluationKind),
             },
         )

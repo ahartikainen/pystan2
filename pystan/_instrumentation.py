@@ -84,8 +84,10 @@ _PATCHES = {
         ),
     ),
     "variational/advi.hpp": (
-        ("#include <stan/math.hpp>",
-         '#include <stan/math.hpp>\n#include "trace_hooks.hpp"\n#include "state_trace.hpp"'),
+        (
+            "#include <stan/math.hpp>",
+            '#include <stan/math.hpp>\n#include "trace_hooks.hpp"\n#include "state_trace.hpp"',
+        ),
         (
             "elbo_init = calc_ELBO(variational, logger);",
             "elbo_init = calc_ELBO(variational, logger);\n"

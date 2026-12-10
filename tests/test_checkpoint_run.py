@@ -245,9 +245,7 @@ def test_corruption_detected(fake_model, tmp_path, filename):  # noqa: F811
 
 @pytest.mark.bridge
 def test_posterior_tail_and_export(fake_model, tmp_path, monkeypatch):  # noqa: F811
-    with fake_model.checkpoint_run(
-        tmp_path / "run", chain_ids=[7, 9], seed=2, num_warmup=4
-    ) as run:
+    with fake_model.checkpoint_run(tmp_path / "run", chain_ids=[7, 9], seed=2, num_warmup=4) as run:
         run.warmup(block_size=2)
         assert run.posterior_tail("x", 3) == {}
         run.advance(9, block_size=3)

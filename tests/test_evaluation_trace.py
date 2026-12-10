@@ -69,7 +69,9 @@ def test_pathfinder_events_and_parallel_isolation(fake_model, tmp_path, method):
     options = dict(initial=[2.0], seed=9)
     factory = fake_model.pathfinder_session if method == "pathfinder" else fake_model.pathfinders
     if method == "pathfinders":
-        options.update(initial=None, initials=[[2.0], [-1.0]], path_ids=[3, 7], num_paths=2, parallel_paths=2)
+        options.update(
+            initial=None, initials=[[2.0], [-1.0]], path_ids=[3, 7], num_paths=2, parallel_paths=2
+        )
     with factory(**options) as baseline:
         baseline.advance(5)
         expected = read_checkpoint(baseline.save(tmp_path / "baseline.zip"))[1]
@@ -103,13 +105,17 @@ def test_sampler_event_journal_exact_draws(fake_model, tmp_path, algorithm, meth
         expected = read_checkpoint(baseline.save(tmp_path / "baseline.zip"))[1]
     events = []
     path = tmp_path / "run"
-    with fake_model.checkpoint_run(path, method=method, retention=CheckpointRetention(keep_last=1), **options) as run:
+    with fake_model.checkpoint_run(
+        path, method=method, retention=CheckpointRetention(keep_last=1), **options
+    ) as run:
         run.warmup(4, block_size=2, native_trace_limit=5, on_progress=events.append)
     with fake_model.resume_run(path, on_progress=events.append) as run:
         run.warmup(native_trace_limit=1000)
         run.advance(6, block_size=2, native_trace_limit=1000)
         assert read_checkpoint(run.checkpoint_path)[1] == expected
-        np.testing.assert_array_equal(run.fit().draws(inc_warmup=True), np.concatenate((warmup, posterior)))
+        np.testing.assert_array_equal(
+            run.fit().draws(inc_warmup=True), np.concatenate((warmup, posterior))
+        )
         assert run.verify() == 7
         assert run.storage().diagnostic_bytes > 0
         assert run.retained_checkpoints == (0, 6)
@@ -188,8 +194,14 @@ def test_native_events_notebook(fake_model, widget_stub, tmp_path):
     async def exercise():
         path = tmp_path / "run"
         dashboard = CheckpointNotebookInference(
-            fake_model, path, method="optimizer", initial=[2.0],
-            steps=4, block_size=2, native_trace_limit=3, auto_result=False,
+            fake_model,
+            path,
+            method="optimizer",
+            initial=[2.0],
+            steps=4,
+            block_size=2,
+            native_trace_limit=3,
+            auto_result=False,
         )
         try:
             dashboard.start()

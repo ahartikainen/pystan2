@@ -193,8 +193,14 @@ class CheckpointNotebookInference:
         self.more_button.on_click(lambda _: self._action(self.more_steps))
         self.save_button.on_click(lambda _: self._action(self._start_export))
         self._controls = widgets.HBox(
-            [self.steps_field, self.block_field, self.trace_field, self.trace_phase,
-             self.trace_steps, self.native_trace_field],
+            [
+                self.steps_field,
+                self.block_field,
+                self.trace_field,
+                self.trace_phase,
+                self.trace_steps,
+                self.native_trace_field,
+            ],
             layout=widgets.Layout(flex_flow="row wrap"),
         )
         self._buttons = widgets.HBox(
@@ -266,11 +272,14 @@ class CheckpointNotebookInference:
         attached = self._run is not None
         self.start_button.disabled = busy or attached
         self.pause_button.disabled = not busy or self.state != "running"
-        self.resume_button.disabled = busy or not attached or not (
-            self._remaining or self.state == "failed"
+        self.resume_button.disabled = (
+            busy or not attached or not (self._remaining or self.state == "failed")
         )
-        self.more_button.disabled = busy or not attached or bool(self._remaining) or (
-            self.state == "failed" or self._terminated
+        self.more_button.disabled = (
+            busy
+            or not attached
+            or bool(self._remaining)
+            or (self.state == "failed" or self._terminated)
         )
         self.more_button.description = (
             "More draws" if attached and self._run.kind in _SAMPLERS else "More steps"
@@ -458,7 +467,9 @@ class CheckpointNotebookInference:
             if trace and key != self._trace_key:
                 try:
                     if run.kind in _SAMPLERS and phase == "posterior":
-                        tails = await asyncio.to_thread(run.posterior_tail, trace, self._trace_points)
+                        tails = await asyncio.to_thread(
+                            run.posterior_tail, trace, self._trace_points
+                        )
                     else:
                         if run.kind not in _SAMPLERS and states:
                             column = "lp" if trace == "lp__" else trace
@@ -480,10 +491,13 @@ class CheckpointNotebookInference:
             if self._closed:
                 return
             self.evaluation_view.value = (
-                "<b>Native events, latest committed block:</b> " + "; ".join(
+                "<b>Native events, latest committed block:</b> "
+                + "; ".join(
                     f"Task {task}: {kept}/{seen} recorded" + (" (truncated)" if kept < seen else "")
                     for task, kept, seen in self._evaluation_summary
-                ) if self._evaluation_summary else ""
+                )
+                if self._evaluation_summary
+                else ""
             )
             self._rows, self._rows_generation = rows, status.committed_blocks
             remaining = self._remaining

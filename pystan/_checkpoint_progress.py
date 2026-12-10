@@ -97,8 +97,12 @@ def _state_metrics(kind, state):
             elbo=state.elbo,
             elbo_iteration=state.elbo_iteration,
             eta=state.eta,
-            mean_gradient_norm=None if state.adapting else float(np.linalg.norm(state.mean_gradient)),
-            scale_gradient_norm=None if state.adapting else float(np.linalg.norm(state.scale_gradient)),
+            mean_gradient_norm=None
+            if state.adapting
+            else float(np.linalg.norm(state.mean_gradient)),
+            scale_gradient_norm=None
+            if state.adapting
+            else float(np.linalg.norm(state.scale_gradient)),
         )
         adapt = state.adaptation
         row.update(
@@ -147,7 +151,9 @@ def _state_traces(kind, record, observations, resolution):
         values = np.asarray([[row[key] for key in columns] for row in rows], dtype=np.float64)
         values.setflags(write=False)
         traces.append(
-            CheckpointTrace(record["index"], record["phase"], _METHOD[kind], task, resolution, columns, values)
+            CheckpointTrace(
+                record["index"], record["phase"], _METHOD[kind], task, resolution, columns, values
+            )
         )
     return tuple(traces)
 
@@ -158,7 +164,7 @@ def _sampling_traces(record, ids, columns, raw):
     for j, task in enumerate(ids):
         values = np.empty((len(raw), len(columns) + 1), dtype=np.float64)
         values[:, 0] = np.arange(record["start"] + 1, record["start"] + len(raw) + 1)
-        values[:, 1:] = raw[:, j, :len(columns)]
+        values[:, 1:] = raw[:, j, : len(columns)]
         values.setflags(write=False)
         traces.append(
             CheckpointTrace(
@@ -212,5 +218,10 @@ def _event(kind, status, snapshot, traces):
             total = 5 * state.adaptation.iterations_per_candidate
         tasks.append(ProgressEvent(task, phase, completed, total, saved, _METHOD[kind], metrics))
     return CheckpointEvent(
-        status.committed_blocks, phase, status.requested, status.committed_budget, tuple(tasks), traces
+        status.committed_blocks,
+        phase,
+        status.requested,
+        status.committed_budget,
+        tuple(tasks),
+        traces,
     )

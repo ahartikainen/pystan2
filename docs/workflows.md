@@ -751,9 +751,7 @@ on disk. Continue with the same model binary, data, tuning and RNG, including
 across Python processes. This layer does not change native ABI 22.
 
 ```python
-with model.checkpoint_run(
-    "chain-run", data, chains=4, num_warmup=500, seed=42
-) as run:
+with model.checkpoint_run("chain-run", data, chains=4, num_warmup=500, seed=42) as run:
     run.warmup(block_size=25)
     run.advance(500, block_size=50)
     print(run.status, run.checkpoint_path)
@@ -850,9 +848,7 @@ Select an opt-in rolling policy when creating a run:
 from pystan import CheckpointRetention
 
 policy = CheckpointRetention(keep_last=2, keep_every=20, keep_initial=True)
-with model.checkpoint_run(
-    "rolling-run", data, chains=4, num_warmup=500, retention=policy
-) as run:
+with model.checkpoint_run("rolling-run", data, chains=4, num_warmup=500, retention=policy) as run:
     run.warmup(block_size=25)
     run.advance(1000, block_size=50)
     print(run.retained_checkpoints)
@@ -943,8 +939,13 @@ def progress(event):
 
 
 with model.checkpoint_run(
-    "telemetry", data, chains=4, num_warmup=500, seed=42,
-    retention=CheckpointRetention(keep_last=2), on_progress=progress,
+    "telemetry",
+    data,
+    chains=4,
+    num_warmup=500,
+    seed=42,
+    retention=CheckpointRetention(keep_last=2),
+    on_progress=progress,
 ) as run:
     run.warmup(block_size=25)
     run.advance(1000, block_size=50)
@@ -979,7 +980,11 @@ step, without changing its transaction boundaries:
 
 ```python
 with model.checkpoint_run(
-    "vi-telemetry", data, method="vi", seed=42, defer_adaptation=True,
+    "vi-telemetry",
+    data,
+    method="vi",
+    seed=42,
+    defer_adaptation=True,
     retention=CheckpointRetention(keep_last=2),
 ) as run:
     run.adapt(block_size=20, trace_steps=True)
@@ -1124,11 +1129,15 @@ when the dashboard is idle:
 
 ```python
 large = model.notebook(
-    checkpoint_dir="chain-run", resume=True, steps=10000,
-    auto_result=False, auto_start=True,
+    checkpoint_dir="chain-run",
+    resume=True,
+    steps=10000,
+    auto_result=False,
+    auto_start=True,
 )
 await large.wait()  # No automatic result allocation.
 import asyncio
+
 fit = await asyncio.to_thread(large.run.fit, draws_path="combined.npy")
 await large.aclose()
 ```
@@ -1154,8 +1163,7 @@ with model.optimizer(data, seed=42) as optimizer:
     state, trace = optimizer.advance_traced(10, max_events=5000)
     evaluations = trace.to_xarray()
 
-with model.checkpoint_run("trace-run", data, chains=4, seed=42,
-                          num_warmup=500) as run:
+with model.checkpoint_run("trace-run", data, chains=4, seed=42, num_warmup=500) as run:
     run.warmup(block_size=25, native_trace_limit=20000)
     run.advance(100, block_size=25, native_trace_limit=20000)
     for trace in run.iter_evaluations(phase="posterior"):

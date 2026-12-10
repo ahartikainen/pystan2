@@ -128,12 +128,16 @@ def _journal(model, data, root, options, warmup, draws, block_size, policy, rss_
         identity = _identity(fit)
         del fit
         gc.collect()
-        fit, timings["fit_mmap"] = _measure(lambda: run.fit(draws_path=root / "fit.npy"), rss_interval)
+        fit, timings["fit_mmap"] = _measure(
+            lambda: run.fit(draws_path=root / "fit.npy"), rss_interval
+        )
         if _identity(fit) != identity:
             raise AssertionError("Memory-mapped result differs from the in-memory result")
         del fit
         gc.collect()
-        identity["state_sha256"] = hashlib.sha256(read_checkpoint(run.checkpoint_path)[1]).hexdigest()
+        identity["state_sha256"] = hashlib.sha256(
+            read_checkpoint(run.checkpoint_path)[1]
+        ).hexdigest()
         _, timings["verify"] = _measure(run.verify, rss_interval)
         _, timings["compact"] = _measure(
             lambda: run.compact(CheckpointRetention(keep_last=1, keep_initial=False)), rss_interval
@@ -174,7 +178,9 @@ def benchmark(
 ):
     """Run exact-equivalence comparisons with one compiled model on one host."""
     if min(chains, warmup, repeats, keep_last) < 1 or draws < 2:
-        raise ValueError("Positive chains, warmup, repeats, keep_last and at least two draws required")
+        raise ValueError(
+            "Positive chains, warmup, repeats, keep_last and at least two draws required"
+        )
     if not block_sizes or any(size < 1 for size in block_sizes):
         raise ValueError("Positive block sizes required")
     if rss_interval is not None and rss_interval <= 0:
@@ -205,7 +211,9 @@ def benchmark(
             for i, (size, policy) in enumerate(order):
                 case = root / str(i)
                 case.mkdir()
-                entry = _journal(model, data, case, options, warmup, draws, size, policy, rss_interval)
+                entry = _journal(
+                    model, data, case, options, warmup, draws, size, policy, rss_interval
+                )
                 if entry["identity"] != direct["identity"]:
                     raise AssertionError(
                         f"Checkpoint equivalence failed: {entry['variant']}, block {size}"
