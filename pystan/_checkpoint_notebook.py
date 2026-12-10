@@ -11,6 +11,7 @@ from pathlib import Path
 from ._checkpoint_progress import _METHOD as _TRACE_METHOD
 from ._checkpoint_progress import _state_metrics, _states, _task_id, _trace_metrics
 from ._checkpoint_run import _METHODS, _SAMPLERS
+from ._evaluation_trace import _MAX_EVENTS, _limit
 from ._notebook import _close_widgets, _trace_html
 from .model import _int
 
@@ -100,6 +101,7 @@ class CheckpointNotebookInference:
         trace_points=250,
         trace_phase="auto",
         trace_steps=False,
+        native_trace_limit=None,
         on_progress=None,
         auto_result=True,
         result_options=None,
@@ -125,6 +127,10 @@ class CheckpointNotebookInference:
             raise ValueError("Invalid trace_phase")
         if type(trace_steps) is not bool:
             raise TypeError("trace_steps must be a bool")
+        if native_trace_limit is not None:
+            native_trace_limit = _limit(native_trace_limit)
+            if trace_steps:
+                raise ValueError("Choose trace_steps or native_trace_limit, not both")
         if on_progress is not None and not callable(on_progress):
             raise TypeError("on_progress must be callable or None")
         self._on_progress = on_progress
@@ -143,6 +149,7 @@ class CheckpointNotebookInference:
         self._active_phase = None
         self._terminated = False
         self._rows_generation = None
+        self._evaluation_summary = ()
         self._rows, self._tails = {}, {}
         self._trace_key = None
         self._trace_name = None
@@ -161,6 +168,9 @@ class CheckpointNotebookInference:
             options=_TRACE_PHASES, value=trace_phase, description="Trace phase"
         )
         self.trace_steps = widgets.Checkbox(value=trace_steps, description="Record each step")
+        self.native_trace_field = widgets.BoundedIntText(
+            value=native_trace_limit or 0, min=0, max=_MAX_EVENTS, description="Native events"
+        )
         self.checkpoint_field = widgets.Text(value="", description="Export path")
         self.start_button = widgets.Button(
             description="Open run" if resume else "Start run", button_style="primary"
@@ -175,6 +185,7 @@ class CheckpointNotebookInference:
         self.status = widgets.HTML(value=f"<b>Ready.</b> {escape(str(self.directory))}")
         self.progress = widgets.HTML()
         self.trace_view = widgets.HTML()
+        self.evaluation_view = widgets.HTML()
         self.checkpoint_status = widgets.HTML()
         self.start_button.on_click(lambda _: self._action(self.start))
         self.pause_button.on_click(lambda _: self.pause())
@@ -182,7 +193,8 @@ class CheckpointNotebookInference:
         self.more_button.on_click(lambda _: self._action(self.more_steps))
         self.save_button.on_click(lambda _: self._action(self._start_export))
         self._controls = widgets.HBox(
-            [self.steps_field, self.block_field, self.trace_field, self.trace_phase, self.trace_steps],
+            [self.steps_field, self.block_field, self.trace_field, self.trace_phase,
+             self.trace_steps, self.native_trace_field],
             layout=widgets.Layout(flex_flow="row wrap"),
         )
         self._buttons = widgets.HBox(
@@ -205,6 +217,7 @@ class CheckpointNotebookInference:
                 self._buttons,
                 self.progress,
                 self.trace_view,
+                self.evaluation_view,
                 self._exports,
                 self.checkpoint_status,
             ]
@@ -249,6 +262,7 @@ class CheckpointNotebookInference:
         if self._closed:
             return
         self.trace_steps.disabled = busy
+        self.native_trace_field.disabled = busy
         attached = self._run is not None
         self.start_button.disabled = busy or attached
         self.pause_button.disabled = not busy or self.state != "running"
@@ -333,6 +347,7 @@ class CheckpointNotebookInference:
             phase=phase,
             block_size=size,
             trace_steps=self.trace_steps.value,
+            native_trace_limit=self.native_trace_field.value or None,
             on_progress=self._on_progress,
         )
         self._active_phase = phase
@@ -457,8 +472,19 @@ class CheckpointNotebookInference:
                 else:
                     self._missing = False
                 self._tails, self._trace_key = tails, key
+            if self._rows_generation != status.committed_blocks:
+                batches = await asyncio.to_thread(run.evaluations_at, status.committed_blocks)
+                summary = tuple((t.task_id, len(t.values), t.seen) for t in batches)
+                del batches
+                self._evaluation_summary = summary
             if self._closed:
                 return
+            self.evaluation_view.value = (
+                "<b>Native events, latest committed block:</b> " + "; ".join(
+                    f"Task {task}: {kept}/{seen} recorded" + (" (truncated)" if kept < seen else "")
+                    for task, kept, seen in self._evaluation_summary
+                ) if self._evaluation_summary else ""
+            )
             self._rows, self._rows_generation = rows, status.committed_blocks
             remaining = self._remaining
             if self._active_phase == "advance" and status.phase == "advance":
@@ -561,6 +587,7 @@ class CheckpointNotebookInference:
                 self.trace_field,
                 self.trace_phase,
                 self.trace_steps,
+                self.native_trace_field,
                 self.checkpoint_field,
                 self.start_button,
                 self.pause_button,
@@ -571,6 +598,7 @@ class CheckpointNotebookInference:
                 self.status,
                 self.progress,
                 self.trace_view,
+                self.evaluation_view,
                 self.checkpoint_status,
                 self._controls,
                 self._buttons,

@@ -210,6 +210,33 @@ class _ExplicitSession:
         """Perform one native step (unless the algorithm has terminated)."""
         return self.advance(1)
 
+    def _traced_step(self, n, max_events, phase):
+        from ._evaluation_trace import EvaluationTrace, _limit
+
+        limit = _limit(max_events)
+        n = _int(n, "n", 1)
+        with self._lock:
+            self._require_open()
+            kind = self._metadata_value["kind"]
+            if kind not in {"optimizer", "variational", "pathfinder"}:
+                raise ValueError("Native evaluation tracing is not supported for this algorithm")
+            if kind == "variational":
+                snapshot = self.state
+                if snapshot.adapting != (phase == "adapt"):
+                    raise ValueError("Use adapt_traced during deferred eta adaptation only")
+                if phase == "adapt":
+                    n = min(n, snapshot.adaptation.remaining_upper_bound)
+            elif phase != "advance":
+                raise ValueError("Only ADVI supports an adaptation trace")
+            rows, seen = self._native.step_trace(n, limit)
+            task = self._metadata_value["settings"].get("chain", 1)
+            trace = EvaluationTrace(task, phase, rows, seen, limit)
+            return self.state, trace
+
+    def advance_traced(self, n=1, *, max_events=10000):
+        """Advance and return (state, bounded native evaluation trace)."""
+        return self._traced_step(n, max_events, "advance")
+
     def save(self, path, *, overwrite=False):
         """Atomically save all numerical algorithm state, not just its position."""
         with self._lock:

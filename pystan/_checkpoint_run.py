@@ -7,7 +7,7 @@ import shutil
 import tempfile
 from concurrent.futures import Future
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event, RLock, Thread, current_thread
 
@@ -33,6 +33,7 @@ from ._checkpoint_retention import (
     _policy,
     _save_policy,
 )
+from ._evaluation_trace import EvaluationTrace, _limit
 from ._optimizer_state import load_checkpoint
 from ._result_io import _SCHEMA, _decode, _encode, _from_result_manifest, _result_manifest
 from ._sampler_state import _warmup_tree
@@ -55,6 +56,7 @@ _SAMPLERS = {"sampler", "sampler_collection"}
 _KINDS = _SAMPLERS | {"optimizer", "variational", "pathfinder", "pathfinder_collection"}
 _SCHEMA_RUN = 1
 _TRACE_SCHEMA_RUN = 2
+_EVALUATION_SCHEMA_RUN = 3
 
 
 @dataclass(frozen=True)
@@ -176,6 +178,32 @@ def _read_traces(path, record):
     return tuple(traces)
 
 
+def _write_evaluations(path, traces):
+    payload = [
+        {"task_id": t.task_id, "seen": t.seen, "limit": t.limit, "values": t.values}
+        for t in traces
+    ]
+    _write_file(path, _checkpoint.canonical_json(_encode(payload)))
+
+
+def _read_evaluations(path, record):
+    _verify(path, record["evaluation_sha256"])
+    payload = _decode(json.loads(path.read_bytes()))
+    if not isinstance(payload, list) or not payload:
+        raise ValueError("Invalid native evaluation archive")
+    result = []
+    ids = set()
+    for row in payload:
+        if not isinstance(row, dict) or set(row) != {"task_id", "seen", "limit", "values"}:
+            raise ValueError("Invalid native evaluation archive fields")
+        trace = EvaluationTrace(phase=record["phase"], generation=record["index"], **row)
+        if trace.task_id in ids:
+            raise ValueError("Duplicate native evaluation task")
+        ids.add(trace.task_id)
+        result.append(trace)
+    return tuple(result)
+
+
 def _folder(root, index):
     return root / f"{index:012d}"
 
@@ -193,6 +221,13 @@ def _records(root):
         checksum = record.pop("sha256", None)
         if checksum != _checkpoint.digest(_checkpoint.canonical_json(record)):
             raise ValueError("Checkpoint run commit checksum mismatch")
+        schema = record.get("schema")
+        sampling = record.get("kind") in _SAMPLERS
+        extra = set()
+        if schema == _TRACE_SCHEMA_RUN or (schema == _EVALUATION_SCHEMA_RUN and not sampling):
+            extra.add("trace_sha256")
+        if schema == _EVALUATION_SCHEMA_RUN:
+            extra.add("evaluation_sha256")
         if (
             set(record) != {
                 "schema",
@@ -205,8 +240,8 @@ def _records(root):
                 "state_sha256",
                 "output_sha256",
                 "previous",
-            } | ({"trace_sha256"} if record.get("schema") == _TRACE_SCHEMA_RUN else set())
-            or record["schema"] not in {_SCHEMA_RUN, _TRACE_SCHEMA_RUN}
+            } | extra
+            or schema not in {_SCHEMA_RUN, _TRACE_SCHEMA_RUN, _EVALUATION_SCHEMA_RUN}
             or record["index"] != i
             or record["kind"] not in _KINDS
             or not all(
@@ -236,9 +271,12 @@ def _records(root):
             not valid
             or bool(record["output_sha256"]) != bool(record["rows"])
             or bool(record["rows"]) != (folder / "draws.npz").is_file()
-            or (record["schema"] == _TRACE_SCHEMA_RUN) != bool(record.get("trace_sha256"))
+            or ("trace_sha256" in extra) != bool(record.get("trace_sha256"))
             or bool(record.get("trace_sha256")) != (folder / "diagnostics.json").is_file()
-            or (sampling and record["schema"] == _TRACE_SCHEMA_RUN)
+            or (schema == _EVALUATION_SCHEMA_RUN) != bool(record.get("evaluation_sha256"))
+            or bool(record.get("evaluation_sha256")) != (folder / "evaluations.json").is_file()
+            or (schema == _EVALUATION_SCHEMA_RUN and i == 0)
+            or (sampling and schema == _TRACE_SCHEMA_RUN)
         ):
             raise ValueError("Invalid checkpoint run generation contents")
         record["sha256"] = checksum
@@ -344,7 +382,7 @@ class CheckpointRun:
         self._session = session
         self._snapshot = state
 
-    def _commit(self, phase, budget, fit, observations=None):
+    def _commit(self, phase, budget, fit, observations=None, evaluations=()):
         # One atomic directory publication is the transaction boundary. Never
         # publish output ahead of its corresponding native RNG state (or vice versa).
         index = len(self._records)
@@ -387,6 +425,17 @@ class CheckpointRun:
                 _write_traces(stage / "diagnostics.json", traces)
                 record["schema"] = _TRACE_SCHEMA_RUN
                 record["trace_sha256"] = _hash_file(stage / "diagnostics.json")
+            if evaluations:
+                evaluations = tuple(replace(t, generation=index) for t in evaluations)
+                if any(t.phase != phase for t in evaluations):
+                    raise RuntimeError("Wrong native evaluation phase")
+                if {t.task_id for t in evaluations} != {
+                    _task_id(state, i) for i, state in enumerate(_states(snapshot))
+                } or len({t.task_id for t in evaluations}) != len(evaluations):
+                    raise RuntimeError("Incomplete native evaluation tasks")
+                _write_evaluations(stage / "evaluations.json", evaluations)
+                record["schema"] = _EVALUATION_SCHEMA_RUN
+                record["evaluation_sha256"] = _hash_file(stage / "evaluations.json")
             record["sha256"] = _checkpoint.digest(_checkpoint.canonical_json(record))
             _write_file(stage / "commit.json", _checkpoint.canonical_json(record))
             with self._lock:
@@ -505,14 +554,32 @@ class CheckpointRun:
             _observe(self.kind, snapshot, observations, skip=done)
         return observations
 
-    def _work(self, future, n, size, phase, callback, trace_steps):
+    def _work(self, future, n, size, phase, callback, trace_steps, native_trace_limit):
         try:
             remaining = n
             while remaining and not self._stop.is_set() and not self._terminal(phase):
                 count = min(remaining, size)
                 fit = None
                 observations = None
-                if phase == "warmup":
+                evaluations = ()
+                if native_trace_limit is not None:
+                    if phase == "warmup":
+                        result, evaluations = self._session._warmup(
+                            count, raw_fit=True, trace_limit=native_trace_limit
+                        )
+                    elif phase == "adapt":
+                        result, evaluations = self._session.adapt_traced(
+                            count, max_events=native_trace_limit
+                        )
+                    else:
+                        result, evaluations = self._session.advance_traced(
+                            count, max_events=native_trace_limit
+                        )
+                    if isinstance(evaluations, EvaluationTrace):
+                        evaluations = (evaluations,)
+                    if self.kind in _SAMPLERS:
+                        fit = result
+                elif phase == "warmup":
                     fit = self._session._warmup(count, raw_fit=True)
                 elif trace_steps and self.kind not in _SAMPLERS:
                     observations = self._step_observations(count, phase)
@@ -527,6 +594,7 @@ class CheckpointRun:
                     count,
                     fit,
                     observations=observations,
+                    **({"evaluations": evaluations} if evaluations else {}),
                 )
                 remaining -= count
                 if callback is not None:
@@ -536,6 +604,10 @@ class CheckpointRun:
                                 record, fit.chain_ids, fit._layout.diagnostics, fit.draws()
                             )
                         event = _event(self.kind, self.status, self._snapshot, traces)
+                        if evaluations:
+                            event = replace(event, evaluations=tuple(
+                                replace(t, generation=record["index"]) for t in evaluations
+                            ))
                         callback(event)
                     except BaseException as exc:
                         # Observers cannot roll back an already committed block.
@@ -552,13 +624,16 @@ class CheckpointRun:
         else:
             future.set_result(status)
 
-    def submit(self, n=None, *, block_size=100, phase="advance", on_progress=None, trace_steps=False):
+    def submit(self, n=None, *, block_size=100, phase="advance", on_progress=None,
+               trace_steps=False, native_trace_limit=None):
         """Start a background job; returns a concurrent.futures.Future[RunStatus].
 
         Use asyncio.wrap_future in an async application. Future.cancel() cannot
         stop a running job; call pause() to stop at the next committed boundary.
         on_progress receives a CheckpointEvent per committed block on the worker.
         trace_steps records each completed non-sampler step within the block.
+        native_trace_limit records up to that many internal events per task and
+        block (with an exact emitted-event count even when truncated).
         """
         size = _int(block_size, "block_size", 1)
         callback = self._on_progress if on_progress is None else on_progress
@@ -566,6 +641,10 @@ class CheckpointRun:
             raise TypeError("on_progress must be callable or None")
         if type(trace_steps) is not bool:
             raise TypeError("trace_steps must be a bool")
+        if native_trace_limit is not None:
+            native_trace_limit = _limit(native_trace_limit)
+            if trace_steps:
+                raise ValueError("Choose trace_steps or native_trace_limit, not both")
         with self._lock:
             self._require_idle()
             n = self._budget_for(n, phase)
@@ -576,7 +655,7 @@ class CheckpointRun:
             self._future = future
             self._thread = Thread(
                 target=self._work,
-                args=(future, n, size, phase, callback, trace_steps),
+                args=(future, n, size, phase, callback, trace_steps, native_trace_limit),
                 name="pystan-checkpoint-run",
             )
             try:
@@ -594,27 +673,33 @@ class CheckpointRun:
             self.pause()
             raise
 
-    def advance(self, n=1, *, block_size=100, on_progress=None, trace_steps=False):
+    def advance(self, n=1, *, block_size=100, on_progress=None,
+                trace_steps=False, native_trace_limit=None):
         """Synchronously advance up to n main-phase steps in committed blocks."""
         return self._wait(
             self.submit(
-                n, block_size=block_size, phase="advance", on_progress=on_progress, trace_steps=trace_steps
+                n, block_size=block_size, phase="advance", on_progress=on_progress,
+                trace_steps=trace_steps, native_trace_limit=native_trace_limit
             )
         )
 
-    def warmup(self, n=None, *, block_size=100, on_progress=None, trace_steps=False):
+    def warmup(self, n=None, *, block_size=100, on_progress=None,
+                trace_steps=False, native_trace_limit=None):
         """Synchronously commit up to n adaptive sampler transitions per chain."""
         return self._wait(
             self.submit(
-                n, block_size=block_size, phase="warmup", on_progress=on_progress, trace_steps=trace_steps
+                n, block_size=block_size, phase="warmup", on_progress=on_progress,
+                trace_steps=trace_steps, native_trace_limit=native_trace_limit
             )
         )
 
-    def adapt(self, n=None, *, block_size=100, on_progress=None, trace_steps=False):
+    def adapt(self, n=None, *, block_size=100, on_progress=None,
+                trace_steps=False, native_trace_limit=None):
         """Synchronously commit deferred ADVI eta-search updates."""
         return self._wait(
             self.submit(
-                n, block_size=block_size, phase="adapt", on_progress=on_progress, trace_steps=trace_steps
+                n, block_size=block_size, phase="adapt", on_progress=on_progress,
+                trace_steps=trace_steps, native_trace_limit=native_trace_limit
             )
         )
 
@@ -719,6 +804,8 @@ class CheckpointRun:
                     draw_bytes += (folder / "draws.npz").stat().st_size
                 if record.get("trace_sha256"):
                     diagnostic_bytes += (folder / "diagnostics.json").stat().st_size
+                if record.get("evaluation_sha256"):
+                    diagnostic_bytes += (folder / "evaluations.json").stat().st_size
                 metadata_bytes += (folder / "commit.json").stat().st_size
             count = len(self._records)
             return CheckpointStorage(
@@ -807,7 +894,26 @@ class CheckpointRun:
                     _verify(folder / "draws.npz", record["output_sha256"])
                 if record.get("trace_sha256"):
                     _read_traces(folder / "diagnostics.json", record)
+                if record.get("evaluation_sha256"):
+                    _read_evaluations(folder / "evaluations.json", record)
             return len(records)
+
+    def evaluations_at(self, generation):
+        """Return internal native event batches for a committed generation."""
+        generation = _int(generation, "generation", 0)
+        with self._lock:
+            record = self._records[generation]
+            if not record.get("evaluation_sha256"):
+                return ()
+            return _read_evaluations(_folder(self.directory, generation) / "evaluations.json", record)
+
+    def iter_evaluations(self, *, phase=None):
+        """Stream internal events from committed blocks, including retired states."""
+        with self._lock:
+            records = tuple(self._records[1:])
+        for record in records:
+            if phase is None or record["phase"] == phase:
+                yield from self.evaluations_at(record["index"])
 
     def diagnostics_at(self, generation):
         """Return detached diagnostic batches for one committed generation.

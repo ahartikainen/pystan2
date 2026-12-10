@@ -1588,9 +1588,10 @@ def test_native_explicit_pathfinder_collection(models, tmp_path):
 
 @pytest.mark.parametrize("algorithm", ["nuts", "hmc"])
 @pytest.mark.parametrize("rolling", [False, True])
-def test_native_checkpoint_run_sampling(models, tmp_path, algorithm, rolling):
+@pytest.mark.parametrize("native_trace_limit", [None, 100000])
+def test_native_checkpoint_run_sampling(models, tmp_path, algorithm, rolling, native_trace_limit):
     """The transaction layer must not alter real Stan transitions or output."""
-    from pystan import CheckpointRetention
+    from pystan import CheckpointRetention, EvaluationKind
     from pystan._checkpoint import read_checkpoint
 
     model = models[0]
@@ -1613,13 +1614,13 @@ def test_native_checkpoint_run_sampling(models, tmp_path, algorithm, rolling):
     directory = tmp_path / "run"
     policy = CheckpointRetention(keep_last=1, keep_initial=False) if rolling else None
     with model.checkpoint_run(directory, data, parallel_chains=2, retention=policy, **options) as run:
-        run.warmup(9, block_size=4)
+        run.warmup(9, block_size=4, native_trace_limit=native_trace_limit)
     with model.resume_run(directory) as run:
-        run.warmup(block_size=7)
-        run.advance(3, block_size=2)
+        run.warmup(block_size=7, native_trace_limit=native_trace_limit)
+        run.advance(3, block_size=2, native_trace_limit=native_trace_limit)
     events = []
     with model.resume_run(directory, on_progress=events.append) as run:
-        run.advance(5, block_size=3)
+        run.advance(5, block_size=3, native_trace_limit=native_trace_limit)
         fit = run.fit()
         assert fit.chain_ids == (3, 5)
         assert fit.num_draws_warmup == 40
@@ -1631,6 +1632,25 @@ def test_native_checkpoint_run_sampling(models, tmp_path, algorithm, rolling):
             rows = np.concatenate([t.values for t in traces])
             np.testing.assert_array_equal(rows[:, 0], np.arange(41, 49))
             np.testing.assert_array_equal(rows[:, 1:], posterior[:, j, : rows.shape[1] - 1])
+        if native_trace_limit is not None:
+            for j, chain in enumerate(fit.chain_ids):
+                batches = [t for t in run.iter_evaluations(phase="posterior") if t.task_id == chain]
+                assert batches and not any(t.truncated for t in batches)
+                rows = np.concatenate([t.values for t in batches])
+                leaves = rows[rows[:, 1] == EvaluationKind.LEAPFROG]
+                assert set(leaves[:, 0]) == set(range(41, 49))
+                assert np.isfinite(leaves[:, 5]).all()
+                if algorithm == "nuts":
+                    counts = [(leaves[:, 0] == i).sum() for i in range(41, 49)]
+                    np.testing.assert_array_equal(
+                        counts, posterior[:, j, fit.column_names.index("n_leapfrog__")]
+                    )
+                    assert EvaluationKind.NUTS_EXPANSION in rows[:, 1]
+                else:
+                    assert set(rows[:, 1]) == {EvaluationKind.LEAPFROG}
+            assert all(e.evaluations for e in events)
+        else:
+            assert not list(run.iter_evaluations())
         if rolling:
             assert run.retained_checkpoints == (run.status.committed_blocks,)
             assert run.verify() == run.status.committed_blocks + 1
@@ -1638,10 +1658,10 @@ def test_native_checkpoint_run_sampling(models, tmp_path, algorithm, rolling):
 
 @pytest.mark.parametrize("method", ["optimizer", "vi", "pathfinder", "pathfinders"])
 @pytest.mark.parametrize("rolling", [False, True])
-@pytest.mark.parametrize("trace_steps", [False, True])
-def test_native_checkpoint_run_other_methods(models, tmp_path, method, rolling, trace_steps):
+@pytest.mark.parametrize("trace_mode", ["block", "step", "native"])
+def test_native_checkpoint_run_other_methods(models, tmp_path, method, rolling, trace_mode):
     """Compare checkpointed blocks against an uninterrupted explicit algorithm."""
-    from pystan import CheckpointRetention
+    from pystan import CheckpointRetention, EvaluationKind
     from pystan._checkpoint import read_checkpoint
 
     model = models[0]
@@ -1652,6 +1672,8 @@ def test_native_checkpoint_run_other_methods(models, tmp_path, method, rolling, 
         "pathfinder": model.pathfinder_session,
         "pathfinders": model.pathfinders,
     }[method]
+    trace_steps = trace_mode == "step"
+    native_trace_limit = 100000 if trace_mode == "native" else None
     options = {"initial": [2.0], "seed": 42}
     result_options = {} if method == "optimizer" else {"draws": 12, "seed": 3}
     if method == "vi":
@@ -1676,19 +1698,33 @@ def test_native_checkpoint_run_other_methods(models, tmp_path, method, rolling, 
     policy = CheckpointRetention(keep_last=1, keep_initial=False) if rolling else None
     with model.checkpoint_run(directory, data, method=method, retention=policy, **options) as run:
         if method == "vi":
-            run.adapt(7, block_size=3, trace_steps=trace_steps)
+            run.adapt(7, block_size=3, trace_steps=trace_steps, native_trace_limit=native_trace_limit)
         else:
-            run.advance(1, trace_steps=trace_steps)
+            run.advance(1, trace_steps=trace_steps, native_trace_limit=native_trace_limit)
     with model.resume_run(directory) as run:
         if method == "vi":
-            run.adapt(block_size=17, trace_steps=trace_steps)
-            run.advance(6, block_size=2, trace_steps=trace_steps)
+            run.adapt(block_size=17, trace_steps=trace_steps, native_trace_limit=native_trace_limit)
+            run.advance(6, block_size=2, trace_steps=trace_steps, native_trace_limit=native_trace_limit)
         else:
-            run.advance(5, block_size=2, trace_steps=trace_steps)
+            run.advance(5, block_size=2, trace_steps=trace_steps, native_trace_limit=native_trace_limit)
         assert read_checkpoint(run.checkpoint_path)[1] == expected
         traces = list(run.iter_diagnostics(phase="advance"))
         assert traces
         assert all(t.resolution == ("step" if trace_steps else "block") for t in traces)
+        if native_trace_limit is not None:
+            batches = list(run.iter_evaluations(phase="advance"))
+            assert batches and not any(t.truncated for t in batches)
+            kinds = {int(k) for t in batches for k in t.values[:, 1]}
+            required = {
+                "optimizer": {EvaluationKind.OPTIMIZER_EVALUATION},
+                "vi": {EvaluationKind.ADVI_GRADIENT_SAMPLE, EvaluationKind.ADVI_DENSITY_SAMPLE,
+                       EvaluationKind.ADVI_GRADIENT, EvaluationKind.ADVI_ELBO},
+                "pathfinder": {EvaluationKind.PATHFINDER_DENSITY, EvaluationKind.PATHFINDER_CANDIDATE},
+                "pathfinders": {EvaluationKind.PATHFINDER_DENSITY, EvaluationKind.PATHFINDER_CANDIDATE},
+            }[method]
+            assert required <= kinds
+            if method == "vi":
+                assert list(run.iter_evaluations(phase="adapt"))
         assert run.storage().diagnostic_bytes > 0
         assert run.verify() == run.status.committed_blocks + 1
         if rolling:

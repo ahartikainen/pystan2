@@ -2,6 +2,7 @@
 #pragma once
 #include "service_common.hpp"
 #include "state_codec.hpp"
+#include "state_trace.hpp"
 #include "static_state_access.hpp"
 #include "adaptation_state.hpp"
 #include "rng_state.hpp"
@@ -235,6 +236,7 @@ template<class Sampler, int MetricKind, bool Adaptive, bool Static = false> clas
     mcmc.write_sample_names(current_, sampler_, model_);
     try {
       for (size_t i = 0; i < rows; ++i) {
+        ps_state_trace::context(iteration_+1);
         current_ = sampler_.transition(current_, logger_);
         // Include generated quantities in the same RNG stream as Stan's service.
         mcmc.write_sample_params(rng_, current_, sampler_, model_);

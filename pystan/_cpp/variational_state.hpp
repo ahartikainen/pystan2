@@ -1,6 +1,7 @@
 // GPL-3.0-only. Growable ADVI driver using Stan's native Q, gradients and ELBO.
 #pragma once
 #include "service_common.hpp"
+#include "state_trace.hpp"
 #include "state_codec.hpp"
 #include "rng_state.hpp"
 #include "eta_state.hpp"
@@ -56,10 +57,27 @@ template<class Q> class Variational final : public AlgorithmState {
   void require_valid() const {
     if (poisoned_) throw std::runtime_error("ADVI state failed during a step");
   }
+  void gradient_event(size_t iteration, double candidate, double eta, bool failed) {
+    if (!ps_state_trace::enabled()) return;
+    ps_state_trace::emit(iteration, ps_state_trace::advi_gradient, candidate, failed ? 1 : 0,
+        ps_state_trace::missing, eta, ps_state_trace::missing,
+        failed ? ps_state_trace::missing : grad_.mu().norm(),
+        failed ? ps_state_trace::missing : scale(grad_).norm());
+  }
+  void elbo_event(size_t iteration, double candidate, double eta, double value, bool failed) {
+    ps_state_trace::emit(iteration, ps_state_trace::advi_elbo, candidate, failed ? 1 : 0,
+        ps_state_trace::missing, eta, failed ? ps_state_trace::missing : value);
+  }
   void adapt_step() {
     // Same update and domain-error behavior as Stan 2.40 adapt_eta.
+    const size_t update = adaptation_.trials*static_cast<size_t>(config_.adapt_iterations)+adaptation_.within+1;
+    const double candidate = static_cast<double>(adaptation_.trials+1);
+    const double eta = adaptation_.candidate();
+    bool failed = false;
+    ps_state_trace::context(update, candidate, eta);
     try { advi_.calc_ELBO_grad(q_, grad_, logger_); }
-    catch (const std::domain_error&) { grad_.set_to_zero(); }
+    catch (const std::domain_error&) { grad_.set_to_zero(); failed = true; }
+    gradient_event(update, candidate, eta, failed);
     ++adaptation_.within;
     if (adaptation_.within == 1) accumulator_ += grad_.square();
     else accumulator_ = 0.9 * accumulator_ + 0.1 * grad_.square();
@@ -67,7 +85,10 @@ template<class Q> class Variational final : public AlgorithmState {
     q_ += scaled * grad_ / (1.0 + accumulator_.sqrt());
     if (adaptation_.within == static_cast<size_t>(config_.adapt_iterations)) {
       double score = EtaState::failed_elbo;
-      try { score = advi_.calc_ELBO(q_, logger_); } catch (const std::domain_error&) {}
+      bool failed_elbo = false;
+      try { score = advi_.calc_ELBO(q_, logger_); }
+      catch (const std::domain_error&) { failed_elbo = true; }
+      elbo_event(update, candidate, eta, score, failed_elbo);
       adaptation_.finish_trial(score);
       q_ = Q(initial_); grad_.set_to_zero(); accumulator_.set_to_zero();
       if (!adaptation_.active) eta_ = adaptation_.selected;
@@ -137,14 +158,19 @@ template<class Q> class Variational final : public AlgorithmState {
     try {
       for (size_t i = 0; i < count; ++i) {
         ++iteration_;
+        ps_state_trace::context(iteration_, ps_state_trace::missing, eta_);
         advi_.calc_ELBO_grad(q_, grad_, logger_);
+        gradient_event(iteration_, ps_state_trace::missing, eta_, false);
         // This is Stan's stochastic-ascent update. The caller, not a fixed
         // iteration-dependent convergence window, controls when to stop.
         if (iteration_ == 1) accumulator_ += grad_.square();
         else accumulator_ = 0.9 * accumulator_ + 0.1 * grad_.square();
         double eta_scaled = eta_ / std::sqrt(static_cast<double>(iteration_));
         q_ += eta_scaled * grad_ / (1.0 + accumulator_.sqrt());
-        if (iteration_ % config_.eval_elbo == 0) elbo_ = advi_.calc_ELBO(q_, logger_);
+        if (iteration_ % config_.eval_elbo == 0) {
+          elbo_ = advi_.calc_ELBO(q_, logger_);
+          elbo_event(iteration_, ps_state_trace::missing, eta_, elbo_, false);
+        }
         check_values();
       }
     } catch (...) { poisoned_ = true; throw; }

@@ -1439,8 +1439,16 @@ default or each completed step with `trace_steps=True`. Their separate, checksum
 archives survive native-state compaction. `CheckpointTrace.to_xarray()` exposes
 labeled observations. New non-sampling journal commits use schema 2; schema-1
 journals remain readable, but retired old snapshots cannot be reconstructed.
-No native ABI or standalone checkpoint format changes are needed. See
-[Persistent explicit inference runs](workflows.md#persistent-explicit-inference-runs)
+Optional `native_trace_limit` records internal scalar `EvaluationTrace` batches
+with `EvaluationKind` event codes. Read them through `iter_evaluations()`,
+`evaluations_at()` or `CheckpointEvent.evaluations`; convert batches using
+`to_xarray()`. Explicit sessions expose `advance_traced()` and, where
+applicable, `warmup_traced()` or `adapt_traced()`. Native-event blocks use
+journal schema 3. The trace entry points require rebuilt native extensions
+and model binaries; the ABI number and standalone checkpoint format are
+unchanged. Internal observations are not resumable mid-transition states.
+See [Internal native evaluation events](workflows.md#internal-native-evaluation-events)
+and [Persistent explicit inference runs](workflows.md#persistent-explicit-inference-runs)
 for the full lifecycle, persistence contract, and limitations.
 
 ### Disk-backed draw buffers and partial output

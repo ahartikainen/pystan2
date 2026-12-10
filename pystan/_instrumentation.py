@@ -84,7 +84,8 @@ _PATCHES = {
         ),
     ),
     "variational/advi.hpp": (
-        ("#include <stan/math.hpp>", '#include <stan/math.hpp>\n#include "trace_hooks.hpp"'),
+        ("#include <stan/math.hpp>",
+         '#include <stan/math.hpp>\n#include "trace_hooks.hpp"\n#include "state_trace.hpp"'),
         (
             "elbo_init = calc_ELBO(variational, logger);",
             "elbo_init = calc_ELBO(variational, logger);\n"
@@ -116,6 +117,84 @@ _PATCHES = {
         ),
     ),
 }
+
+
+# These anchors are from the pinned Stan 2.40.0 source. The hooks are inert
+# outside a traced explicit call. In particular, they do not consume RNG.
+_PATCHES["variational/advi.hpp"] += (
+    (
+        "elbo += log_prob;",
+        "ps_state_trace::mc_sample(ps_state_trace::advi_density_sample, "
+        "i+n_dropped_evaluations+1, false, log_prob);\n        elbo += log_prob;",
+    ),
+    (
+        "++n_dropped_evaluations;",
+        "++n_dropped_evaluations;\n        ps_state_trace::mc_sample("
+        "ps_state_trace::advi_density_sample, i+n_dropped_evaluations, true);",
+    ),
+)
+for _family in ("normal_meanfield", "normal_fullrank"):
+    _PATCHES[f"variational/families/{_family}.hpp"] = (
+        (
+            "#include <stan/model/gradient.hpp>",
+            '#include <stan/model/gradient.hpp>\n#include "state_trace.hpp"',
+        ),
+        (
+            "mu_grad += tmp_mu_grad;",
+            "if (ps_state_trace::enabled()) ps_state_trace::mc_sample("
+            "ps_state_trace::advi_gradient_sample, i+n_monte_carlo_drop+1, "
+            "false, tmp_lp, tmp_mu_grad.norm());\n        mu_grad += tmp_mu_grad;",
+        ),
+        (
+            "++n_monte_carlo_drop;",
+            "++n_monte_carlo_drop;\n        ps_state_trace::mc_sample("
+            "ps_state_trace::advi_gradient_sample, i+n_monte_carlo_drop, true);",
+        ),
+    )
+_PATCHES["mcmc/hmc/nuts/base_nuts.hpp"] = (
+    (
+        "#include <stan/mcmc/hmc/base_hmc.hpp>",
+        '#include <stan/mcmc/hmc/base_hmc.hpp>\n#include "state_trace.hpp"',
+    ),
+    (
+        "log_sum_weight = math::log_sum_exp(log_sum_weight, H0 - h);",
+        "ps_state_trace::trajectory_step(n_leapfrog, sign*this->epsilon_, h, H0, "
+        "this->divergent_);\n      log_sum_weight = math::log_sum_exp(log_sum_weight, H0 - h);",
+    ),
+    (
+        "if (!valid_subtree)",
+        "ps_state_trace::tree(ps_state_trace::nuts_expansion, this->depth_, n_leapfrog, "
+        "valid_subtree, this->divergent_);\n      if (!valid_subtree)",
+    ),
+    (
+        "if (!persist_criterion)\n        break;",
+        "ps_state_trace::tree(ps_state_trace::nuts_criterion, this->depth_, n_leapfrog, "
+        "persist_criterion, this->divergent_);\n      if (!persist_criterion)\n        break;",
+    ),
+    (
+        "return persist_criterion;",
+        "ps_state_trace::tree(ps_state_trace::nuts_subtree, depth, n_leapfrog, "
+        "persist_criterion, this->divergent_);\n    return persist_criterion;",
+    ),
+)
+_PATCHES["mcmc/hmc/static/base_static_hmc.hpp"] = (
+    (
+        "#include <stan/mcmc/hmc/base_hmc.hpp>",
+        '#include <stan/mcmc/hmc/base_hmc.hpp>\n#include "state_trace.hpp"',
+    ),
+    (
+        "for (int i = 0; i < L_; ++i)\n"
+        "      this->integrator_.evolve(this->z_, this->hamiltonian_, this->epsilon_,\n"
+        "                               logger);",
+        "for (int i = 0; i < L_; ++i) {\n"
+        "      this->integrator_.evolve(this->z_, this->hamiltonian_, this->epsilon_, logger);\n"
+        "      if (ps_state_trace::enabled()) {\n"
+        "        double ps_h = this->hamiltonian_.H(this->z_);\n"
+        "        if (std::isnan(ps_h)) ps_h = std::numeric_limits<double>::infinity();\n"
+        "        ps_state_trace::trajectory_step(i+1, this->epsilon_, ps_h, H0, !std::isfinite(ps_h));\n"
+        "      }\n    }",
+    ),
+)
 
 
 def instrument_headers(root):

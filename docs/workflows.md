@@ -1142,3 +1142,115 @@ limited to block boundaries, one local writer, and the same trusted-model and
 filesystem requirements as `checkpoint_run()`. The examples use the native
 `StanModel` interface; for a PyStan 3-style bound model, access
 `model.native_model.notebook()` to reopen the saved data and options.
+
+### Internal native evaluation events
+
+Explicit sessions can collect scalar observations from individual native
+algorithm operations. This is opt-in and does not change the completed-step
+checkpoint boundary. For example:
+
+```python
+with model.optimizer(data, seed=42) as optimizer:
+    state, trace = optimizer.advance_traced(10, max_events=5000)
+    evaluations = trace.to_xarray()
+
+with model.checkpoint_run("trace-run", data, chains=4, seed=42,
+                          num_warmup=500) as run:
+    run.warmup(block_size=25, native_trace_limit=20000)
+    run.advance(100, block_size=25, native_trace_limit=20000)
+    for trace in run.iter_evaluations(phase="posterior"):
+        print(trace.task_id, trace.generation, trace.seen, trace.truncated)
+        ds = trace.to_xarray()
+```
+
+`advance_traced` returns `(result, trace)` (a state or fit according to the
+session). Multichain and multipath sessions return a tuple of traces in task
+order. `warmup_traced` returns labeled warmup and trace(s); ADVI's
+`adapt_traced` observes deferred eta adaptation. Direct traces have no journal
+generation. Persistent traces are available in `CheckpointEvent.evaluations`
+after the complete block is published, and via `evaluations_at(generation)`.
+They survive checkpoint retention and compaction. Normal completed-step
+diagnostics remain available. `native_trace_limit` and `trace_steps` are
+currently mutually exclusive. In the persistent notebook, set
+`native_trace_limit=10000` or set **Native events** to a positive integer
+(0 disables recording); the latest commit reports per-task retained and total
+event counts. Read the actual arrays from `dashboard.run.iter_evaluations()`.
+
+Every `EvaluationTrace.values` row has nine float64 columns: `iteration`,
+`event`, `trial`, `status`, `accepted`, `step_scale`, `value`, `gradient_norm`,
+`auxiliary`. The first coordinate counts absolute algorithm steps (including
+warmup for sampling); during deferred eta adaptation it counts adaptation
+updates instead. `EvaluationKind` defines the event codes. The remaining
+columns depend on the event; unused fields are NaN.
+
+| Event | Trial | Status / accepted | Step scale | Value | Gradient norm / auxiliary |
+| --- | --- | --- | --- | --- | --- |
+| Optimizer evaluation | Line-search ID, local to step | Native return status / accepted trial (Newton includes the base point) | Line-search alpha | Log density | Gradient norm |
+| ADVI gradient | Eta candidate ID, if adapting | Domain-error flag | Eta | - | Mean and scale gradient norms |
+| ADVI ELBO | Eta candidate ID, if adapting | Domain-error flag | Eta | ELBO | - |
+| ADVI gradient sample | MC attempt including retries | Dropped sample flag | Eta | Log density on success | Raw mean-gradient contribution norm / candidate ID |
+| ADVI density sample | MC attempt including retries | Dropped sample flag | Eta | Log density on success | Candidate ID in auxiliary |
+| Pathfinder density | Proposal evaluation number within step | Domain-error flag | - | Log density on success | - |
+| Pathfinder candidate | - | Invalid ELBO/factor flag / selected new best | - | Candidate ELBO if valid | Native function-call count in auxiliary |
+| Leapfrog | Leapfrog counter | NUTS divergence flag or static HMC nonfinite-energy flag | Signed integration step size | Hamiltonian | H minus initial H in auxiliary |
+| NUTS subtree, criterion, expansion | Tree depth | Divergence flag / validity or continuation criterion | - | - | Native leapfrog counter in auxiliary |
+
+A successful call can still produce nonfinite observations. A NUTS criterion
+is not an acceptance decision for the final proposal. The recursive subtree
+hook observes reached merge criteria, not every early-return frame. These
+traces omit initialization, sampler step-size search, constructor-time ADVI
+adaptation and post-inference approximation draws. They are scalar summaries,
+not full parameter vectors or a replay log. Aborted blocks publish no partial
+event archive. Callback exceptions after publication leave the committed state
+valid. Direct native calls have no transaction rollback on errors.
+
+The native bridge retains the first `max_events` events per task per call;
+`seen` counts all emitted events and `truncated` reports overflow. The valid
+limit is 1 through 1,000,000. The retained array alone uses 72 bytes per row,
+with additional temporary copies and base64 journal encoding; use modest
+limits for many parallel tasks. Hooks do not request new density/gradient or
+RNG evaluations. Recording still incurs copying, norm calculations and, for
+static HMC, an additional Hamiltonian calculation after each leapfrog using
+its existing phase-space state. The underlying algorithm's arithmetic and
+RNG sequence must be checked against an uninstrumented run on each supported
+platform. The real-Stan equivalence tests exercise these paths.
+
+The additive tracing entry points require a rebuilt Python native extension
+and model binaries. The numeric ABI version and standalone checkpoint
+format are unchanged. Older ABI-compatible binaries continue to support the
+previous untraced calls but cannot emit these events. A saved checkpoint
+still requires its exact original model-binary digest. Journal schema 3 is
+used for blocks with native events; older readers cannot read these blocks.
+Schema 1 and 2 journals remain readable.
+
+### Design for resumable internal operations
+
+Native events are deliberately separate from continuation state. A scalar
+event, even without truncation, is insufficient to reconstruct the live C++
+stack, partially accumulated numerical objects, or random-number state.
+The current public pause/save contract remains a complete committed block.
+A future implementation must explicitly represent each in-flight phase and
+serialize the following state in addition to the completed-step state:
+
+| Algorithm | State needed at a proposed suspension boundary |
+| --- | --- |
+| Static HMC | Initial sample and Hamiltonian, current position, momentum, potential, gradient, metric, actual step size, leapfrog cursor and length, RNG, pending acceptance and output phase |
+| ADVI | Current phase, MC attempt/accepted/drop counters, partially accumulated mean/scale gradients or ELBO, current variational family and adaptation state, RNG and any live distribution state |
+| Optimization | Active line-search phase, bracket endpoints, trial position/objective/gradient, interpolation and retry state, current Hessian approximation and outer iteration state |
+| Pathfinder | Optimizer continuation state, approximation factors, generated proposal data or exact generation cursor, accumulated log ratios and density evaluations, current and best candidate, RNG |
+| NUTS | Explicit recursive tree frames, endpoint/proposal phase-space states, signed directions, depth and leapfrog counts, weights and acceptance sums, turning/divergence tests, RNG and pending merge decisions |
+
+Start with fixed-tuning static HMC between full leapfrogs. Replace implicit
+stack locals by an owned phase machine, preserving the original arithmetic
+and random-draw ordering; do not interrupt a half-kick/drift/kick operation.
+Then extend the state machine to adaptation and the other metrics. Durable
+publication must keep in-flight states distinct from committed transitions so
+that an interrupted integration never contributes an incomplete posterior row.
+The versioned decoder must validate phase, dimensions, cursor bounds and
+compatibility before restoring. Tests must interrupt at every phase, compare
+subsequent draws and native bytes against uninterrupted runs, exercise
+corrupted state and process failure, and cover generated-quantity RNG use.
+ADVI MC loops and Pathfinder proposal evaluation are subsequent candidates;
+NUTS requires an explicit representation of the recursive continuation stack.
+This design does not yet implement any in-flight checkpoint codec or
+mid-transition pause/resume API.

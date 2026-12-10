@@ -316,6 +316,15 @@ class VariationalSession(_ExplicitSession):
             self._native.step(n)
             return self.state
 
+    def adapt_traced(self, n=None, *, max_events=10000):
+        """Advance deferred eta adaptation and return its native evaluation trace."""
+        with self._lock:
+            state = self.state
+            if not state.adapting:
+                raise ValueError("No deferred eta adaptation remains")
+            budget = state.adaptation.remaining_upper_bound
+            return self._traced_step(budget if n is None else n, max_events, "adapt")
+
     def advance(self, n=1):
         """Run n more native updates, with the original eta and RNG trajectory."""
         n = _int(n, "n", 1)

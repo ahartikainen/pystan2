@@ -104,6 +104,8 @@ PS_EXPORT void* ps_state_create(void*, const ps_options*, const double*, size_t,
                                 const uint8_t*, size_t, char*, size_t) noexcept;
 PS_EXPORT void ps_state_destroy(void*) noexcept;
 PS_EXPORT int ps_state_step(void*, size_t, char*, size_t) noexcept;
+// Optional ABI-22 extension: observe scalar events during a completed step block.
+PS_EXPORT int ps_state_step_trace(void*, size_t, ps_history_fn, void*, char*, size_t) noexcept;
 PS_EXPORT int ps_state_inspect(void*, ps_state_info*, double*, double*, size_t,
                                char*, size_t) noexcept;
 PS_EXPORT int ps_state_export(void*, uint8_t*, size_t, size_t*, char*, size_t) noexcept;
@@ -111,6 +113,8 @@ PS_EXPORT int ps_state_details(void*, double*, size_t, size_t*, char*, size_t) n
 // ADVI and Pathfinder use the second argument as snapshot seed; NUTS/static HMC uses phase 0 (posterior)
 // or 1 (warmup). The phase is checked before any transition is executed.
 PS_EXPORT int ps_state_draw(void*, uint32_t, double*, size_t, size_t, size_t, char*, size_t) noexcept;
+PS_EXPORT int ps_state_draw_trace(void*, uint32_t, double*, size_t, size_t, size_t,
+                                  ps_history_fn, void*, char*, size_t) noexcept;
 // Resample independent Pathfinder proposals using Stan's native PSIS weights.
 PS_EXPORT int ps_pathfinder_resample(const double*, size_t, uint32_t, uint64_t*, size_t,
                                       char*, size_t, char*, size_t) noexcept;

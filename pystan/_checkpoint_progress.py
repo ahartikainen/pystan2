@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ._evaluation_trace import EvaluationTrace
 from ._progress import ProgressEvent
 
 _METHOD = {
@@ -67,6 +68,7 @@ class CheckpointEvent:
     committed_budget: int
     tasks: tuple[ProgressEvent, ...]
     traces: tuple[CheckpointTrace, ...]
+    evaluations: tuple[EvaluationTrace, ...] = ()
 
 
 def _states(state):

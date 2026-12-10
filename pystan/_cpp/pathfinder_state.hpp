@@ -86,8 +86,21 @@ class Pathfinder final : public AlgorithmState {
       y_matrix.col(j) = changes_[j]; s_matrix.col(j) = steps_[j];
     }
     Eigen::VectorXd minimized_grad = -gradient_;
-    auto lp = [this](auto&& point, auto&& stream) {
-      return model_.template log_prob<false, true>(point, &stream);
+    size_t proposal = 0;
+    auto lp = [this, &proposal](auto&& point, auto&& stream) {
+      if (!ps_state_trace::enabled()) return model_.template log_prob<false, true>(point, &stream);
+      ++proposal;
+      try {
+        auto value = model_.template log_prob<false, true>(point, &stream);
+        ps_state_trace::emit(current_.iteration, ps_state_trace::pathfinder_density,
+                             static_cast<double>(proposal), 0, ps_state_trace::missing,
+                             ps_state_trace::missing, value);
+        return value;
+      } catch (const std::domain_error&) {
+        ps_state_trace::emit(current_.iteration, ps_state_trace::pathfinder_density,
+                             static_cast<double>(proposal), 1);
+        throw;
+      }
     };
     auto trial = pf::pathfinder_impl(rng_, lp, alpha_, position_, minimized_grad,
         y_matrix, s_matrix, config_.elbo_samples, std::string("Explicit Pathfinder: "), logger_);
@@ -95,7 +108,12 @@ class Pathfinder final : public AlgorithmState {
       throw std::overflow_error("Pathfinder evaluation count overflow");
     elbo_evaluations_ += trial.first.fn_calls;
     last_elbo_ = std::isfinite(trial.first.elbo) && valid_factor(trial.second) ? trial.first.elbo : missing;
-    if (last_elbo_ != missing && (!best_iteration_ || last_elbo_ > best_elbo_)) {
+    const bool selected = last_elbo_ != missing && (!best_iteration_ || last_elbo_ > best_elbo_);
+    ps_state_trace::emit(current_.iteration, ps_state_trace::pathfinder_candidate,
+        ps_state_trace::missing, last_elbo_ == missing ? 1 : 0, selected ? 1 : 0,
+        ps_state_trace::missing, last_elbo_ == missing ? ps_state_trace::missing : last_elbo_,
+        ps_state_trace::missing, static_cast<double>(trial.first.fn_calls));
+    if (selected) {
       best_iteration_ = current_.iteration;
       best_elbo_ = last_elbo_;
       best_ = std::move(trial.second);

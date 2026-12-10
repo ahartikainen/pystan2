@@ -1,6 +1,7 @@
 #define PS_BUILD_PLUGIN
 #include "abi.h"
 #include "trace_hooks.hpp"
+#include "state_trace.hpp"
 #include <cstring>
 #include <cstdio>
 #include <string>
@@ -323,9 +324,18 @@ extern "C" int ps_state_step(void* p, size_t n, char*, size_t) noexcept {
       for (size_t i = 0; i < n && s.adaptation.active; ++i) {
         s.x += s.random() * s.adaptation.candidate();
         s.scale += s.random() * 0.01;
+        const size_t update = s.adaptation.trials*s.adapt_iterations+s.adaptation.within+1;
+        ps_state_trace::context(update, s.adaptation.trials+1, s.adaptation.candidate());
+        ps_state_trace::mc_sample(ps_state_trace::advi_gradient_sample, 1, false, -s.x*s.x, std::abs(s.x));
+        ps_state_trace::emit(update, ps_state_trace::advi_gradient, s.adaptation.trials+1);
         if (++s.adaptation.within == s.adapt_iterations) {
           double score = s.adaptation.trials == 0 ? ps::EtaState::failed_elbo :
                          s.adaptation.trials == 1 ? -5.0 : -6.0;
+          const bool failed = score == ps::EtaState::failed_elbo;
+          ps_state_trace::mc_sample(ps_state_trace::advi_density_sample, 1, failed, score);
+          ps_state_trace::emit(update, ps_state_trace::advi_elbo, s.adaptation.trials+1,
+              failed ? 1 : 0, ps_state_trace::missing, s.adaptation.candidate(),
+              failed ? ps_state_trace::missing : score);
           s.adaptation.finish_trial(score);
           s.x = s.initial_x; s.scale = s.algorithm == 5 ? 0.0 : 1.0;
           if (!s.adaptation.active) s.eta = s.adaptation.selected;
@@ -341,14 +351,37 @@ extern "C" int ps_state_step(void* p, size_t n, char*, size_t) noexcept {
     if (s.is_vi()) {
       s.x += s.random() * s.eta;
       s.scale += s.random() * 0.01;
+      ps_state_trace::context(s.iteration, ps_state_trace::missing, s.eta);
+      ps_state_trace::mc_sample(ps_state_trace::advi_gradient_sample, 1, false, -s.x*s.x, std::abs(s.x));
+      ps_state_trace::emit(s.iteration, ps_state_trace::advi_gradient);
+      ps_state_trace::mc_sample(ps_state_trace::advi_density_sample, 1, false, -s.x*s.x);
+      ps_state_trace::emit(s.iteration, ps_state_trace::advi_elbo);
     } else if (s.is_pf()) {
       s.last_elbo = -s.x*s.x + s.random()*0.1;
-      if (!s.best_iteration || s.last_elbo > s.best_elbo) {
+      const bool selected = !s.best_iteration || s.last_elbo > s.best_elbo;
+      if (selected) {
         s.best_iteration = s.iteration; s.best_center = s.x; s.best_elbo = s.last_elbo;
       }
+      ps_state_trace::emit(s.iteration, ps_state_trace::optimizer_evaluation, 1, 0, 1, 0.1, -s.x*s.x);
+      ps_state_trace::emit(s.iteration, ps_state_trace::pathfinder_density, 1, 0,
+          ps_state_trace::missing, ps_state_trace::missing, -s.x*s.x);
+      ps_state_trace::emit(s.iteration, ps_state_trace::pathfinder_candidate,
+          ps_state_trace::missing, 0, selected ? 1 : 0, ps_state_trace::missing, s.last_elbo);
+    } else {
+      ps_state_trace::emit(s.iteration, ps_state_trace::optimizer_evaluation, 1, 1, 0, 1.0);
+      ps_state_trace::emit(s.iteration, ps_state_trace::optimizer_evaluation, 1, 0, 1, 0.1, -s.x*s.x, std::abs(s.x));
     }
   }
   return 0;
+}
+extern "C" int ps_state_step_trace(void* p, size_t n, ps_history_fn sink, void* arg,
+    char* err, size_t cap) noexcept {
+  try {
+    ps_state_trace::Scope scope(sink, arg);
+    int code = ps_state_step(p, n, err, cap);
+    scope.finish();
+    return code;
+  } catch (const std::exception& e) { std::snprintf(err, cap, "%s", e.what()); return -1; }
 }
 extern "C" int ps_state_inspect(void* p, ps_state_info* info, double* x, double* g,
     size_t n, char*, size_t) noexcept {
@@ -419,6 +452,17 @@ extern "C" int ps_state_draw(void* p, uint32_t seed, double* out, size_t rows, s
         out[5*stride+r] = 0; out[6*stride+r] = session.random();
         out[7*stride+r] = session.x;
       }
+      if (ps_state_trace::enabled()) {
+        // Synthetic events test transport and accounting, not Stan integrator accuracy.
+        ps_state_trace::context(session.iteration);
+        const int steps = session.algorithm == 9 ? session.leapfrogs : 3;
+        for (int step=1; step<=steps; ++step)
+          ps_state_trace::trajectory_step(step, session.stepsize, session.x*session.x, 0);
+        if (session.algorithm != 9) {
+          ps_state_trace::tree(ps_state_trace::nuts_expansion, 2, steps, true, false);
+          ps_state_trace::tree(ps_state_trace::nuts_criterion, 2, steps, false, false);
+        }
+      }
       if (seed == 1) {
         session.memory = 0.9*session.memory + 0.1*session.x;
         session.stepsize *= 0.99 + 0.02*session.random();
@@ -452,6 +496,16 @@ extern "C" int ps_state_draw(void* p, uint32_t seed, double* out, size_t rows, s
     out[2*stride+r] = r ? -x*x/2 : 0; out[3*stride+r] = x;
   }
   return 0;
+}
+
+extern "C" int ps_state_draw_trace(void* p, uint32_t phase, double* out, size_t rows,
+    size_t cols, size_t stride, ps_history_fn sink, void* arg, char* err, size_t cap) noexcept {
+  try {
+    ps_state_trace::Scope scope(sink, arg);
+    int code = ps_state_draw(p, phase, out, rows, cols, stride, err, cap);
+    scope.finish();
+    return code;
+  } catch (const std::exception& e) { std::snprintf(err, cap, "%s", e.what()); return -1; }
 }
 
 // Synthetic resampling transport only; the real plugin uses Stan PSIS.

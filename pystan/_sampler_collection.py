@@ -252,7 +252,7 @@ class SamplerCollection(_SamplerBlocks):
         """Advance each chain by n warmup transitions (or all remaining)."""
         return self._warmup(n, coords=coords, dims=dims, draws_path=draws_path)
 
-    def _warmup(self, n, *, coords=None, dims=None, draws_path=None, raw_fit=False):
+    def _warmup(self, n, *, coords=None, dims=None, draws_path=None, raw_fit=False, trace_limit=None):
         """Internal journal access to all scalar warmup columns."""
         with self._lock:
             self._require_open()
@@ -262,7 +262,7 @@ class SamplerCollection(_SamplerBlocks):
             n = remaining if n is None else _int(n, "n", 1)
             if n > remaining:
                 raise ValueError("Warmup block exceeds the configured warmup schedule")
-            return self._block(n, 1, coords, dims, draws_path, raw_warmup=raw_fit)
+            return self._block(n, 1, coords, dims, draws_path, raw_warmup=raw_fit, trace_limit=trace_limit)
 
     def advance(self, n=1, *, coords=None, dims=None, draws_path=None):
         """Return n more posterior draws per chain, in the original order."""
@@ -273,10 +273,32 @@ class SamplerCollection(_SamplerBlocks):
                 raise ValueError("Complete adaptive warmup before drawing posterior samples")
             return self._block(n, 0, coords, dims, draws_path)
 
+    def warmup_traced(self, n=None, *, max_events=10000, coords=None, dims=None, draws_path=None):
+        """Return (labeled warmup, per-chain native evaluation traces)."""
+        from ._evaluation_trace import _limit
+
+        return self._warmup(n, coords=coords, dims=dims, draws_path=draws_path,
+                            trace_limit=_limit(max_events))
+
+    def advance_traced(self, n=1, *, max_events=10000, coords=None, dims=None, draws_path=None):
+        """Return (posterior fit, per-chain native evaluation traces)."""
+        from ._evaluation_trace import _limit
+
+        n = _int(n, "n", 1)
+        with self._lock:
+            self._require_open()
+            if self.state[0].warmup_remaining:
+                raise ValueError("Complete adaptive warmup before drawing posterior samples")
+            return self._block(n, 0, coords, dims, draws_path, trace_limit=_limit(max_events))
+
     def step(self):
         return self.advance(1)
 
-    def _block(self, n, phase, coords, dims, draws_path, *, raw_warmup=False):
+    def _block(self, n, phase, coords, dims, draws_path, *, raw_warmup=False, trace_limit=None):
+        from ._evaluation_trace import EvaluationTrace
+
+        if trace_limit is not None and not all(s._native.supports_trace(True) for s in self._sessions):
+            raise RuntimeError("Model binary lacks explicit sampler tracing; rebuild it")
         first = self._sessions[0]
         before = self.state[0].iteration
         layout = first._layout()
@@ -285,15 +307,19 @@ class SamplerCollection(_SamplerBlocks):
         def run(index):
             session = self._sessions[index]
             with session._lock:
-                session._native.draw_into(raw, index, phase)
+                if trace_limit is None:
+                    session._native.draw_into(raw, index, phase)
+                    return None
+                values, seen = session._native.draw_into_trace(raw, index, phase, trace_limit)
+                return EvaluationTrace(session._metadata_value["settings"]["chain"],
+                                       "warmup" if phase else "posterior", values, seen, trace_limit)
 
         try:
             if self.parallel_chains == 1:
-                for i in range(len(self._sessions)):
-                    run(i)
+                traces = tuple(run(i) for i in range(len(self._sessions)))
             else:
                 with ThreadPoolExecutor(max_workers=self.parallel_chains) as pool:
-                    list(pool.map(run, range(len(self._sessions))))
+                    traces = tuple(pool.map(run, range(len(self._sessions))))
             states = self.state
             if any(state.iteration != before + n for state in states):
                 raise RuntimeError("Incomplete sampler collection block")
@@ -305,7 +331,7 @@ class SamplerCollection(_SamplerBlocks):
                 else fit
             )
             complete_draws(raw, marker)
-            return result
+            return result if trace_limit is None else (result, traces)
         except BaseException:
             # Some chains may already have advanced. Never publish a mixed
             # checkpoint or silently retry only part of the block.

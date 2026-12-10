@@ -1,5 +1,6 @@
 // GPL-3.0-only. Common model lifecycle, output callbacks and dispatch.
 #include "service_common.hpp"
+#include "state_trace.hpp"
 #include "sampling_model.hpp"
 #include "variational_history.hpp"
 #include <stan/io/json/json_data.hpp>
@@ -631,6 +632,23 @@ extern "C" int ps_state_step(void* ptr, size_t n, char* err, size_t cap) noexcep
   catch (...) { message(err, cap, "Unknown native state step error"); }
   return -1;
 }
+extern "C" int ps_state_step_trace(void* ptr, size_t n, ps_history_fn sink, void* arg,
+    char* err, size_t cap) noexcept {
+  try {
+    if (!ptr || !n || !sink) throw std::invalid_argument("Invalid traced step request");
+    tbb::task_arena arena(1);
+    arena.execute([&]() {
+      stan::math::ChainableStack stack;
+      // Set TLS inside the arena, where the actual algorithm executes.
+      ps_state_trace::Scope scope(sink, arg);
+      static_cast<ps::AlgorithmState*>(ptr)->step(n);
+      scope.finish();
+    });
+    return 0;
+  } catch (const std::exception& e) { message(err, cap, e.what()); }
+  catch (...) { message(err, cap, "Unknown native traced step error"); }
+  return -1;
+}
 extern "C" int ps_state_inspect(void* ptr, ps_state_info* info, double* x, double* g,
     size_t n, char* err, size_t cap) noexcept {
   try {
@@ -700,5 +718,24 @@ extern "C" int ps_state_draw(void* ptr, uint32_t seed, double* out, size_t rows,
     return 0;
   } catch (const std::exception& e) { message(err, cap, e.what()); }
   catch (...) { message(err, cap, "Unknown native state draw error"); }
+  return -1;
+}
+
+extern "C" int ps_state_draw_trace(void* ptr, uint32_t phase, double* out, size_t rows,
+    size_t cols, size_t stride, ps_history_fn sink, void* arg, char* err, size_t cap) noexcept {
+  try {
+    if (!ptr || !sink || !out || !rows || !cols || stride < rows ||
+        (cols-1) > ((std::numeric_limits<size_t>::max)()-rows)/stride)
+      throw std::invalid_argument("Invalid traced state draw request");
+    tbb::task_arena arena(1);
+    arena.execute([&]() {
+      stan::math::ChainableStack stack;
+      ps_state_trace::Scope scope(sink, arg);
+      static_cast<ps::AlgorithmState*>(ptr)->draw(phase, out, rows, cols, stride);
+      scope.finish();
+    });
+    return 0;
+  } catch (const std::exception& e) { message(err, cap, e.what()); }
+  catch (...) { message(err, cap, "Unknown native traced draw error"); }
   return -1;
 }

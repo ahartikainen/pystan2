@@ -461,6 +461,19 @@ class PathfinderCollection:
             self._require_open()
             return self._run(lambda item: item[1].advance(n))
 
+    def advance_traced(self, n=1, *, max_events=10000):
+        """Advance every path; return (states, evaluation traces), in path order."""
+        from ._evaluation_trace import _limit
+
+        n = _int(n, "n", 1)
+        limit = _limit(max_events)
+        with self._lock:
+            self._require_open()
+            if not all(s._native.supports_trace(False) for s in self._sessions):
+                raise RuntimeError("Model binary lacks explicit state tracing; rebuild it")
+            results = self._run(lambda item: item[1].advance_traced(n, max_events=limit))
+            return tuple(state for state, _ in results), tuple(trace for _, trace in results)
+
     def step(self):
         return self.advance(1)
 

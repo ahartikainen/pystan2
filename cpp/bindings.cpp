@@ -1,5 +1,6 @@
 // GPL-3.0-only. Small pybind11 bridge, intentionally independent of Stan headers.
 #include "abi.h"
+#include "state_trace.hpp"
 #include "history_layout.hpp"
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
@@ -376,19 +377,22 @@ class NativeAlgorithm {
   Model model_;
   std::unique_ptr<void, decltype(&ps_state_destroy)> state_;
   decltype(&ps_state_step) step_;
+  decltype(&ps_state_step_trace) step_trace_;
   decltype(&ps_state_inspect) inspect_;
   decltype(&ps_state_export) export_;
   decltype(&ps_state_details) details_;
   decltype(&ps_state_draw) draw_;
+  decltype(&ps_state_draw_trace) draw_trace_;
   std::mutex mutex_;
   size_t dimension_;
  public:
   NativeAlgorithm(Model m, void* state, decltype(&ps_state_destroy) destroy,
                   decltype(&ps_state_step) step, decltype(&ps_state_inspect) inspect,
                   decltype(&ps_state_export) save, decltype(&ps_state_details) details,
-                  decltype(&ps_state_draw) draw, size_t dimension)
-      : model_(std::move(m)), state_(state, destroy), step_(step), inspect_(inspect),
-        export_(save), details_(details), draw_(draw), dimension_(dimension) {}
+                  decltype(&ps_state_draw) draw, size_t dimension,
+                  decltype(&ps_state_step_trace) step_trace, decltype(&ps_state_draw_trace) draw_trace)
+      : model_(std::move(m)), state_(state, destroy), step_(step), step_trace_(step_trace), inspect_(inspect),
+        export_(save), details_(details), draw_(draw), draw_trace_(draw_trace), dimension_(dimension) {}
   void step(size_t n) {
     if (!n) throw py::value_error("Step count must be positive");
     std::array<char, 65536> error{};
@@ -399,6 +403,47 @@ class NativeAlgorithm {
       code = step_(state_.get(), n, error.data(), error.size());
     }
     if (code) throw std::runtime_error(error.data());
+  }
+ private:
+  // The sink only copies bounded scalar rows; it never acquires the GIL.
+  struct EvaluationBuffer {
+    size_t limit, seen = 0;
+    std::vector<double> values;
+    explicit EvaluationBuffer(size_t n) : limit(n) {
+      if (!n || n > 1000000) throw py::value_error("Invalid native trace budget");
+    }
+    static int write(void* p, const double* row, size_t width) noexcept {
+      auto& b = *static_cast<EvaluationBuffer*>(p);
+      if (!row || width != ps_state_trace::width || b.seen == (std::numeric_limits<size_t>::max)()) return -1;
+      try {
+        if (b.seen++ < b.limit) b.values.insert(b.values.end(), row, row+width);
+        return 0;
+      } catch (...) { return -1; }
+    }
+    py::tuple result() const {
+      const auto width = static_cast<py::ssize_t>(ps_state_trace::width);
+      py::array_t<double> rows({static_cast<py::ssize_t>(values.size()/width), width});
+      std::copy(values.begin(), values.end(), rows.mutable_data());
+      return py::make_tuple(rows, seen);
+    }
+  };
+ public:
+  bool supports_trace(bool sampling) const noexcept {
+    return sampling ? draw_trace_ != nullptr : step_trace_ != nullptr;
+  }
+  py::tuple step_trace(size_t n, size_t limit) {
+    if (!n) throw py::value_error("Step count must be positive");
+    if (!step_trace_) throw std::runtime_error("Model binary lacks explicit state tracing; rebuild it");
+    EvaluationBuffer buffer(limit);
+    std::array<char, 65536> error{};
+    int code;
+    {
+      py::gil_scoped_release release;
+      std::lock_guard<std::mutex> lock(mutex_);
+      code = step_trace_(state_.get(), n, &EvaluationBuffer::write, &buffer, error.data(), error.size());
+    }
+    if (code) throw std::runtime_error(error.data());
+    return buffer.result();
   }
   py::tuple inspect() {
     std::array<char, 65536> error{};
@@ -435,7 +480,8 @@ class NativeAlgorithm {
   }
   // The full Fortran-order output owns every chain's disjoint column slice.
   // Accept an existing memory map without forcecast or an intermediate array.
-  void draw_into(py::array out, py::ssize_t chain_index, uint32_t seed) {
+ private:
+  void draw_impl(py::array out, py::ssize_t chain_index, uint32_t seed, EvaluationBuffer* trace) {
     if (out.ndim() != 3 || !out.dtype().is(py::dtype::of<double>()) ||
         !(out.flags() & py::array::f_style) || !out.writeable() ||
         out.shape(0) <= 0 || out.shape(2) <= 0 ||
@@ -454,9 +500,22 @@ class NativeAlgorithm {
     {
       py::gil_scoped_release release;
       std::lock_guard<std::mutex> lock(mutex_);
-      code = draw_(state_.get(), seed, data, rows, cols, rows*chains, error.data(), error.size());
+      if (trace) {
+        code = draw_trace_(state_.get(), seed, data, rows, cols, rows*chains,
+                           &EvaluationBuffer::write, trace, error.data(), error.size());
+      } else code = draw_(state_.get(), seed, data, rows, cols, rows*chains, error.data(), error.size());
     }
     if (code) throw std::runtime_error(error.data());
+  }
+ public:
+  void draw_into(py::array out, py::ssize_t chain_index, uint32_t seed) {
+    draw_impl(out, chain_index, seed, nullptr);
+  }
+  py::tuple draw_into_trace(py::array out, py::ssize_t chain_index, uint32_t phase, size_t limit) {
+    if (!draw_trace_) throw std::runtime_error("Model binary lacks explicit sampler tracing; rebuild it");
+    EvaluationBuffer buffer(limit);
+    draw_impl(out, chain_index, phase, &buffer);
+    return buffer.result();
   }
   py::array_t<double> draw(size_t rows, size_t cols, uint32_t seed) {
     if (!rows || !cols || rows > static_cast<size_t>((std::numeric_limits<py::ssize_t>::max)()) / sizeof(double) / cols)
@@ -507,14 +566,18 @@ class Library {
   decltype(&ps_unconstrain_array) unconstrain_array_;
   decltype(&ps_constrain) constrain_;
 
-  template<class T> T symbol(const char* name) {
+  template<class T> T optional_symbol(const char* name) {
 #ifdef _WIN32
     auto ptr = GetProcAddress(handle_, name);
 #else
     auto ptr = dlsym(handle_, name);
 #endif
-    if (!ptr) throw std::runtime_error(std::string("Missing native symbol: ") + name);
     return reinterpret_cast<T>(ptr);
+  }
+  template<class T> T symbol(const char* name) {
+    auto ptr = optional_symbol<T>(name);
+    if (!ptr) throw std::runtime_error(std::string("Missing native symbol: ") + name);
+    return ptr;
   }
 
   Model model(const std::string& data, uint32_t seed) const {
@@ -651,7 +714,9 @@ class Library {
         create(m.get(), &o, xp, n, bp, bytes.size(), error.data(), error.size()), destroy);
     if (!state) throw std::runtime_error(error.data());
     auto result = std::make_unique<NativeAlgorithm>(std::move(m), state.get(), destroy,
-                                                     step, inspect, save, details, draw, n);
+                                                     step, inspect, save, details, draw, n,
+                                                     optional_symbol<decltype(&ps_state_step_trace)>("ps_state_step_trace"),
+                                                     optional_symbol<decltype(&ps_state_draw_trace)>("ps_state_draw_trace"));
     state.release();
     return result;
   }
@@ -961,10 +1026,13 @@ PYBIND11_MODULE(_native, m) {
       .def("constrain", &BoundModel::constrain)
       .def("generated_batch", &BoundModel::generated_batch);
   py::class_<NativeAlgorithm>(m, "NativeAlgorithm")
-      .def("step", &NativeAlgorithm::step).def("inspect", &NativeAlgorithm::inspect)
+      .def("step", &NativeAlgorithm::step).def("step_trace", &NativeAlgorithm::step_trace)
+      .def("inspect", &NativeAlgorithm::inspect)
       .def("checkpoint", &NativeAlgorithm::checkpoint)
       .def("details", &NativeAlgorithm::details).def("draw", &NativeAlgorithm::draw)
-      .def("draw_into", &NativeAlgorithm::draw_into);
+      .def("draw_into", &NativeAlgorithm::draw_into)
+      .def("draw_into_trace", &NativeAlgorithm::draw_into_trace)
+      .def("supports_trace", &NativeAlgorithm::supports_trace);
   py::class_<Library>(m, "Library")
       .def(py::init<const py::str&>()).def_property_readonly("path", &Library::path)
       .def("optimizer", &Library::algorithm_state, py::keep_alive<0,1>())

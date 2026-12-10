@@ -2,6 +2,8 @@
 // The upstream step(), Wolfe search and curvature update remain unchanged.
 #pragma once
 #include "service_common.hpp"
+#include "state_trace.hpp"
+#include "trace_hooks.hpp"
 #include "state_codec.hpp"
 #include <stan/optimization/bfgs.hpp>
 #include <algorithm>
@@ -172,7 +174,21 @@ class Optimizer final : public AlgorithmState,
       throw std::overflow_error("Optimizer iteration overflow");
     try {
       for (size_t i = 0; i < count && code_ == TERM_SUCCESS; ++i) {
-        code_ = Base::step();
+        if (ps_state_trace::enabled()) {
+          size_t iteration = this->_itNum+1;
+          ps_options trace{};
+          trace.trace = [](void* arg, const double* row, size_t width) noexcept -> int {
+            try {
+              ps_state_trace::optimizer(*static_cast<const size_t*>(arg), row, width);
+              return 0;
+            } catch (...) { return -1; }
+          };
+          trace.trace_arg = &iteration;
+          trace.trace_limit = (std::numeric_limits<size_t>::max)();
+          ps_trace::Scope scope(trace);
+          code_ = Base::step();
+          scope.finish();
+        } else code_ = Base::step();
         if (!this->_xk.allFinite() || !this->_gk.allFinite() || !std::isfinite(this->_fk))
           throw std::runtime_error("Nonfinite explicit optimizer state");
       }

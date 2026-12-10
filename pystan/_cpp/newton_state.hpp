@@ -3,6 +3,7 @@
 #include "service_common.hpp"
 #include "state_codec.hpp"
 #include "trace_hooks.hpp"
+#include "state_trace.hpp"
 #include <stan/optimization/newton.hpp>
 #include <stan/optimization/bfgs.hpp>
 #include <algorithm>
@@ -32,6 +33,8 @@ template<bool Jacobian> class NewtonState final : public AlgorithmState {
     auto& s = *static_cast<NewtonState*>(ptr);
     if (!row || width != 6+2*s.n_ || s.evaluations_ == (std::numeric_limits<size_t>::max)()) return -1;
     ++s.evaluations_;
+    try { ps_state_trace::optimizer(s.iteration_+1, row, width); }
+    catch (...) { return -1; }
     if (row[3] == 1) {
       s.recorded_ = row[2] == 0;
       if (s.recorded_) {
