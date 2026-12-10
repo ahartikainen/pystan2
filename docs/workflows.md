@@ -819,7 +819,7 @@ portable analysis archives. For optimizer, ADVI and Pathfinder, `result()`
 returns the current approximation/estimate; separate approximation draws are
 not concatenated into a synthetic MCMC chain.
 
-Each generation directory contains a native `state.zip`, a checksummed
+Each new generation directory contains a native `state.zip`, a checksummed
 `commit.json`, and (for sampling) a non-pickle NumPy `draws.npz` file. A
 numbered generation becomes visible only after all of its files are written
 and the staging directory is atomically renamed. Abandoned `.pending-*`
@@ -835,10 +835,91 @@ The journal is designed for a trusted local filesystem supporting atomic
 same-directory rename and OS file locks. It is not a power-loss-safe or
 network-filesystem transaction database. Use one writer; a second writer is
 rejected. Resume checks the manifest chain and latest native state; sampling
-blocks and older native snapshots are checked when read. `verify()` scans all
-committed state and output file checksums. Every checkpoint is retained; smaller
-blocks cost more I/O, binary verification and disk space. There is no checkpoint
-retention/pruning policy yet.
+blocks and older native snapshots are checked when read. `verify()` checks the
+commit chain, retained states, retirement markers, and all output files. It cannot
+recheck deleted native state bytes. Smaller blocks cost more I/O, verification and
+disk space. By default every checkpoint is retained.
+
+### Native checkpoint retention and compaction
+
+Long runs can retain fewer native states without sacrificing any committed draws.
+Select an opt-in rolling policy when creating a run:
+
+```python
+from pystan import CheckpointRetention
+
+policy = CheckpointRetention(keep_last=2, keep_every=20, keep_initial=True)
+with model.checkpoint_run(
+    "rolling-run", data, chains=4, num_warmup=500, retention=policy
+) as run:
+    run.warmup(block_size=25)
+    run.advance(1000, block_size=50)
+    print(run.retained_checkpoints)
+    print(run.storage())
+    fit = run.fit()
+```
+
+Generation zero is the initial state. `keep_last` always includes the newest
+committed state; `keep_every` retains generation numbers divisible by its value
+(not transitions or draw counts). `keep_initial=False` allows generation zero to
+be retired. `keep_last=None` retains every future state, the default. Policies
+are saved in the run directory and restored automatically after process exit.
+The same `retention=policy` option works when creating a persistent notebook run.
+
+To compact an existing idle journal once, or change its automatic policy:
+
+```python
+with model.resume_run("rolling-run") as run:
+    before = run.storage()
+    after = run.compact(CheckpointRetention(keep_last=1, keep_initial=False))
+    print(before.total_bytes - after.total_bytes)
+    run.set_retention(CheckpointRetention(keep_last=2))
+    # Disable future automatic retirement, without resurrecting old states.
+    run.set_retention(None)
+    run.verify()
+```
+
+`compact()` without an argument applies the current policy and completes any
+interrupted cleanup; an explicit argument applies that policy once, without
+changing the stored automatic policy. Retiring a state is irreversible. Only
+`state.zip` files are removed; the numbered generation directories, commit
+records, and all warmup/posterior draw archives stay byte-for-byte unchanged.
+For optimizer, ADVI and Pathfinder, retired native states also remove the ability
+to inspect those historical algorithm snapshots. The latest result is unaffected.
+No approximation outputs are synthesized or saved by compaction.
+
+Before removing a state the writer verifies its hash and publishes a retirement
+marker bound to its original commit checksum. A crash before publication leaves
+the state required; a crash afterward can leave an extra file but not a missing
+required state. Reopening completes any marked deletion and enforces the stored
+policy. A failed automatic retirement occurs *after* the new generation was
+committed: `recover()` restores that generation, not its predecessor. Inspect
+`status.committed_budget` before resubmitting the remainder. Manual compaction
+may complete only a subset if interrupted; reissue the same policy to finish.
+`state_at(index)` restores a retained generation, and `iter_states()` skips
+retired ones. A path from `checkpoint_path` may be retired by the next commit;
+use `export_checkpoint()` for an independent stable copy. Do not read historical
+native states from an old closed run concurrently with another writer's compaction.
+
+`storage()` reports logical file sizes in bytes for native states, draw archives
+and metadata (not filesystem allocation, locks, or abandoned staging files).
+Compaction does not merge or compress draw blocks or reduce generation count.
+Keep in mind that writing each complete state is still required for transactional
+recovery; retention reduces storage, not necessarily execution time.
+
+Benchmark the trade-offs with the same compiled model and fixed seeds:
+
+```bash
+python -m benchmarks.checkpoints --stan-home /path/to/stan --block-sizes 10 50 200 --draws 1000 --repeats 3 --output checkpoints.json
+```
+
+The report compares direct explicit sampling, full retention and rolling
+retention, including exact raw-draw digests and native checkpoint identity,
+phase timings, reopen time, in-memory and memory-mapped assembly, verification,
+compaction and logical storage. Add `--rss-interval 0.02` with optional `psutil`
+to sample process RSS; short-lived peaks can be missed, memory maps can still
+consume RAM, and same-process allocator caching affects measurements. Select
+`checkpoints` in the manually triggered performance workflow to run on CI.
 
 ## Persistent notebook dashboard
 

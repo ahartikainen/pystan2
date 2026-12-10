@@ -1587,8 +1587,10 @@ def test_native_explicit_pathfinder_collection(models, tmp_path):
 
 
 @pytest.mark.parametrize("algorithm", ["nuts", "hmc"])
-def test_native_checkpoint_run_sampling(models, tmp_path, algorithm):
+@pytest.mark.parametrize("rolling", [False, True])
+def test_native_checkpoint_run_sampling(models, tmp_path, algorithm, rolling):
     """The transaction layer must not alter real Stan transitions or output."""
+    from pystan import CheckpointRetention
     from pystan._checkpoint import read_checkpoint
 
     model = models[0]
@@ -1609,7 +1611,8 @@ def test_native_checkpoint_run_sampling(models, tmp_path, algorithm):
         posterior = baseline.advance(8).draws()
         expected = read_checkpoint(baseline.save(tmp_path / "baseline.zip"))[1]
     directory = tmp_path / "run"
-    with model.checkpoint_run(directory, data, parallel_chains=2, **options) as run:
+    policy = CheckpointRetention(keep_last=1, keep_initial=False) if rolling else None
+    with model.checkpoint_run(directory, data, parallel_chains=2, retention=policy, **options) as run:
         run.warmup(9, block_size=4)
     with model.resume_run(directory) as run:
         run.warmup(block_size=7)
@@ -1621,11 +1624,16 @@ def test_native_checkpoint_run_sampling(models, tmp_path, algorithm):
         assert fit.num_draws_warmup == 40
         np.testing.assert_array_equal(fit.draws(inc_warmup=True), np.concatenate((warmup, posterior)))
         assert read_checkpoint(run.checkpoint_path)[1] == expected
+        if rolling:
+            assert run.retained_checkpoints == (run.status.committed_blocks,)
+            assert run.verify() == run.status.committed_blocks + 1
 
 
 @pytest.mark.parametrize("method", ["optimizer", "vi", "pathfinder", "pathfinders"])
-def test_native_checkpoint_run_other_methods(models, tmp_path, method):
+@pytest.mark.parametrize("rolling", [False, True])
+def test_native_checkpoint_run_other_methods(models, tmp_path, method, rolling):
     """Compare checkpointed blocks against an uninterrupted explicit algorithm."""
+    from pystan import CheckpointRetention
     from pystan._checkpoint import read_checkpoint
 
     model = models[0]
@@ -1657,7 +1665,8 @@ def test_native_checkpoint_run_other_methods(models, tmp_path, method):
         expected = read_checkpoint(baseline.save(tmp_path / "baseline.zip"))[1]
         fit = baseline.result(**result_options)
     directory = tmp_path / "run"
-    with model.checkpoint_run(directory, data, method=method, **options) as run:
+    policy = CheckpointRetention(keep_last=1, keep_initial=False) if rolling else None
+    with model.checkpoint_run(directory, data, method=method, retention=policy, **options) as run:
         if method == "vi":
             run.adapt(7, block_size=3)
         else:
@@ -1669,6 +1678,9 @@ def test_native_checkpoint_run_other_methods(models, tmp_path, method):
         else:
             run.advance(5, block_size=2)
         assert read_checkpoint(run.checkpoint_path)[1] == expected
+        if rolling:
+            assert run.retained_checkpoints == (run.status.committed_blocks,)
+            assert run.verify() == run.status.committed_blocks + 1
         actual = run.result(**result_options)
         if method == "optimizer":
             np.testing.assert_array_equal(actual.to_numpy(), fit.to_numpy())

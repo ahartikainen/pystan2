@@ -15,6 +15,14 @@ import numpy as np
 from filelock import FileLock
 
 from . import _checkpoint
+from ._checkpoint_retention import (
+    CheckpointStorage,
+    _is_retired,
+    _load_policy,
+    _mark_retired,
+    _policy,
+    _save_policy,
+)
 from ._optimizer_state import load_checkpoint
 from ._result_io import _SCHEMA, _decode, _encode, _from_result_manifest, _result_manifest
 from ._sampler_state import _warmup_tree
@@ -167,14 +175,18 @@ def _records(root):
         if (
             not valid
             or bool(record["output_sha256"]) != bool(record["rows"])
-            or not (folder / "state.zip").is_file()
             or bool(record["rows"]) != (folder / "draws.npz").is_file()
         ):
             raise ValueError("Invalid checkpoint run generation contents")
         record["sha256"] = checksum
+        retired = _is_retired(folder, record)
+        if not retired and not (folder / "state.zip").is_file():
+            raise ValueError("Missing checkpoint run native state")
         records.append(record)
     if not records:
         raise ValueError("No committed checkpoint run found")
+    if _is_retired(_folder(root, records[-1]["index"]), records[-1]):
+        raise ValueError("Latest checkpoint run state must not be retired")
     return records
 
 
@@ -187,11 +199,15 @@ class CheckpointRun:
     is a local filesystem journal, not a distributed or power-loss-safe DB.
     """
 
-    def __init__(self, model, directory, data=None, *, method="sample", **options):
+    def __init__(self, model, directory, data=None, *, method="sample", retention=None, **options):
         if method not in _METHODS:
             raise ValueError(f"Unsupported checkpoint run method: {method}")
+        policy = _policy(retention)
         self._setup(model, directory, create=True)
         try:
+            self._retention = policy
+            if retention is not None:
+                _save_policy(self.directory, policy)
             self._session = getattr(model, _METHODS[method])(data, **options)
             self._kind = self._session.metadata["kind"]
             self._snapshot = self._session.state
@@ -228,8 +244,10 @@ class CheckpointRun:
         run._setup(model, directory, create=False)
         try:
             run._records = _records(run.directory)
+            run._retention = _load_policy(run.directory)
             run._kind = run._records[0]["kind"]
             run._restore_latest()
+            run._compact_states(run._retention)
             return run
         except BaseException:
             run.close()
@@ -301,6 +319,13 @@ class CheckpointRun:
                 self._records.append(record)
                 self._snapshot = snapshot
                 self._budget += budget
+                # The new generation is already authoritative. A retirement
+                # failure stops the job, but recover() must retain this block.
+                keep = self._retention.keep_last
+                if keep is not None and index >= keep:
+                    old = index - keep
+                    if not self._retention.keeps(old, index):
+                        self._retire_state(self._records[old])
         finally:
             if stage.exists():
                 shutil.rmtree(stage)
@@ -464,12 +489,106 @@ class CheckpointRun:
             if self._failed:
                 self._records = _records(self.directory)
                 self._restore_latest()
+                self._compact_states(self._retention)
                 self._failed = False
             return self.state
 
     @property
+    def retention(self):
+        """The persisted automatic native-state retention policy."""
+        with self._lock:
+            return self._retention
+
+    def _retire_state(self, record):
+        if record["index"] == self._records[-1]["index"]:
+            raise RuntimeError("Cannot retire the latest checkpoint")
+        folder = _folder(self.directory, record["index"])
+        path = folder / "state.zip"
+        if not _is_retired(folder, record):
+            # Never excuse a missing or corrupted state as intentional pruning.
+            _verify(path, record["state_sha256"])
+            _mark_retired(folder, record)
+        # If interrupted after publishing the marker, this is safe to retry.
+        path.unlink(missing_ok=True)
+
+    def _compact_states(self, policy):
+        latest = self._records[-1]["index"]
+        for record in self._records[:-1]:
+            folder = _folder(self.directory, record["index"])
+            if _is_retired(folder, record) or not policy.keeps(record["index"], latest):
+                self._retire_state(record)
+
+    def compact(self, retention=None):
+        """Retire old native states once, preserving all draws and commit records.
+
+        Use the current automatic policy by default. Requires an idle, open
+        writer. Returns storage statistics after compaction. Irreversible.
+        """
+        with self._lock:
+            self._require_idle()
+            policy = self._retention if retention is None else _policy(retention)
+            _verify(self.checkpoint_path, self._records[-1]["state_sha256"])
+            self._compact_states(policy)
+            return self.storage()
+
+    def set_retention(self, retention=None):
+        """Persist a policy and compact immediately; None disables future pruning.
+
+        A later policy cannot resurrect previously retired native states.
+        The policy is published before retirement, so reopening retries any
+        interrupted cleanup. Sampling output is never removed.
+        """
+        policy = _policy(retention)
+        with self._lock:
+            self._require_idle()
+            _verify(self.checkpoint_path, self._records[-1]["state_sha256"])
+            _save_policy(self.directory, policy)
+            self._retention = policy
+            self._compact_states(policy)
+            return self.storage()
+
+    @property
+    def retained_checkpoints(self):
+        """Generation numbers whose native state has not been retired."""
+        with self._lock:
+            return tuple(
+                r["index"]
+                for r in self._records
+                if not _is_retired(_folder(self.directory, r["index"]), r)
+            )
+
+    def storage(self):
+        """Report logical bytes, including any not-yet-unlinked retired states."""
+        with self._lock:
+            retained = state_bytes = draw_bytes = metadata_bytes = 0
+            policy = self.directory / "retention.json"
+            if policy.exists():
+                metadata_bytes += policy.stat().st_size
+            for record in self._records:
+                folder = _folder(self.directory, record["index"])
+                path = folder / "state.zip"
+                if _is_retired(folder, record):
+                    metadata_bytes += (folder / "retired.json").stat().st_size
+                else:
+                    retained += 1
+                    if not path.is_file():
+                        raise ValueError("Missing checkpoint run native state")
+                if path.exists():
+                    state_bytes += path.stat().st_size
+                if record["rows"]:
+                    draw_bytes += (folder / "draws.npz").stat().st_size
+                metadata_bytes += (folder / "commit.json").stat().st_size
+            count = len(self._records)
+            return CheckpointStorage(
+                count, retained, count - retained, state_bytes, draw_bytes, metadata_bytes
+            )
+
+    @property
     def checkpoint_path(self):
-        """The most recently committed native checkpoint (immutable path)."""
+        """Latest committed native checkpoint; export it for a stable copy.
+
+        A path returned here can be retired after a subsequent commit.
+        """
         with self._lock:
             return _folder(self.directory, self._records[-1]["index"]) / "state.zip"
 
@@ -480,52 +599,71 @@ class CheckpointRun:
         journal remains authoritative even if exporting is interrupted.
         """
         destination = Path(destination).expanduser().absolute()
+        # Hold the lock through the copy: automatic retention could otherwise
+        # remove the selected checkpoint while the native worker commits.
         with self._lock:
             record = self._records[-1]
             source = _folder(self.directory, record["index"]) / "state.zip"
-        _verify(source, record["state_sha256"])
-        output = destination.open("xb")
-        try:
-            with output, source.open("rb") as stream:
-                shutil.copyfileobj(stream, output)
-                output.flush()
-                os.fsync(output.fileno())
-            _verify(destination, record["state_sha256"])
-        except BaseException:
-            destination.unlink(missing_ok=True)
-            raise
+            _verify(source, record["state_sha256"])
+            output = destination.open("xb")
+            try:
+                with output, source.open("rb") as stream:
+                    shutil.copyfileobj(stream, output)
+                    output.flush()
+                    os.fsync(output.fileno())
+                _verify(destination, record["state_sha256"])
+            except BaseException:
+                destination.unlink(missing_ok=True)
+                raise
         return destination
 
-    def iter_states(self, *, include_initial=False):
-        """Restore detached historical snapshots, without changing the live run.
+    def state_at(self, index):
+        """Reconstruct a retained native snapshot at a specific generation."""
+        index = _int(index, "index", 0)
+        with self._lock:
+            record = self._records[index]
+            folder = _folder(self.directory, index)
+            if _is_retired(folder, record):
+                raise ValueError(f"Checkpoint generation {index} has been retired")
+            path = folder / "state.zip"
+            _verify(path, record["state_sha256"])
+            with load_checkpoint(path, model=self._model) as session:
+                return session.state
 
-        This reads native checkpoints one at a time and requires the original
-        compiled model, even after closing the run. It is not a cheap trace
-        iterator; every snapshot reconstructs its native algorithm context.
+    def iter_states(self, *, include_initial=False):
+        """Restore detached retained snapshots, skipping explicitly retired states.
+
+        Each snapshot reconstructs its native algorithm context. Use
+        retained_checkpoints to see available generation numbers. After close,
+        do not read historical states while another writer compacts the journal.
         """
         with self._lock:
             records = tuple(self._records if include_initial else self._records[1:])
         for record in records:
-            path = _folder(self.directory, record["index"]) / "state.zip"
-            _verify(path, record["state_sha256"])
-            with load_checkpoint(path, model=self._model) as session:
-                state = session.state
+            with self._lock:
+                folder = _folder(self.directory, record["index"])
+                if _is_retired(folder, record):
+                    continue
+                state = self.state_at(record["index"])
             yield state
 
     def verify(self):
-        """Check every committed state and output file against its stored hash.
+        """Check commit records, retirement markers, retained states and all draws.
 
-        Resume verifies the commit chain and latest native checkpoint; full
-        verification is opt-in to avoid rereading potentially large histories.
+        Returns the number of committed generations, including retired states.
+        The bytes of deleted checkpoints cannot be verified retrospectively.
         """
         with self._lock:
-            records = tuple(self._records)
-        for record in records:
-            folder = _folder(self.directory, record["index"])
-            _verify(folder / "state.zip", record["state_sha256"])
-            if record["rows"]:
-                _verify(folder / "draws.npz", record["output_sha256"])
-        return len(records)
+            records = _records(self.directory)
+            _load_policy(self.directory)
+            for record in records:
+                folder = _folder(self.directory, record["index"])
+                path = folder / "state.zip"
+                if not _is_retired(folder, record) or path.exists():
+                    _verify(path, record["state_sha256"])
+                if record["rows"]:
+                    _verify(folder / "draws.npz", record["output_sha256"])
+            return len(records)
 
     def _sampling_records(self):
         if self.kind not in _SAMPLERS:

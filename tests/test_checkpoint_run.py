@@ -274,3 +274,242 @@ def test_posterior_tail_and_export(fake_model, tmp_path, monkeypatch):  # noqa: 
             run.export_checkpoint(exported)
         assert exported.is_file()
     assert run.posterior_tail("x", 4) == tail
+
+
+@pytest.mark.bridge
+@pytest.mark.parametrize(
+    "method", ["sampler", "sample", "optimizer", "vi", "pathfinder", "pathfinders"]
+)
+def test_retention_exact_continuation(fake_model, tmp_path, method):  # noqa: F811
+    from pystan import CheckpointRetention
+
+    sampler = method in {"sampler", "sample"}
+    options = {"seed": 31}
+    if sampler:
+        options.update(num_warmup=4)
+    elif method == "vi":
+        options.update(adapt_engaged=False, initial=[2.5])
+    else:
+        options.update(initial=[2.5])
+    baseline = tmp_path / "baseline"
+    directory = tmp_path / "rolling"
+    policy = CheckpointRetention(keep_last=2, keep_every=3)
+    with fake_model.checkpoint_run(baseline, method=method, **options) as run:
+        if sampler:
+            run.warmup(block_size=2)
+        run.advance(8, block_size=2)
+        expected = read_checkpoint(run.checkpoint_path)[1]
+        if sampler:
+            draws = run.fit().draws(inc_warmup=True)
+    with fake_model.checkpoint_run(directory, method=method, retention=policy, **options) as run:
+        if sampler:
+            run.warmup(block_size=2)
+        run.advance(4, block_size=2)
+    with fake_model.resume_run(directory) as run:
+        assert run.retention == policy
+        run.advance(4, block_size=2)
+        assert read_checkpoint(run.checkpoint_path)[1] == expected
+        latest = run.status.committed_blocks
+        assert run.retained_checkpoints == tuple(
+            i for i in range(latest + 1) if policy.keeps(i, latest)
+        )
+        assert len(list(run.iter_states(include_initial=True))) == len(run.retained_checkpoints)
+        assert run.verify() == latest + 1
+        if sampler:
+            np.testing.assert_array_equal(run.fit().draws(inc_warmup=True), draws)
+        assert run.storage().retired_states > 0
+        with pytest.raises(ValueError, match="retired"):
+            run.state_at(1)
+
+
+@pytest.mark.bridge
+def test_manual_compaction_and_policy_changes(fake_model, tmp_path):  # noqa: F811
+    from pystan import CheckpointRetention
+
+    directory = tmp_path / "run"
+    with fake_model.checkpoint_run(directory, seed=3, chains=2) as run:
+        run.advance(12, block_size=2)
+        original = run.fit().draws()
+        before = run.storage()
+        files = {p: p.read_bytes() for p in directory.glob("*/draws.npz")}
+        commits = {p: p.read_bytes() for p in directory.glob("*/commit.json")}
+        after = run.compact(CheckpointRetention(keep_last=1, keep_initial=False))
+        assert after.retained_states == 1
+        assert after.retired_states == 6
+        assert after.state_bytes < before.state_bytes
+        assert after.draw_bytes == before.draw_bytes
+        assert after.total_bytes < before.total_bytes
+        assert all(p.read_bytes() == v for p, v in (files | commits).items())
+        assert run.compact() == after  # Idempotent cleanup; no resurrection.
+        assert run.retention == CheckpointRetention()  # One-shot only.
+        run.advance(2, block_size=1)
+        assert run.retained_checkpoints == (6, 7, 8)
+        run.set_retention(CheckpointRetention(keep_last=1))
+        assert run.retained_checkpoints == (8,)
+        run.set_retention(None)
+        run.advance(2, block_size=1)
+        assert run.retained_checkpoints == (8, 9, 10)
+        np.testing.assert_array_equal(run.fit().draws()[:12], original)
+    with fake_model.resume_run(directory) as run:
+        assert run.retention == CheckpointRetention()
+        assert run.verify() == 11
+        assert run.retained_checkpoints == (8, 9, 10)
+
+
+@pytest.mark.bridge
+@pytest.mark.parametrize("damage", ["missing", "marker", "latest", "policy", "draws"])
+def test_retention_corruption_detection(fake_model, tmp_path, damage):  # noqa: F811
+    from pystan import CheckpointRetention
+    from pystan._checkpoint_retention import _mark_retired
+
+    directory = tmp_path / "run"
+    with fake_model.checkpoint_run(
+        directory, seed=9, retention=CheckpointRetention(keep_last=2)
+    ) as run:
+        run.advance(4, block_size=1)
+        if damage == "latest":
+            _mark_retired(run.checkpoint_path.parent, run._records[-1])
+    if damage == "missing":
+        (directory / "000000000003" / "state.zip").unlink()
+    elif damage == "marker":
+        (directory / "000000000001" / "retired.json").write_text("{}")
+    elif damage == "policy":
+        path = directory / "retention.json"
+        path.write_text(path.read_text().replace('"keep_last":2', '"keep_last":3'))
+    elif damage == "draws":
+        with (directory / "000000000001" / "draws.npz").open("ab") as stream:
+            stream.write(b"damage")
+    if damage == "draws":
+        with fake_model.resume_run(directory) as run:
+            with pytest.raises(ValueError, match="checksum"):
+                run.verify()
+            with pytest.raises(ValueError, match="checksum"):
+                run.fit()
+    else:
+        with pytest.raises(
+            ValueError, match="Missing|retirement marker|must not be retired|checksum"
+        ):
+            fake_model.resume_run(directory)
+
+
+@pytest.mark.bridge
+def test_retention_failure_after_commit(fake_model, tmp_path, monkeypatch):  # noqa: F811
+    from pystan import CheckpointRetention
+
+    with fake_model.sampler(seed=7) as baseline:
+        expected = baseline.advance(6).draws()
+    with fake_model.checkpoint_run(
+        tmp_path / "run",
+        method="sampler",
+        seed=7,
+        retention=CheckpointRetention(keep_last=1, keep_initial=False),
+    ) as run:
+        original = Path.unlink
+
+        def fail(path, *args, **kwargs):
+            if path.name == "state.zip":
+                raise OSError("simulated retirement failure")
+            return original(path, *args, **kwargs)
+
+        with monkeypatch.context() as m:
+            m.setattr(Path, "unlink", fail)
+            with pytest.raises(OSError, match="retirement"):
+                run.advance(2, block_size=1)
+        assert run.status.lifecycle == "failed"
+        assert run.status.committed_budget == 1
+        assert run.state.iteration == 1
+        assert run.fit().num_draws_sampling == 1
+        assert run.storage().retired_states == 1
+        assert (run.directory / "000000000000" / "state.zip").is_file()
+        run.recover()
+        assert not (run.directory / "000000000000" / "state.zip").exists()
+        run.advance(5, block_size=2)
+        np.testing.assert_array_equal(run.fit().draws(), expected)
+        assert run.verify() == 5
+
+
+@pytest.mark.bridge
+def test_process_crash_during_retirement(fake_model, tmp_path):  # noqa: F811
+    directory = tmp_path / "run"
+    code = """
+import os, sys
+from pystan import StanModel, CheckpointRetention, _native, _checkpoint_run
+model = object.__new__(StanModel)
+model.model_code = model.model_name = 'fixture'
+model._library = _native.Library(sys.argv[1])
+run = model.checkpoint_run(sys.argv[2], method='sampler', seed=9,
+    retention=CheckpointRetention(keep_last=1, keep_initial=False))
+original = _checkpoint_run._mark_retired
+def interrupted(*args):
+    original(*args)
+    os._exit(19)
+_checkpoint_run._mark_retired = interrupted
+run.advance(3, block_size=1)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, fake_model._library.path, str(directory)],
+        cwd=Path(__file__).resolve().parents[1],
+        check=False,
+    )
+    assert result.returncode == 19
+    assert (directory / "000000000000" / "retired.json").is_file()
+    assert (directory / "000000000000" / "state.zip").is_file()
+    with fake_model.resume_run(directory) as run:
+        assert run.state.iteration == 1
+        assert run.retained_checkpoints == (1,)
+        assert not (directory / "000000000000" / "state.zip").exists()
+        run.advance(5, block_size=2)
+        with fake_model.sampler(seed=9) as baseline:
+            np.testing.assert_array_equal(run.fit().draws(), baseline.advance(6).draws())
+
+
+def test_retention_validation():
+    from pystan import CheckpointRetention
+
+    for kwargs in [{"keep_last": 0}, {"keep_last": True}, {"keep_every": -1}, {"keep_initial": 1}]:
+        with pytest.raises(ValueError):
+            CheckpointRetention(**kwargs)
+
+
+@pytest.mark.bridge
+def test_checkpoint_benchmark(fake_model, tmp_path):  # noqa: F811
+    from benchmarks.checkpoints import benchmark
+
+    report = benchmark(
+        fake_model,
+        {},
+        tmp_path,
+        chains=2,
+        warmup=4,
+        draws=12,
+        block_sizes=(2, 4),
+        repeats=1,
+        keep_last=1,
+    )
+    assert report["all_equivalence_checks_passed"]
+    assert len(report["runs"]) == 5
+    for case in report["runs"][1:]:
+        before, after = case["storage_before_compaction"], case["storage_after_compaction"]
+        assert case["equivalence_passed"]
+        assert after["retained_states"] == 1
+        assert before["draw_bytes"] == after["draw_bytes"]
+        assert after["total_bytes"] <= before["total_bytes"]
+        assert set(case["timings"]) >= {"create", "resume", "fit_memory", "fit_mmap", "compact"}
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.bridge
+def test_compaction_rejects_damaged_latest(fake_model, tmp_path):  # noqa: F811
+    from pystan import CheckpointRetention
+
+    with fake_model.checkpoint_run(tmp_path / "run", seed=42) as run:
+        run.advance(4, block_size=1)
+        with run.checkpoint_path.open("ab") as stream:
+            stream.write(b"damage")
+        policy = CheckpointRetention(keep_last=1, keep_initial=False)
+        with pytest.raises(ValueError, match="checksum"):
+            run.compact(policy)
+        with pytest.raises(ValueError, match="checksum"):
+            run.set_retention(policy)
+        assert run.retained_checkpoints == (0, 1, 2, 3, 4)
+        assert run.retention == CheckpointRetention()

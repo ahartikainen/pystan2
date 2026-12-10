@@ -1423,8 +1423,14 @@ committed sampling output can be retrieved as a single `StanMCMC` using `fit()`.
 `posterior_tail(column, max_points=250)` reads only the needed recent committed
 posterior blocks and returns one-based scalar points per chain ID;
 `export_checkpoint(destination)` copies the latest native state without
-historical draws or overwriting an existing file. No native ABI or standalone
-checkpoint format changes are needed. See
+historical draws or overwriting an existing file. Opt-in `retention=CheckpointRetention(...)`
+keeps the newest states and optional anchors; `compact(policy)` retires native
+states once, while `set_retention(policy)` persists the rolling policy. Sampling
+draw archives and commit records are retained. `retained_checkpoints`, `state_at()`,
+`storage()`, and `verify()` inspect the compacted journal. A retired native state
+cannot be recovered; the latest state is always retained. Journals written without
+retention remain readable; older PyStan versions cannot reopen a pruned journal.
+No native ABI or standalone checkpoint format changes are needed. See
 [Persistent explicit inference runs](workflows.md#persistent-explicit-inference-runs)
 for the full lifecycle, persistence contract, and limitations.
 
