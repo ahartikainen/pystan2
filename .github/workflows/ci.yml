@@ -8,12 +8,17 @@ on:
         description: Accept Microsoft Build Tools and SDK terms for local CI installation
         type: boolean
         default: false
+      macos_only:
+        description: Run only macOS validation (Intel and Apple Silicon)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   arviz-legacy:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.macos_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -30,16 +35,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            python: '3.12'
-            compiler: g++
-            cold: true
-          - os: ubuntu-latest
-            python: '3.14'
-            compiler: clang++
-            cold: false
-          # macOS temporarily disabled until its native build failures are resolved.
+        # Keep automatic CI on Linux; the manual switch runs both macOS architectures.
+        include: >-
+          ${{ fromJSON(
+            (github.event_name == 'workflow_dispatch' && inputs.macos_only)
+            && '[{"os":"macos-15-intel","python":"3.13","compiler":"clang++","cold":false},{"os":"macos-15","python":"3.13","compiler":"clang++","cold":false}]'
+            || '[{"os":"ubuntu-latest","python":"3.12","compiler":"g++","cold":true},{"os":"ubuntu-latest","python":"3.14","compiler":"clang++","cold":false}]'
+          ) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
@@ -65,7 +67,8 @@ jobs:
           "$linker" --version
       - shell: bash
         run: |
-          if [ "${{ matrix.compiler }}" = "clang++" ]; then
+          # The direct spaced-path build backend currently supports Linux only.
+          if [ "${{ runner.os }}" = "Linux" ] && [ "${{ matrix.compiler }}" = "clang++" ]; then
             echo "PYSTAN_STAN_HOME=$RUNNER_TEMP/Stan source cache/stan-2.40.0-math-5.4.0" >> "$GITHUB_ENV"
           else
             echo "PYSTAN_STAN_HOME=$RUNNER_TEMP/stan-2.40.0-math-5.4.0" >> "$GITHUB_ENV"
@@ -116,6 +119,7 @@ jobs:
           if-no-files-found: ignore
 
   windows-installed:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.macos_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -164,7 +168,7 @@ jobs:
           if-no-files-found: ignore
 
   windows-portable:
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.portable_windows) || vars.PYSTAN_ACCEPT_MSVC_LICENSE == 'yes' }}
+    if: ${{ (github.event_name != 'workflow_dispatch' || !inputs.macos_only) && ((github.event_name == 'workflow_dispatch' && inputs.portable_windows) || vars.PYSTAN_ACCEPT_MSVC_LICENSE == 'yes') }}
     strategy:
       fail-fast: false
       matrix:
