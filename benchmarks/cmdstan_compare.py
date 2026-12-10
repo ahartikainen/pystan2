@@ -102,7 +102,7 @@ def run(root, *, repeats=3, seed=42, draws=500, warmup=500, chains=2):
                             data=data,
                             **common,
                             sig_figs=17,
-                            refresh=0,
+                            refresh=warmup + draws,
                             show_progress=False,
                             output_dir=str(tmp),
                         )

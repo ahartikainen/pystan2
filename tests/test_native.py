@@ -457,9 +457,18 @@ def test_default_nuts_and_deferred_optimization(monkeypatch):
     fit = model.sample(data, chains=1, iter_warmup=20, iter_sampling=20, seed=13)
     assert np.isfinite(fit.draws()).all()
     assert model.build_info["service_builds"] == {}
+    obj = model.library_path.parent / ("model.obj" if os.name == "nt" else "model.o")
+    stamp = obj.stat().st_mtime_ns
     result = model.optimize(data, seed=13)
-    assert "optimize" in model.build_info["service_builds"]
-    assert model.build_info["service_builds"]["optimize"]["model_object_reused"]
+    info = model.build_info["service_builds"]["optimize"]
+    assert info["model_object_present"]
+    if info["model_cache_hit"]:
+        assert info["model_object_reused"] is None
+        assert info["native_tasks"] == []
+        assert info["native_command_seconds"] == 0.0
+    else:
+        assert info["model_object_reused"] is True
+    assert obj.stat().st_mtime_ns == stamp
     assert bound.log_prob([0.0]) == lp
     assert result is not None
 

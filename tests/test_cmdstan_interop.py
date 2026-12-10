@@ -77,7 +77,7 @@ def test_csv_bidirectional_nuts(comparison, tmp_path):
         seed=42,
     )
     external = other.sample(
-        data=DATA, **options, sig_figs=17, refresh=0, show_progress=False, output_dir=str(tmp_path)
+        data=DATA, **options, sig_figs=17, show_progress=False, output_dir=str(tmp_path)
     )
     loaded = load_csv(external.runset.csv_files, data=DATA, parameter_names=["mu", "sigma"])
     np.testing.assert_array_equal(loaded.draws(inc_warmup=True), external.draws(inc_warmup=True))

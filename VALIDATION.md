@@ -1335,3 +1335,35 @@ state/result inspection dominate cheap models and repeated metadata is costly.
 The benchmark is selectable in the performance workflow; no timing thresholds
 are imposed on ordinary CI. No native algorithm changed in this validation
 revision, so recompiling existing compatible model binaries is unnecessary.
+
+### Offline full-dependency validation follow-up
+
+Base revision `6a47f18`. The uploaded wheels and CmdStan release archive
+passed their transfer SHA-256 checks. Installed optional dependencies in a
+separate Python 3.13 environment, built the wheel using pybind11 3.1.0, and
+used its ABI-22 bridge for the following checks. CmdStan 2.40.0 was built
+separately with Clang 17 `-O2`; it is not a PyStan runtime dependency.
+
+- Non-native: **499 passed, 2 skipped** in 72.25 s. The two skips are
+  intentional (fixed-parameter warmup and the ArviZ 0.x-only test).
+- Native, including all independent CmdStan checks: **259 passed** in
+  38.36 s (warm compilation cache). All three CmdStan comparisons passed,
+  covering log-density differences, gradients, analytic Hessians and
+  bidirectional CSV round trips. NetCDF, Zarr v2/v3 and real widget/kernel
+  tests are now enabled and pass.
+- The first full native rerun exposed two test setup defects: CmdStanPy
+  1.3.0 rejects `refresh=0`, and the default-service test assumed every
+  optimize call triggered a fresh link. The test and comparison benchmark
+  now use valid refresh settings, and the cache test distinguishes a full
+  library hit from a link reusing the model object, also checking its
+  unchanged modification time. Neither fix changes numerical algorithms.
+- The paired backend benchmark completed a smoke run with one repetition,
+  two chains, 40 warmup and 40 sampling iterations. This is a functional
+  check, not a statistically useful speed comparison.
+- Ruff 0.17.6 lint/format checks passed. No out-of-memory events occurred.
+
+The full local suite now has 758 passing tests and two intentional skips.
+The non-native run preceded the two test/benchmark setup corrections; no
+production inference code changed. Cross-platform validation, a graphical
+Jupyter frontend check, and the separate minimum/legacy dependency matrix
+remain outside this local result.
