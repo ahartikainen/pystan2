@@ -394,6 +394,30 @@ class StanModel:
                 self.build_info["service_builds"][service] = info
             return self._service_libraries[service]
 
+    def expose_functions(self):
+        """Compile the model's frozen Stan functions as independent CPU callables.
+
+        No data or parameter instance is bound. Custom C++ headers and external
+        callbacks are not yet supported by the standalone function interface.
+        """
+        from ._functions import _compile_snapshot
+
+        if not self._source_files:
+            raise ValueError("Standalone functions require a frozen Stan source snapshot")
+        if self._user_header or self._external_names:
+            raise ValueError(
+                "Standalone functions do not yet support custom C++ headers or callbacks"
+            )
+        return _compile_snapshot(
+            self._source_files,
+            stan_home=self._stan_home,
+            stanc_options=self._stanc_options,
+            build_jobs=self._build_jobs,
+            build_profile=self._build_profile,
+            cpu_target=self._cpu_target,
+            lto=self._lto,
+        )
+
     def save(self, path):
         """Save a portable source ZIP, including frozen Stan and C++ includes."""
         from ._bundle import write_bundle

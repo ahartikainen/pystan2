@@ -21,6 +21,7 @@ assert importlib.util.find_spec("arviz") is None
 assert importlib.util.find_spec("cmdstanpy") is None
 assert (pathlib.Path(pystan.__file__).parent / "_cpp" / "bridge.mk").is_file()
 assert (pathlib.Path(pystan.__file__).parent / "_cpp" / "stan.mk").is_file()
+assert (pathlib.Path(pystan.__file__).parent / "_function_cpp" / "standalone.hpp").is_file()
 print(pystan.__version__, pystan.__file__)
 if sys.argv[1] == "native":
     model = pystan.StanModel(model_code="parameters { real mu; } model { mu ~ normal(0, 1); }", build_jobs=2)
@@ -28,6 +29,8 @@ if sys.argv[1] == "native":
     assert fit.variable("mu").shape == (20, 1)
     import numpy as np
     assert np.isfinite(fit.draws()).all()
+    functions = pystan.compile_functions("functions { real twice(real x) { return 2*x; } }")
+    assert functions.twice(3) == 6.0
 """
 
 

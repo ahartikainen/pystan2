@@ -530,9 +530,85 @@ The header must implement Stan's generated C++ calling convention and work
 with Stan Math autodiff types; do not cast autodiff arguments to doubles.
 Nested static local includes are bundled; standard and pinned upstream
 headers resolve from the destination installation. Macro-generated include
-paths, separately linked external libraries, arbitrary Python callbacks, and
-standalone `expose_stan_functions` are not implemented. User C++ is trusted
+paths, separately linked external libraries, and arbitrary Python callbacks
+in this header interface are not implemented. User C++ is trusted
 native code and can execute arbitrary operations in the Python process.
+
+### Standalone Stan functions
+
+Use `pystan.compile_functions(code)` to compile a complete Stan `functions`
+block, or `pystan.compile_functions(file="model.stan")` to compile functions
+from a file. A full valid Stan program is accepted, but only its user-defined
+functions are compiled. No model data, parameter instance, or sampling
+services are required. Compilation uses the existing pinned stanc3 compiler,
+source snapshots and content-addressed native cache.
+
+```python
+import numpy as np
+import pystan
+
+functions = pystan.compile_functions("""
+functions {
+    real affine(real x, real a, real b) { return a*x+b; }
+    vector center(vector x) { return x-mean(x); }
+    real gaussian_lpdf(real x) { return normal_lpdf(x | 0,1); }
+    real draw_rng(real mu) { return normal_rng(mu,1); }
+}
+""")
+assert functions.affine(3, 2, 5) == 11.0
+np.testing.assert_array_equal(functions.center([1, 2, 3]), [-1, 0, 1])
+print(functions.gaussian_lpdf(0))
+print(functions.draw_rng(0, seed=42, chain=1))
+```
+
+`model.expose_functions()` compiles an existing `StanModel`'s frozen source
+snapshot, including its original Stan include files. It does not read mutable
+include files again and does not bind model data. The function library is CPU-only,
+including when exposing functions from an OpenCL model. Models using custom C++
+headers or external callbacks are currently rejected by this method.
+
+`StanFunctions` is a read-only mapping from names to `StanFunction` callables.
+Use attribute access or indexing (`functions["center"]`), which also works for
+names that collide with mapping methods. Function arguments are positional.
+`functions.center.signatures` lists the exposed overloads. Python integer values
+prefer integer overloads; real arguments never implicitly narrow to Stan integers.
+When vectors, row vectors and arrays have identical Python shapes, resolve the
+ambiguity explicitly, for example `functions.f.overload("vector")(values)`.
+
+| Stan type | Python input | Python result |
+| --- | --- | --- |
+| `real` | real scalar | `float` |
+| `int` | signed 32-bit-range integer | `int` |
+| `vector`, `row_vector` | one-dimensional array-like | float64 ndarray, shape `(N,)` |
+| `matrix` | two-dimensional array-like | float64 ndarray, shape `(rows, cols)` |
+| `array[...]` of the above | rectangular array-like | ndarray, array axes first, then element axes |
+| `void` | normal arguments | `None` |
+
+Matrix values preserve row/column order irrespective of input memory layout.
+Integers are range-checked and integer array results use int32. Empty outer
+arrays cannot carry child dimensions in Stan's native `std::vector` representation;
+unknown child dimensions are returned as zero. Ragged inputs are not supported.
+The binary transport preserves IEEE binary64 values without decimal encoding,
+but makes copies; it is not a zero-copy NumPy interface. Its input and output
+payloads are limited to 1 GiB each, not a hard memory cap for computation.
+
+Each `_rng` invocation requires an explicit unsigned 32-bit `seed`, with optional
+`chain` (default 1), and initializes a fresh Stan RNG; repeated calls with the
+same seed and chain on the same build repeat the random sequence. Probability
+function wrappers (`_lpdf`, `_lpmf`) include normalizing constants. Stan `print`
+output is returned to Python stdout after a successful call; `reject` and native
+exceptions raise `RuntimeError`. Calls release the Python GIL, but calls into the
+same function library are serialized. Use `threads=2` (or another positive thread
+budget) for functions using Stan's internal parallel operations, such as
+`reduce_sum_static`.
+
+Current scope: functions with complex or tuple arguments/results or implicit
+model target/Jacobian accumulators (`_lp`, `_jacobian`) are not exposed. Their
+names and reasons are available in `functions.unsupported`; if no supported
+wrapper remains, compilation raises an error. Automatic differentiation and
+batched function evaluation are future extensions. This is a separate, versioned
+C ABI; inference model and checkpoint formats are unchanged. Only compile trusted
+code, as with `StanModel`.
 
 ## External samplers (experimental)
 
@@ -556,7 +632,7 @@ been tested with real nutpie in this environment.
 
 Other current limitations: direct native
 CmdStan diagnostic file output, full reverse-AD/NUTS internal profiling, complex
-and tuple output, model-level standalone function export, and unsupported
+and tuple output, standalone function derivatives, and unsupported
 legacy options. Sampling uses current Stan algorithms, so results need not
 match old versions at identical seeds. ArviZ remains the analysis layer.
 

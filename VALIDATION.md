@@ -1644,3 +1644,36 @@ patch base is `ee0d593`; the supplied CI run checked out `0fa7b68f`.
   GPU throughput or numerical equivalence claim. Explicit-state GPU sessions,
   concurrent GPU tasks within a model, and GPU checkpointing remain disabled.
   CPU checkpoints retain their existing exact binary compatibility checks.
+
+### Standalone Stan function libraries
+
+- `compile_functions` and `StanModel.expose_functions` use the pinned stanc3
+  `--standalone-functions` concrete wrappers, frozen include snapshots, and
+  a function-only variant of the existing native cache. No model instance,
+  service objects, new Python dependency, or inference ABI change is needed.
+- A separate ABI-1 library uses the existing bounded little-endian binary
+  codec. The initial prototype using the RapidJSON 1.1 DOM header encountered
+  a Clang compile error; the final implementation does not use that header or
+  modify upstream dependencies.
+- Linux x86-64, Python 3.13.5, Clang 17, -O1, Stan 2.40.0 / Math 5.4.0:
+  all seven new real-Stan tests passed using each of the Make and direct
+  backends (14 executions of seven cases). Coverage includes scalar and array
+  overloads, matrix shapes and layout, normal log density with constants,
+  IEEE binary64 bit patterns including a NaN payload, 32-bit integer limits,
+  RNG reproducibility, native exceptions and messages, concurrent callers,
+  threaded reduce_sum_static, native cache reuse, and model include snapshots.
+  An initial integration test used a list instead of the existing constrained
+  parameter mapping for model.log_prob; this test was corrected and both
+  final native runs passed.
+- Full non-native regression: 585 passed, two expected skips, 315 deselected
+  (111.49 seconds), including 13 new standalone-function unit tests.
+  Ruff 0.17.6 lint/format: passed, 154 Python files formatted.
+- Built a Linux CPython 3.13 wheel, installed it into a separate target
+  directory, checked the packaged C++ template, and compiled/called a native
+  function outside the source tree using the installed dependency environment.
+  The existing clean-environment CI wheel checker now exercises this feature.
+- The full existing native inference suite, GCC, Windows and macOS execution
+  were not rerun locally. Existing native inference binaries and checkpoints
+  remain compatible. Complex/tuple overloads, implicit model accumulators,
+  custom external function bindings, GPU function calls, and standalone
+  derivatives/batch evaluation are outside this initial interface's scope.

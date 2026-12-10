@@ -96,6 +96,8 @@ def _service_variant(value):
 
 
 def _service_objects(variant):
+    if variant == "functions":
+        return ()
     if variant == "all":
         return ("services", *_SERVICE_GROUPS.values())
     selected = (_SERVICE_GROUPS[variant],) if variant in _SERVICE_GROUPS else ()
@@ -824,7 +826,17 @@ def _flags(options, paths, *, user_header=False):
     return options
 
 
-def _translate(files, root, options=(), *, jobs=None, user_header=None, info=None, opencl=False):
+def _translate(
+    files,
+    root,
+    options=(),
+    *,
+    jobs=None,
+    user_header=None,
+    info=None,
+    opencl=False,
+    standalone=False,
+):
     """Cache stanc output by frozen source and flags, independent of input paths."""
     root = _source_check(root)
     started = time.perf_counter()
@@ -837,6 +849,9 @@ def _translate(files, root, options=(), *, jobs=None, user_header=None, info=Non
     flags = _flags(options, (".",), user_header=user_header is not None)
     if opencl:
         flags += ("--use-opencl",)
+    if standalone:
+        flags += ("--standalone-functions",)
+    name = "pystan_functions" if standalone else "pystan_model"
     key = _hash(
         STAN_VERSION,
         stanc.read_bytes(),
@@ -859,7 +874,7 @@ def _translate(files, root, options=(), *, jobs=None, user_header=None, info=Non
                 _write(folder / name, data)
         translate_started = time.perf_counter()
         messages = _run(
-            [str(stanc), "--name=pystan_model", *flags, "--o=model.hpp", "model.stan"], folder
+            [str(stanc), f"--name={name}", *flags, "--o=model.hpp", "model.stan"], folder
         )
         if info is not None:
             info.update(
@@ -1007,6 +1022,7 @@ def build_model(
     opencl_device=None,
     expected_model_directory=None,
     info=None,
+    _standalone_functions=False,
 ):
     """Build one model with a bounded job pool and reuse shared compiled parts."""
     started = time.perf_counter()
@@ -1023,7 +1039,7 @@ def build_model(
     )
     backend = _build_backend(root, config[0])
     configuration_seconds = time.perf_counter() - started
-    variant = _service_variant(services)
+    variant = "functions" if _standalone_functions else _service_variant(services)
     cache = root / _CACHE
     cache.mkdir(exist_ok=True)
     # One lock protects all shared upstream dependency files. A single Make DAG
