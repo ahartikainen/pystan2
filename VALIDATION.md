@@ -1740,3 +1740,54 @@ patch base is `ee0d593`; the supplied CI run checked out `0fa7b68f`.
   operations that support mixed-mode scalar types. Vector-output Hessian
   tensors, Hessian-vector products, complex/tuple values and native batches
   remain future extensions; no derivative throughput benchmark was run.
+
+### Matrix-free Hessian-vector products and native function batches
+
+- Added `StanFunction.hvp`, returning value, gradient and `H @ direction`
+  from a single mixed-mode evaluation and two reverse sweeps with reset
+  adjoints. No dense Hessian or numerical differencing is used. It supports
+  ordered active arguments, passive data and empty coordinate vectors.
+- Added `StanFunction.batch` for deterministic, homogeneous numeric outputs
+  and all four derivative methods. The standalone library exports an additive
+  `ps_functions_batch` symbol while retaining ABI 1 and ordinary call behavior.
+  Length-framed input rows have independent decoders and nested AD scopes;
+  the native loop acquires the library lock and TBB arena once. Errors identify
+  the failing row and discard the native result. The Python API enforces
+  matching batch axes, explicit broadcast indices and output shapes. HVP
+  directions may be shared or batched. The model ABI and checkpoint formats
+  are not changed.
+- Reconstructed the prior Jacobian/Hessian checkout from the saved source
+  archive and patches. Verified the SHA-256 digests of the Stan 2.40.0,
+  Math 5.4.0, RapidJSON and stanc3 archives/binary. Local tests used Linux
+  x86-64, Python 3.13.5, NumPy 2.3.5, Clang 17.0.0, direct build backend,
+  fast-build (-O1), PCH and real Stan-generated C++.
+- Seven new native integration tests passed on a cold build (145.55 s).
+  Analytical scalar and nonlinear matrix HVPs agree with dense Hessians,
+  including reordered active coordinates and zero directions. A 12,000-input
+  HVP succeeds where the dense Hessian exceeds the transport limit. The tests
+  verify all five batch modes, shared arguments and directions, per-row
+  directions, empty coordinates, integer values, unequal output shapes,
+  malformed input framing, rejection and subsequent recovery, print order
+  and concurrent callers. Combined targeted native regression: 23 passed,
+  22 deselected (seven new plus 16 previous standalone cases; 102.41 s).
+  Targeted non-native function, derivative,  documentation and public-interface tests: 34 passed, one skipped
+  (optional storage dependency), 24 deselected. Ruff 0.17.6 lint and format
+  checks passed across the complete repository (159 files).
+- An exploratory warm-call benchmark (five-repeat medians, single-thread
+  Stan arena, compilation excluded) compared scalar loops and batches for
+  a two-scalar quadratic and dense Hessians versus HVPs for a scaled sum of
+  squares. For 1,000 quadratic rows the four measured modes were approximately
+  5.5--6.4x faster batched. At 512 active coordinates the HVP was approximately
+  173x faster than the dense Hessian in this simple function. Other native
+  regression compilation was occurring concurrently, so these numbers are
+  illustrative only; they are not a controlled throughput benchmark or a
+  guarantee for other models/hardware. No memory profile was collected.
+- Scope: batches are sequential within the native call; `threads` still
+  controls the Stan arena. Shared inputs are transmitted per row, data are
+  copied and the existing 1 GiB transport limits apply. Empty batches,
+  all-broadcast/no-argument calls, RNG and void batches, ragged output shapes,
+  complex/tuple values and vector-output Hessian tensors remain unsupported.
+  Higher-order AD is limited to Stan operations supporting `fvar<var>`.
+  Windows/macOS, the full inference suite, frozen-model-source integration,
+  alternate build profiles/backends and fresh-wheel installation were not
+  revalidated in this revision.

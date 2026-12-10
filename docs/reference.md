@@ -606,10 +606,12 @@ Current scope: functions with complex or tuple arguments/results or implicit
 model target/Jacobian accumulators (`_lp`, `_jacobian`) are not exposed. Their
 names and reasons are available in `functions.unsupported`; if no supported
 wrapper remains, compilation raises an error. The [standalone derivative API](function-gradients.md)
-provides `gradient` and mixed-mode `hessian` for scalar-real results, and
-`jacobian` for scalar or container real-valued results. All use ordered active
-argument selection and C-order flattened derivative axes. Hessian-vector
-products, non-scalar Hessian tensors and batched evaluation are future extensions.
+provides `gradient`, mixed-mode `hessian` and matrix-free `hvp` for scalar-real
+results, and `jacobian` for scalar or container real-valued results. All use
+ordered active argument selection and C-order flattened derivative axes.
+`StanFunction.batch` adds a leading batch dimension for deterministic numeric
+values and all four derivative methods, using one native call. Non-scalar
+Hessian tensors are not yet exposed.
 This is a separate, versioned C ABI; inference model and checkpoint formats are
 unchanged. Only compile trusted code, as with `StanModel`.
 
@@ -635,8 +637,7 @@ been tested with real nutpie in this environment.
 
 Other current limitations: direct native
 CmdStan diagnostic file output, full reverse-AD/NUTS internal profiling, complex
-and tuple output, standalone function Hessian-vector products and native batching,
-and unsupported legacy options. Sampling uses current Stan algorithms, so results need not
+and tuple output, and unsupported legacy options. Sampling uses current Stan algorithms, so results need not
 match old versions at identical seeds. ArviZ remains the analysis layer.
 
 ## Validation and development

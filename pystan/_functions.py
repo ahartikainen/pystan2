@@ -275,7 +275,7 @@ class _Library:
         if self.dll.ps_functions_abi() != 1:
             raise _build.BuildError("Incompatible standalone function ABI")
         self.call = self.dll.ps_functions_call
-        self.call.argtypes = [
+        argtypes = [
             ct.c_uint32,
             ct.c_char_p,
             ct.c_size_t,
@@ -287,22 +287,24 @@ class _Library:
             ct.c_char_p,
             ct.c_size_t,
         ]
+        self.call.argtypes = argtypes
         self.call.restype = ct.c_int
+        self.batch_call = getattr(self.dll, "ps_functions_batch", None)
+        if self.batch_call is not None:
+            self.batch_call.argtypes = argtypes
+            self.batch_call.restype = ct.c_int
         self.free = self.dll.ps_functions_free
         self.free.argtypes = [ct.c_void_p]
         self.free.restype = None
 
-    def evaluate(self, sig, args, seed, chain, threads, *, secondary_result=None):
+    def _invoke(self, call, sig, payload, seed, chain, threads):
+        if len(payload) > 2**30:
+            raise ValueError("Standalone function input exceeds the 1 GiB ABI limit")
         output = ct.c_void_p()
         size = ct.c_size_t()
         error = ct.create_string_buffer(8192)
-        payload = b"".join(
-            _encode_array(array, t) for array, t in zip(args, sig.arguments, strict=True)
-        )
-        if len(payload) > 2**30:
-            raise ValueError("Standalone function input exceeds the 1 GiB ABI limit")
         try:
-            status = self.call(
+            status = call(
                 sig.index,
                 payload,
                 len(payload),
@@ -318,18 +320,59 @@ class _Library:
                 raise RuntimeError(error.value.decode("utf-8", errors="replace"))
             if not output.value or not 8 <= size.value <= 2**30:
                 raise RuntimeError("Invalid standalone Stan function result")
-            reader = _Reader(ct.string_at(output, size.value))
+            return _Reader(ct.string_at(output, size.value))
         finally:
             if output.value:
                 self.free(output)
-        result = _result(reader, sig.result)
-        if secondary_result is not None:
-            result = (result, _result(reader, secondary_result))
+
+    @staticmethod
+    def _finish(reader):
         messages = bytes(reader.take(reader.count())).decode("utf-8", errors="replace")
         reader.done()
         if messages:
             print(messages, end="")
+
+    @staticmethod
+    def _read_row(reader, sig, secondary_result):
+        result = _result(reader, sig.result)
+        if secondary_result is not None:
+            result = (result, _result(reader, secondary_result))
         return result
+
+    def evaluate(self, sig, args, seed, chain, threads, *, secondary_result=None):
+        payload = _encode_arguments(sig, args)
+        reader = self._invoke(self.call, sig, payload, seed, chain, threads)
+        result = self._read_row(reader, sig, secondary_result)
+        self._finish(reader)
+        return result
+
+    def evaluate_batch(self, sig, rows, threads, *, secondary_result=None):
+        if self.batch_call is None:
+            raise _build.BuildError("Standalone library lacks native batching; recompile functions")
+        payload = bytearray(struct.pack("<Q", len(rows)))
+        for row in rows:
+            frame = _encode_arguments(sig, row)
+            if len(frame) + len(payload) + 8 > 2**30:
+                raise ValueError("Standalone function batch input exceeds the 1 GiB ABI limit")
+            payload.extend(struct.pack("<Q", len(frame)))
+            payload.extend(frame)
+        reader = self._invoke(self.batch_call, sig, bytes(payload), 0, 1, threads)
+        if reader.count() != len(rows):
+            raise RuntimeError("Invalid standalone function batch result count")
+        results = [self._read_row(reader, sig, secondary_result) for _ in rows]
+        self._finish(reader)
+        return results
+
+
+def _encode_arguments(sig, args):
+    return b"".join(_encode_array(array, t) for array, t in zip(args, sig.arguments, strict=True))
+
+
+def _stack_batch(results):
+    try:
+        return np.stack(results)
+    except ValueError as exc:
+        raise ValueError("Standalone batch requires equal result shapes for every row") from exc
 
 
 @cache
@@ -424,6 +467,74 @@ class StanFunction:
         if self._gradient_compiler is None:
             raise RuntimeError("No standalone derivative compiler is attached to this callable")
         return self._gradient_compiler.hessian(sig, values, wrt, threads)
+
+    def hvp(self, *args, direction, wrt=None, threads=1):
+        """Return (value, gradient, Hessian @ direction), without a dense Hessian.
+
+        ``direction`` is a flat real vector in the same argument/C order as
+        ``gradient``. Uses a mixed-mode tape and two reverse sweeps.
+        """
+        sig, values = self._resolve(args)
+        if self._gradient_compiler is None:
+            raise RuntimeError("No standalone derivative compiler is attached to this callable")
+        return self._gradient_compiler.hvp(sig, values, direction, wrt, threads)
+
+    def _batch_rows(self, args, broadcast):
+        if isinstance(broadcast, (int, np.integer)):
+            broadcast = (broadcast,)
+        shared = tuple(_integer(i, "broadcast index", 0, len(args) - 1) for i in broadcast)
+        if len(set(shared)) != len(shared):
+            raise ValueError("broadcast indices must be unique")
+        arrays = [np.asarray(arg) for arg in args]
+        varying = [a for i, a in enumerate(arrays) if i not in shared]
+        if not varying or any(a.ndim == 0 for a in varying):
+            raise ValueError("batch requires a leading batch axis on each non-broadcast argument")
+        size = varying[0].shape[0]
+        if size == 0 or any(a.shape[0] != size for a in varying):
+            raise ValueError("batch axes must have the same nonzero length")
+        first = [a if i in shared else a[0] for i, a in enumerate(arrays)]
+        sig, first_row = self._resolve(first)
+        if sig.rng or sig.result.base == "void":
+            raise ValueError("batch requires a deterministic non-void Stan function")
+        # Validate each complete argument once, including all integer bounds.
+        # Resolve the signature only once: each batch array has a fixed dtype.
+        for i, (a, t) in enumerate(zip(arrays, sig.arguments, strict=True)):
+            if i not in shared:
+                _argument(a, _Type(t.cpp, t.base, t.arrays + 1))
+        rows = [first_row]
+        for k in range(1, size):
+            rows.append(
+                [first_row[i] if i in shared else np.asarray(a[k]) for i, a in enumerate(arrays)]
+            )
+        return sig, rows
+
+    def batch(self, *args, method="value", wrt=None, direction=None, broadcast=(), threads=1):
+        """Evaluate a deterministic function or its derivatives in one native call.
+
+        Non-broadcast arguments have a common nonempty leading batch axis.
+        ``broadcast`` lists shared positional argument indices. ``method`` is
+        value, gradient, jacobian, hessian or hvp. HVP directions have shape
+        (N,) (shared) or (B, N). Results add a leading batch axis; all rows
+        must have equal result shapes. Native evaluations are sequential,
+        with ``threads`` controlling Stan's per-call TBB arena.
+        """
+        if method not in ("value", "gradient", "jacobian", "hessian", "hvp"):
+            raise ValueError("Unknown standalone batch method")
+        if method != "hvp" and direction is not None:
+            raise ValueError("direction is only supported for hvp")
+        if method == "hvp" and direction is None:
+            raise ValueError("hvp requires direction")
+        if method == "value" and wrt is not None:
+            raise ValueError("wrt is only supported for derivatives")
+        threads = _integer(threads, "threads", 1, 2**31 - 1)
+        sig, rows = self._batch_rows(args, broadcast)
+        if method == "value":
+            return _stack_batch(self._library.evaluate_batch(sig, rows, threads)).astype(
+                sig.result.dtype, copy=False
+            )
+        if self._gradient_compiler is None:
+            raise RuntimeError("No standalone derivative compiler is attached to this callable")
+        return self._gradient_compiler.batch(sig, rows, wrt, threads, method, direction)
 
     def __call__(self, *args, seed=None, chain=1, threads=1):
         sig, values = self._resolve(args)

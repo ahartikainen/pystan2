@@ -140,3 +140,60 @@ extern "C" PS_FUNCTION_EXPORT int ps_functions_call(uint32_t index, const uint8_
   }
   return 1;
 }
+
+// Additive ABI-1 entry point. Each frame has its own decoder and AD scope;
+// errors discard the whole response, with the failing row identified.
+extern "C" PS_FUNCTION_EXPORT int ps_functions_batch(uint32_t index, const uint8_t* input,
+    size_t input_size, uint32_t seed, uint32_t chain, int32_t threads, uint8_t** result,
+    size_t* result_size, char* error, size_t error_size) noexcept {
+  if (result) *result = nullptr;
+  if (result_size) *result_size = 0;
+  try {
+    using namespace ps_functions;
+    require(result && result_size && threads > 0 && chain > 0, "Invalid standalone batch request");
+    std::lock_guard<std::mutex> guard(call_mutex);
+    Decoder batch(input, input_size);
+    const size_t count = batch.count(batch.remaining / 8);
+    // count() consumes the count word, leaving at least eight bytes per row.
+    require(count > 0 && count <= batch.remaining / 8, "Invalid standalone batch count");
+    Encoder response;
+    response.u64(count);
+    std::ostringstream messages;
+    tbb::task_arena arena(threads);
+    arena.execute([&] {
+      stan::math::ChainableStack stack;
+      auto rng = stan::services::util::create_rng(seed, chain);
+      for (size_t row = 0; row < count; ++row) {
+        try {
+          const size_t size = batch.count(batch.remaining);
+          require(size <= batch.remaining, "Truncated standalone batch row");
+          Decoder args(batch.p, size);
+          batch.p += size;
+          batch.remaining -= size;
+          stan::math::nested_rev_autodiff nested;
+          dispatch(index, args, rng, messages, response);
+          args.done();
+        } catch (const std::exception& e) {
+          throw std::runtime_error("Standalone batch row " + std::to_string(row) + ": " + e.what());
+        } catch (...) {
+          throw std::runtime_error("Unknown standalone exception at batch row " + std::to_string(row));
+        }
+      }
+      batch.done();
+    });
+    const auto text = messages.str();
+    response.u64(text.size());
+    require(text.size() <= ps_state::max_bytes - response.bytes.size(), "Stan function batch output too large");
+    response.bytes.insert(response.bytes.end(), text.begin(), text.end());
+    auto output = std::make_unique<uint8_t[]>(response.bytes.size());
+    std::memcpy(output.get(), response.bytes.data(), response.bytes.size());
+    *result_size = response.bytes.size();
+    *result = output.release();
+    return 0;
+  } catch (const std::exception& e) {
+    ps_functions::error(error, error_size, e.what());
+  } catch (...) {
+    ps_functions::error(error, error_size, "Unknown standalone Stan batch exception");
+  }
+  return 1;
+}

@@ -255,17 +255,28 @@ def _gradient_dispatch(cpp, sig, active, *, jacobian=False):
     return "\n".join(lines) + "\n"
 
 
-def _hessian_dispatch(cpp, sig, active):
+def _hessian_dispatch(cpp, sig, active, *, hvp=False):
     target = _target(cpp, sig)
     lines, names = _decode_arguments(sig)
+    if hvp:
+        # Extra wire argument, not part of the Stan overload.
+        lines.insert(-1, "auto direction = Codec<Eigen::VectorXd>::read(args);")
     lines.append("std::vector<double> flat;")
     for i in active:
         lines.append(f"MixedInput<{sig.arguments[i].cpp}, double>::append(arg{i}, flat);")
-    lines += [
-        "const size_t n = flat.size();",
+    lines.append("const size_t n = flat.size();")
+    if hvp:
+        lines += [
+            'require(size_t(direction.size()) == n, "Wrong standalone HVP direction length");',
+            'require(n <= (ps_state::max_bytes / 8 - 3) / 2, "Standalone HVP exceeds the 1 GiB ABI limit");',
+        ]
+    else:
         # Guard quadratic allocation for native callers as well as Python.
-        "require(n <= (ps_state::max_bytes / 8 - 3) / (n + 1),",
-        '        "Standalone function Hessian exceeds the 1 GiB ABI limit");',
+        lines += [
+            "require(n <= (ps_state::max_bytes / 8 - 3) / (n + 1),",
+            '        "Standalone function Hessian exceeds the 1 GiB ABI limit");',
+        ]
+    lines += [
         "Eigen::VectorXd x = Eigen::Map<const Eigen::VectorXd>(flat.data(), n);",
         "bool first = true;",
         "auto f = [&](const auto& coordinates) {",
@@ -287,19 +298,40 @@ def _hessian_dispatch(cpp, sig, active):
         '              "Selected arguments do not produce a Stan mixed-mode scalar");',
         "return value;",
         "};",
-        "double value;",
-        "Eigen::VectorXd gradient;",
-        "Eigen::MatrixXd hessian;",
-        "stan::math::hessian(f, x, value, gradient, hessian);",
-        # Write the same flat binary64 vector format used by gradient.
-        "out.u64(1 + n + n * n);",
-        "out.ieee(value);",
-        "for (Eigen::Index i = 0; i < gradient.size(); ++i) out.ieee(gradient(i));",
-        "for (Eigen::Index r = 0; r < hessian.rows(); ++r)",
-        "  for (Eigen::Index c = 0; c < hessian.cols(); ++c) out.ieee(hessian(r, c));",
-        "}",
-        "} // namespace ps_functions",
     ]
+    if hvp:
+        lines += [
+            # A single fvar<var> evaluation supplies both the primal and the
+            # directional derivative. Sweep each output on the same tape.
+            "out.u64(1 + 2 * n);",
+            "if (n == 0) { out.ieee(f(x)); return; }",
+            "using Mixed = stan::math::fvar<stan::math::var>;",
+            "Eigen::Matrix<Mixed, -1, 1> coordinates(n);",
+            "for (Eigen::Index i = 0; i < x.size(); ++i)",
+            "  coordinates(i) = Mixed(x(i), direction(i));",
+            "auto value = f(coordinates);",
+            "out.ieee(value.val_.val());",
+            "stan::math::set_zero_all_adjoints_nested();",
+            "stan::math::grad(value.val_.vi_);",
+            "for (Eigen::Index i = 0; i < x.size(); ++i) out.ieee(coordinates(i).val_.adj());",
+            "stan::math::set_zero_all_adjoints_nested();",
+            "stan::math::grad(value.d_.vi_);",
+            "for (Eigen::Index i = 0; i < x.size(); ++i) out.ieee(coordinates(i).val_.adj());",
+        ]
+    else:
+        lines += [
+            "double value;",
+            "Eigen::VectorXd gradient;",
+            "Eigen::MatrixXd hessian;",
+            "stan::math::hessian(f, x, value, gradient, hessian);",
+            # Write the same flat binary64 vector format used by gradient.
+            "out.u64(1 + n + n * n);",
+            "out.ieee(value);",
+            "for (Eigen::Index i = 0; i < gradient.size(); ++i) out.ieee(gradient(i));",
+            "for (Eigen::Index r = 0; r < hessian.rows(); ++r)",
+            "  for (Eigen::Index c = 0; c < hessian.cols(); ++c) out.ieee(hessian(r, c));",
+        ]
+    lines += ["}", "} // namespace ps_functions"]
     return "\n".join(lines) + "\n"
 
 
@@ -318,9 +350,9 @@ class GradientCompiler:
         key = (sig.index, active, method)
         with self._lock:
             if key not in self._libraries:
-                if method == "hessian":
+                if method in {"hessian", "hvp"}:
                     helper = _HESSIAN_INPUT
-                    dispatch = _hessian_dispatch(self._cpp, sig, active)
+                    dispatch = _hessian_dispatch(self._cpp, sig, active, hvp=method == "hvp")
                 else:
                     jacobian = method == "jacobian"
                     helper = _PROMOTE + (_JACOBIAN_OUTPUT if jacobian else "")
@@ -330,7 +362,7 @@ class GradientCompiler:
                     path = _build.build_model(
                         source,
                         self._root,
-                        derivatives="second" if method == "hessian" else "first",
+                        derivatives="second" if method in {"hessian", "hvp"} else "first",
                         _standalone_functions=True,
                         **self._options,
                     )
@@ -388,3 +420,75 @@ class GradientCompiler:
         if result.shape != (expected,):
             raise RuntimeError("Invalid standalone function Hessian result shape")
         return float(result[0]), result[1 : 1 + n], result[1 + n :].reshape(n, n)
+
+    @staticmethod
+    def _direction(direction, n):
+        direction, _ = _functions._argument(
+            direction, _functions._type("Eigen::Matrix<double,-1,1>")
+        )
+        if direction.shape != (n,):
+            raise ValueError(f"HVP direction must have shape ({n},)")
+        return direction
+
+    @staticmethod
+    def _hvp_wire(sig):
+        return replace(
+            sig,
+            index=0,
+            result=_functions._type("std::vector<double>"),
+            arguments=(*sig.arguments, _functions._type("Eigen::Matrix<double,-1,1>")),
+        )
+
+    def hvp(self, sig, values, direction, wrt, threads):
+        active = _active_arguments(sig, wrt, "hvp")
+        threads = _functions._integer(threads, "threads", 1, 2**31 - 1)
+        n = sum(values[i].size for i in active)
+        direction = self._direction(direction, n)
+        if (1 + 2 * n) * 8 + 16 > 2**30:
+            raise ValueError("Standalone function HVP exceeds the 1 GiB ABI limit")
+        library = self._library(sig, active, "hvp")
+        result = library.evaluate(self._hvp_wire(sig), [*values, direction], 0, 1, threads)
+        if result.shape != (1 + 2 * n,):
+            raise RuntimeError("Invalid standalone function HVP result shape")
+        return float(result[0]), result[1 : 1 + n], result[1 + n :]
+
+    def batch(self, sig, rows, wrt, threads, method, direction):
+        active = _active_arguments(sig, wrt, method)
+        n = sum(rows[0][i].size for i in active)
+        b = len(rows)
+        secondary = None
+        if method == "jacobian":
+            wire = replace(sig, index=0)
+            secondary = _functions._type("Eigen::Matrix<double,-1,-1>")
+        else:
+            wire = replace(sig, index=0, result=_functions._type("std::vector<double>"))
+            words = 1 + n + (n * n if method == "hessian" else n if method == "hvp" else 0)
+            if b * (words + 1) * 8 + 16 > 2**30:
+                raise ValueError("Standalone derivative batch exceeds the 1 GiB ABI limit")
+        if method == "hvp":
+            directions = np.asarray(direction)
+            if directions.ndim == 1:
+                shared = self._direction(directions, n)
+                rows = [[*row, shared] for row in rows]
+            elif directions.ndim == 2 and directions.shape == (b, n):
+                rows = [
+                    [*row, self._direction(d, n)] for row, d in zip(rows, directions, strict=True)
+                ]
+            else:
+                raise ValueError(f"HVP batch direction must have shape ({n},) or ({b}, {n})")
+            wire = self._hvp_wire(sig)
+        library = self._library(sig, active, method)
+        results = library.evaluate_batch(wire, rows, threads, secondary_result=secondary)
+        if method == "jacobian":
+            for value, jac in results:
+                if jac.shape != (np.size(value), n):
+                    raise RuntimeError("Invalid standalone function Jacobian result shape")
+            return tuple(_functions._stack_batch(part) for part in zip(*results, strict=True))
+        if any(result.shape != (words,) for result in results):
+            raise RuntimeError(f"Invalid standalone function {method} batch result shape")
+        flat = np.stack(results)
+        value, gradient = flat[:, 0], flat[:, 1 : 1 + n]
+        if method == "gradient":
+            return value, gradient
+        second = flat[:, 1 + n :]
+        return value, gradient, second.reshape(b, n, n) if method == "hessian" else second
