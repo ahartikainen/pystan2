@@ -1162,3 +1162,53 @@ CMake/Ninja still build the Python extension.
   static HMC (including post-adaptation sessions), multichain substep
   orchestration, ADVI/optimization/Pathfinder internals, NUTS tree frames and
   interruptions within a single leapfrog/model evaluation remain pending.
+
+## ADVI Monte Carlo-attempt continuation
+
+- Both meanfield and fullrank explicit ADVI sessions can suspend inside the
+  gradient or scheduled ELBO Monte Carlo loop, including deferred eta-search
+  updates. The independent ordinary Stan 2.40 path remains the default. The
+  partial-state suffix retains successful/dropped counters, raw ordered sums,
+  RNG state, and tentative gradient/accumulator state. The public approximation
+  and completed iteration/ELBO remain unchanged until the update finishes.
+  The tentative family for a partial ELBO is reconstructed using the same
+  deterministic update expression, without model or RNG calls. Completed
+  native checkpoint bytes retain their original format.
+- `advance_evaluations()` and its traced variant stop after at most the
+  requested attempts of one update; a dropped sample consumes one attempt.
+  `advance()`/`adapt()` finish a pending update as part of their requested
+  update budget. `CheckpointRun.advance_evaluations()` and opt-in
+  `evaluation_block_size` on `advance`, `adapt`, `submit`, and the persistent
+  notebook commit partial schema-5 generations with zero completed-update
+  budget. Only completed updates enter scalar diagnostic history. Native
+  event archives remain available after retirement of the corresponding state.
+- Actual pinned Stan 2.40.0/Stan Math 5.4.0 sources were available locally for
+  this revision. **26 passed** in `tests/test_advi_mc_substeps.py` (1.58 s
+  after cached compilation) with Linux x86-64, Python 3.13.5, Clang 17 `-O2`,
+  and the bridge compiled with GCC 14.2 and locally available pybind11 3.0.1
+  headers. Tests include both families, all seven interruption boundaries
+  in an eight-attempt update, skipped ELBO cadence, excess budgets, deferred
+  eta-search ELBO interruption, successful retry continuation, retry
+  exhaustion, malformed native and journal cursors, cross-process journal
+  recovery with a forced exit before commit publication, retention, and
+  notebook pause/resume using the event-loop-checked widget stub. Comparisons
+  use byte-identical complete native states, native event arrays (including
+  NaNs), and generated-quantity result draws against the original native
+  path. An initial run had one test assertion failure because the default
+  retention policy keeps generation zero; the corrected test explicitly sets
+  `keep_initial=False`. No algorithm change was required for that failure.
+- Local targeted non-native regression: **189 passed, 8 skipped** (18.29 s)
+  in test_checkpoint_run.py, test_checkpoint_progress.py,
+  test_checkpoint_notebook.py, test_evaluation_trace.py,
+  test_static_hmc_substeps.py, test_bridge.py, test_notebook.py,
+  test_public_interface.py and test_documentation.py. Documentation tests
+  were rerun after the new examples were added: **8 passed, 1 skipped**.
+  Ruff 0.17.6 lint and formatting checks pass. No OOM kills were observed.
+- The ABI number remains 22, but the optional Monte Carlo entry point
+  requires rebuilt Python bridge and model binaries. Older binaries remain
+  usable for ordinary complete-step calls. Checkpoints require their exact
+  original model binary. The initial deferred adaptation ELBO, eager
+  adaptation, individual model evaluations, and result generation are not
+  interruptible. The full native suite, GCC-optimized Stan build, Windows,
+  macOS, pinned pybind11 3.1.0 and actual widget frontend were not validated
+  locally. The standard native CI job includes the 26 new cases.

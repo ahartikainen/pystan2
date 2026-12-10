@@ -110,6 +110,16 @@ class VariationalState:
     scale_squared_gradient: np.ndarray
     parameter_names: tuple[str, ...]
     adaptation: EtaAdaptationState | None = None
+    evaluation_phase: str | None = None
+    evaluations_completed: int = 0
+    evaluations_dropped: int = 0
+    evaluation_attempts: int = 0
+    supports_evaluations: bool = False
+
+    @property
+    def update_in_flight(self):
+        """Whether a Monte Carlo update has not yet been committed."""
+        return self.evaluation_phase is not None
 
     @property
     def adapting(self):
@@ -148,6 +158,10 @@ class VariationalState:
             attrs={
                 "algorithm": self.algorithm,
                 "adapting": int(self.adapting),
+                "evaluation_phase": self.evaluation_phase or "idle",
+                "evaluations_completed": self.evaluations_completed,
+                "evaluations_dropped": self.evaluations_dropped,
+                "evaluation_attempts": self.evaluation_attempts,
                 "scale_kind": "log_std" if self.algorithm == "meanfield" else "lower_factor",
             },
         )
@@ -201,7 +215,7 @@ class VariationalSession(_ExplicitSession):
 
     @classmethod
     def restore(cls, model, path):
-        """Restore ADVI at an iteration boundary with its original RNG state."""
+        """Restore ADVI at an iteration or MC-attempt boundary with its original RNG state."""
         return cls._restore(model, *_checkpoint.read_checkpoint(path))
 
     @classmethod
@@ -252,7 +266,7 @@ class VariationalSession(_ExplicitSession):
             n = len(self._names)
             width = n if algorithm == "meanfield" else n * n
             size = 1 + 3 * width + n
-            if len(details) != size + 9 or code not in (0, 1):
+            if len(details) not in (size + 9, size + 13) or code not in (0, 1):
                 raise RuntimeError("Wrong native ADVI details shape")
             eta = float(details[0])
             scale, scale_grad, mean_acc, scale_acc = np.split(
@@ -284,6 +298,19 @@ class VariationalSession(_ExplicitSession):
                 )
             elif code:
                 raise RuntimeError("Unexpected native ADVI adaptation phase")
+            supports = (
+                len(details) == size + 13
+                and getattr(self._native, "supports_evaluations", lambda: False)()
+            )
+            phase, completed, dropped, attempts = (0, 0, 0, 0)
+            if len(details) == size + 13:
+                phase, completed, dropped, attempts = map(int, details[size + 9 :])
+                if phase not in (0, 1, 2) or min(completed, dropped, attempts) < 0:
+                    raise RuntimeError("Invalid native ADVI evaluation cursor")
+                if (
+                    phase == 0 and (completed or dropped or attempts)
+                ) or attempts < completed + dropped:
+                    raise RuntimeError("Invalid native ADVI evaluation counters")
             last = (iteration // settings["eval_elbo"]) * settings["eval_elbo"]
             return VariationalState(
                 iteration,
@@ -299,6 +326,50 @@ class VariationalSession(_ExplicitSession):
                 scale_acc,
                 self._names,
                 adaptation,
+                {0: None, 1: "gradient", 2: "elbo"}[phase],
+                completed,
+                dropped,
+                attempts,
+                supports,
+            )
+
+    def _evaluation_state(self):
+        state = self.state
+        if not state.supports_evaluations:
+            raise RuntimeError(
+                "Model binary or Python bridge lacks ADVI Monte Carlo continuation; rebuild both"
+            )
+        return state
+
+    def advance_evaluations(self, n=1):
+        """Execute at most n Monte Carlo attempts of a single ADVI update.
+
+        Dropped evaluations count toward the budget. The last completed
+        approximation remains visible until the gradient update and any
+        scheduled ELBO estimate finish. Works during deferred eta tuning as
+        well as main ascent. Unused budget never starts another update.
+        """
+        return self._advance_evaluations(n, None)
+
+    def advance_evaluations_traced(self, n=1, *, max_events=10000):
+        """Return (state, trace) of just the newly executed evaluations."""
+        from ._evaluation_trace import _limit
+
+        return self._advance_evaluations(n, _limit(max_events))
+
+    def _advance_evaluations(self, n, limit):
+        from ._evaluation_trace import EvaluationTrace
+
+        n = _int(n, "n", 1)
+        with self._lock:
+            before = self._evaluation_state()
+            rows = self._native.evaluate_steps(n, 0 if limit is None else limit)
+            after = self.state
+            if limit is None:
+                return after
+            values, seen = rows
+            return after, EvaluationTrace(
+                1, "adapt" if before.adapting else "advance", values, seen, limit
             )
 
     def adapt(self, n=None):

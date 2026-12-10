@@ -33,6 +33,7 @@ struct AlgorithmState {
   virtual void draw(uint32_t, double*, size_t, size_t, size_t) {
     throw std::runtime_error("This algorithm does not provide stateful draws");
   }
+  virtual void evaluate(size_t) { throw std::runtime_error("This algorithm does not provide Monte Carlo continuation"); }
 };
 std::unique_ptr<AlgorithmState> make_sampler_static(Model&, const ps_options&,
     const double*, size_t, const uint8_t*, size_t);

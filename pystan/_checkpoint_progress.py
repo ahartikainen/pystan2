@@ -110,6 +110,13 @@ def _state_metrics(kind, state):
             if state.adapting
             else float(np.linalg.norm(state.scale_gradient)),
         )
+        if state.supports_evaluations:
+            row.update(
+                mc_phase={None: 0, "gradient": 1, "elbo": 2}[state.evaluation_phase],
+                mc_successes=state.evaluations_completed,
+                mc_dropped=state.evaluations_dropped,
+                mc_attempts=state.evaluation_attempts,
+            )
         adapt = state.adaptation
         row.update(
             adapting=int(state.adapting),
@@ -219,7 +226,7 @@ def _event(kind, status, snapshot, traces):
                 completed, total = state.warmup_completed, state.num_warmup
             else:
                 completed = state.sampling_iteration
-        elif status.phase == "adapt":
+        elif status.phase in {"adapt", "mc_adapt"}:
             completed = state.adaptation.updates_completed
             total = 5 * state.adaptation.iterations_per_candidate
         tasks.append(ProgressEvent(task, phase, completed, total, saved, _METHOD[kind], metrics))

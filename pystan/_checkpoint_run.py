@@ -58,6 +58,8 @@ _SCHEMA_RUN = 1
 _TRACE_SCHEMA_RUN = 2
 _EVALUATION_SCHEMA_RUN = 3
 _LEAPFROG_SCHEMA_RUN = 4
+_MC_SCHEMA_RUN = 5
+_MC_PHASES = {"mc_advance", "mc_adapt"}
 
 
 @dataclass(frozen=True)
@@ -235,6 +237,10 @@ def _records(root):
             extra.add("trace_sha256")
         if schema == _EVALUATION_SCHEMA_RUN:
             extra.add("evaluation_sha256")
+        if schema == _MC_SCHEMA_RUN:
+            extra.add("mc_cursor")
+            if "evaluation_sha256" in record:
+                extra.add("evaluation_sha256")
         if schema == _LEAPFROG_SCHEMA_RUN:
             extra.add("leapfrog_cursor")
             if "evaluation_sha256" in record:
@@ -255,7 +261,13 @@ def _records(root):
             }
             | extra
             or schema
-            not in {_SCHEMA_RUN, _TRACE_SCHEMA_RUN, _EVALUATION_SCHEMA_RUN, _LEAPFROG_SCHEMA_RUN}
+            not in {
+                _SCHEMA_RUN,
+                _TRACE_SCHEMA_RUN,
+                _EVALUATION_SCHEMA_RUN,
+                _LEAPFROG_SCHEMA_RUN,
+                _MC_SCHEMA_RUN,
+            }
             or record["index"] != i
             or record["kind"] not in _KINDS
             or not all(
@@ -267,7 +279,7 @@ def _records(root):
         sampling = record["kind"] in _SAMPLERS
         if i == 0:
             valid = (
-                schema != _LEAPFROG_SCHEMA_RUN
+                schema not in {_LEAPFROG_SCHEMA_RUN, _MC_SCHEMA_RUN}
                 and record["phase"] == "initial"
                 and not any(record[k] for k in ("budget", "start", "rows"))
             )
@@ -283,6 +295,18 @@ def _records(root):
                 and 0 < record["leapfrog_cursor"] <= 2**31 - 1
                 and record["leapfrog_cursor"] > previous.get("leapfrog_cursor", 0)
             )
+        elif schema == _MC_SCHEMA_RUN:
+            previous = records[-1]
+            valid = (
+                record["kind"] == records[0]["kind"] == "variational"
+                and record["phase"] in _MC_PHASES
+                and record["budget"] == record["rows"] == record["start"] == 0
+                and type(record["mc_cursor"]) is int
+                and 0 < record["mc_cursor"] < 2**53
+                and record["mc_cursor"] > previous.get("mc_cursor", 0)
+                and (previous["phase"] not in _MC_PHASES or previous["phase"] == record["phase"])
+                and not (record["phase"] == "mc_adapt" and previous["phase"] == "advance")
+            )
         else:
             phases = {"warmup", "posterior"} if sampling else {"advance", "adapt"}
             valid = (
@@ -297,6 +321,10 @@ def _records(root):
                 )
                 and not (record["phase"] == "adapt" and record["kind"] != "variational")
                 and not (record["phase"] == "adapt" and records[-1]["phase"] == "advance")
+                and (
+                    records[-1]["phase"] not in _MC_PHASES
+                    or records[-1]["phase"] == "mc_" + record["phase"]
+                )
             )
         if (
             not valid
@@ -425,6 +453,25 @@ class CheckpointRun:
                         )
                 elif any(s.trajectory_in_flight for s in states):
                     raise ValueError("Unexpected in-flight sampler checkpoint")
+            elif self._kind == "variational":
+                updates = sum(r["budget"] for r in self._records if r["phase"] == "advance")
+                if state.iteration != updates:
+                    raise ValueError("Checkpoint run ADVI update count does not match native state")
+                if state.adapting and state.adaptation.updates_completed != sum(
+                    r["budget"] for r in self._records if r["phase"] == "adapt"
+                ):
+                    raise ValueError("Checkpoint run eta update count does not match native state")
+                if record["phase"] in _MC_PHASES:
+                    if (
+                        not state.update_in_flight
+                        or state.evaluation_attempts != record["mc_cursor"]
+                        or state.adapting != (record["phase"] == "mc_adapt")
+                    ):
+                        raise ValueError(
+                            "Checkpoint run Monte Carlo cursor does not match native state"
+                        )
+                elif state.update_in_flight:
+                    raise ValueError("Unexpected in-flight ADVI checkpoint")
         except BaseException:
             session.close()
             raise
@@ -481,7 +528,26 @@ class CheckpointRun:
                 elif any(s.trajectory_in_flight for s in states):
                     raise RuntimeError("Incomplete checkpoint run sampler transition")
                 traces = ()
+            elif phase in _MC_PHASES:
+                if (
+                    self.kind != "variational"
+                    or budget
+                    or rows
+                    or not snapshot.update_in_flight
+                    or snapshot.adapting != (phase == "mc_adapt")
+                    or snapshot.evaluation_attempts <= previous.get("mc_cursor", 0)
+                    or snapshot.iteration != self._snapshot.iteration
+                    or snapshot.adapting
+                    and snapshot.adaptation.updates_completed
+                    != self._snapshot.adaptation.updates_completed
+                ):
+                    raise RuntimeError("Invalid checkpoint run Monte Carlo block")
+                record["schema"] = _MC_SCHEMA_RUN
+                record["mc_cursor"] = snapshot.evaluation_attempts
+                traces = ()  # No completed-update observation has occurred.
             else:
+                if self.kind == "variational" and snapshot.update_in_flight:
+                    raise RuntimeError("Incomplete checkpoint run ADVI update")
                 resolution = "step" if observations is not None else "block"
                 if observations is None:
                     observations = {}
@@ -499,7 +565,7 @@ class CheckpointRun:
                 } or len({t.task_id for t in evaluations}) != len(evaluations):
                     raise RuntimeError("Incomplete native evaluation tasks")
                 _write_evaluations(stage / "evaluations.json", evaluations)
-                if phase != "leapfrog":
+                if phase != "leapfrog" and phase not in _MC_PHASES:
                     record["schema"] = _EVALUATION_SCHEMA_RUN
                 record["evaluation_sha256"] = _hash_file(stage / "evaluations.json")
             record["sha256"] = _checkpoint.digest(_checkpoint.canonical_json(record))
@@ -621,19 +687,43 @@ class CheckpointRun:
         return observations
 
     def _work(
-        self, future, n, size, phase, callback, trace_steps, native_trace_limit, leapfrog_block_size
+        self,
+        future,
+        n,
+        size,
+        phase,
+        callback,
+        trace_steps,
+        native_trace_limit,
+        leapfrog_block_size,
+        evaluation_block_size,
     ):
         try:
             remaining = n
             while remaining and not self._stop.is_set() and not self._terminal(phase):
-                count = 1 if leapfrog_block_size is not None else min(remaining, size)
+                count = (
+                    1
+                    if leapfrog_block_size is not None or evaluation_block_size is not None
+                    else min(remaining, size)
+                )
                 record_phase = (
                     "posterior" if phase == "advance" and self.kind in _SAMPLERS else phase
                 )
                 fit = None
                 observations = None
                 evaluations = ()
-                if leapfrog_block_size is not None and not self._snapshot.trajectory_ready:
+                if evaluation_block_size is not None:
+                    snapshot, evaluations = self._evaluate_block(
+                        evaluation_block_size, native_trace_limit
+                    )
+                    if snapshot.update_in_flight:
+                        count = 0
+                        record_phase = "mc_" + phase
+                        evaluations = tuple(replace(t, phase=record_phase) for t in evaluations)
+                    elif trace_steps:
+                        observations = {}
+                        _observe(self.kind, snapshot, observations)
+                elif leapfrog_block_size is not None and not self._snapshot.trajectory_ready:
                     if native_trace_limit is None:
                         self._session.advance_leapfrogs(leapfrog_block_size)
                     else:
@@ -685,8 +775,8 @@ class CheckpointRun:
                                 record, fit.chain_ids, fit._layout.diagnostics, fit.draws()
                             )
                         status = self.status
-                        if record_phase == "leapfrog":
-                            status = replace(status, phase="leapfrog")
+                        if record_phase == "leapfrog" or record_phase in _MC_PHASES:
+                            status = replace(status, phase=record_phase)
                         event = _event(self.kind, status, self._snapshot, traces)
                         if evaluations:
                             event = replace(
@@ -721,6 +811,7 @@ class CheckpointRun:
         trace_steps=False,
         native_trace_limit=None,
         leapfrog_block_size=None,
+        evaluation_block_size=None,
     ):
         """Start a background job; returns a concurrent.futures.Future[RunStatus].
 
@@ -733,6 +824,9 @@ class CheckpointRun:
         leapfrog_block_size opts a fixed-tuning, single-chain static HMC run
         into durable substeps. Every completed draw is then committed separately
         (block_size does not apply); partial generations consume no draw budget.
+        evaluation_block_size opts ADVI into Monte Carlo attempt checkpoints.
+        It applies to both deferred eta adaptation and main ascent, and partial
+        generations do not consume the completed-update budget.
         """
         size = _int(block_size, "block_size", 1)
         callback = self._on_progress if on_progress is None else on_progress
@@ -754,6 +848,11 @@ class CheckpointRun:
                         "Leapfrog blocks require a single fixed-tuning static HMC sampler"
                     )
                 self._session._leapfrog_state()
+            if evaluation_block_size is not None:
+                evaluation_block_size = _int(evaluation_block_size, "evaluation_block_size", 1)
+                if self.kind != "variational" or phase not in {"advance", "adapt"}:
+                    raise ValueError("Evaluation blocks require an ADVI session")
+                self._session._evaluation_state()
             self._stop.clear()
             self._phase, self._requested, self._budget = phase, n, 0
             future = Future()
@@ -770,6 +869,7 @@ class CheckpointRun:
                     trace_steps,
                     native_trace_limit,
                     leapfrog_block_size,
+                    evaluation_block_size,
                 ),
                 name="pystan-checkpoint-run",
             )
@@ -797,6 +897,7 @@ class CheckpointRun:
         trace_steps=False,
         native_trace_limit=None,
         leapfrog_block_size=None,
+        evaluation_block_size=None,
     ):
         """Synchronously advance up to n main-phase steps in committed blocks."""
         return self._wait(
@@ -808,8 +909,42 @@ class CheckpointRun:
                 trace_steps=trace_steps,
                 native_trace_limit=native_trace_limit,
                 leapfrog_block_size=leapfrog_block_size,
+                evaluation_block_size=evaluation_block_size,
             )
         )
+
+    def _evaluate_block(self, n, limit):
+        if limit is None:
+            return self._session.advance_evaluations(n), ()
+        snapshot, trace = self._session.advance_evaluations_traced(n, max_events=limit)
+        return snapshot, (trace,)
+
+    def advance_evaluations(self, n=1, *, native_trace_limit=None):
+        """Commit at most n ADVI attempts, stopping at one completed update.
+
+        A partial generation consumes no update budget. A completed update
+        publishes its regular diagnostics. No background job callback is sent.
+        """
+        n = _int(n, "n", 1)
+        if native_trace_limit is not None:
+            native_trace_limit = _limit(native_trace_limit)
+        with self._lock:
+            self._require_idle()
+            if self.kind != "variational":
+                raise ValueError("Evaluation blocks require an ADVI session")
+            before = self._session._evaluation_state()
+            phase = "adapt" if before.adapting else "advance"
+            try:
+                after, evaluations = self._evaluate_block(n, native_trace_limit)
+                count = int(not after.update_in_flight)
+                record_phase = phase if count else "mc_" + phase
+                evaluations = tuple(replace(t, phase=record_phase) for t in evaluations)
+                self._phase, self._requested, self._budget = phase, 1, 0
+                self._commit(record_phase, count, None, evaluations=evaluations)
+            except BaseException:
+                self._failed = True
+                raise
+            return self.state
 
     def advance_leapfrogs(self, n=1, *, native_trace_limit=None):
         """Commit a partial static HMC trajectory, without committing any draws.
@@ -873,6 +1008,7 @@ class CheckpointRun:
         on_progress=None,
         trace_steps=False,
         native_trace_limit=None,
+        evaluation_block_size=None,
     ):
         """Synchronously commit deferred ADVI eta-search updates."""
         return self._wait(
@@ -883,6 +1019,7 @@ class CheckpointRun:
                 on_progress=on_progress,
                 trace_steps=trace_steps,
                 native_trace_limit=native_trace_limit,
+                evaluation_block_size=evaluation_block_size,
             )
         )
 
@@ -1118,6 +1255,8 @@ class CheckpointRun:
             folder = _folder(self.directory, generation)
             if record.get("trace_sha256"):
                 return _read_traces(folder / "diagnostics.json", record)
+            if record["phase"] in _MC_PHASES:
+                return ()
             if self.kind not in _SAMPLERS:
                 if self._closed or _is_retired(folder, record):
                     return ()

@@ -378,6 +378,7 @@ class NativeAlgorithm {
   std::unique_ptr<void, decltype(&ps_state_destroy)> state_;
   decltype(&ps_state_step) step_;
   decltype(&ps_state_step_trace) step_trace_;
+  decltype(&ps_state_evaluate_steps) evaluate_steps_;
   decltype(&ps_state_inspect) inspect_;
   decltype(&ps_state_export) export_;
   decltype(&ps_state_details) details_;
@@ -390,8 +391,9 @@ class NativeAlgorithm {
                   decltype(&ps_state_step) step, decltype(&ps_state_inspect) inspect,
                   decltype(&ps_state_export) save, decltype(&ps_state_details) details,
                   decltype(&ps_state_draw) draw, size_t dimension,
-                  decltype(&ps_state_step_trace) step_trace, decltype(&ps_state_draw_trace) draw_trace)
-      : model_(std::move(m)), state_(state, destroy), step_(step), step_trace_(step_trace), inspect_(inspect),
+                  decltype(&ps_state_step_trace) step_trace, decltype(&ps_state_draw_trace) draw_trace,
+                  decltype(&ps_state_evaluate_steps) evaluate_steps)
+      : model_(std::move(m)), state_(state, destroy), step_(step), step_trace_(step_trace), evaluate_steps_(evaluate_steps), inspect_(inspect),
         export_(save), details_(details), draw_(draw), draw_trace_(draw_trace), dimension_(dimension) {}
   void step(size_t n) {
     if (!n) throw py::value_error("Step count must be positive");
@@ -428,6 +430,24 @@ class NativeAlgorithm {
     }
   };
  public:
+  bool supports_evaluations() const noexcept { return evaluate_steps_ != nullptr; }
+  py::object evaluate_steps(size_t n, size_t limit) {
+    if (!n) throw py::value_error("Evaluation count must be positive");
+    if (!evaluate_steps_) throw std::runtime_error("Model binary lacks Monte Carlo continuation; rebuild it");
+    std::unique_ptr<EvaluationBuffer> buffer;
+    if (limit) buffer = std::make_unique<EvaluationBuffer>(limit);
+    std::array<char, 65536> error{};
+    int code;
+    {
+      py::gil_scoped_release release;
+      std::lock_guard<std::mutex> lock(mutex_);
+      code = evaluate_steps_(state_.get(), n, buffer ? &EvaluationBuffer::write : nullptr,
+                             buffer.get(), error.data(), error.size());
+    }
+    if (code) throw std::runtime_error(error.data());
+    if (buffer) return buffer->result();
+    return py::none();
+  }
   bool supports_trace(bool sampling) const noexcept {
     return sampling ? draw_trace_ != nullptr : step_trace_ != nullptr;
   }
@@ -716,7 +736,8 @@ class Library {
     auto result = std::make_unique<NativeAlgorithm>(std::move(m), state.get(), destroy,
                                                      step, inspect, save, details, draw, n,
                                                      optional_symbol<decltype(&ps_state_step_trace)>("ps_state_step_trace"),
-                                                     optional_symbol<decltype(&ps_state_draw_trace)>("ps_state_draw_trace"));
+                                                     optional_symbol<decltype(&ps_state_draw_trace)>("ps_state_draw_trace"),
+                                                     optional_symbol<decltype(&ps_state_evaluate_steps)>("ps_state_evaluate_steps"));
     state.release();
     return result;
   }
@@ -1032,7 +1053,9 @@ PYBIND11_MODULE(_native, m) {
       .def("details", &NativeAlgorithm::details).def("draw", &NativeAlgorithm::draw)
       .def("draw_into", &NativeAlgorithm::draw_into)
       .def("draw_into_trace", &NativeAlgorithm::draw_into_trace)
-      .def("supports_trace", &NativeAlgorithm::supports_trace);
+      .def("supports_trace", &NativeAlgorithm::supports_trace)
+      .def("supports_evaluations", &NativeAlgorithm::supports_evaluations)
+      .def("evaluate_steps", &NativeAlgorithm::evaluate_steps);
   py::class_<Library>(m, "Library")
       .def(py::init<const py::str&>()).def_property_readonly("path", &Library::path)
       .def("optimizer", &Library::algorithm_state, py::keep_alive<0,1>())

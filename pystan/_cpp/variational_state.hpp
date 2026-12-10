@@ -5,6 +5,7 @@
 #include "state_codec.hpp"
 #include "rng_state.hpp"
 #include "eta_state.hpp"
+#include "advi_mc_state.hpp"
 #include <stan/variational/advi.hpp>
 #include <stan/services/util/create_rng.hpp>
 #include <type_traits>
@@ -53,6 +54,145 @@ template<class Q> class Variational final : public AlgorithmState {
   EtaState adaptation_;
   double eta_, elbo_ = 0;
   bool poisoned_ = false;
+  std::unique_ptr<MonteCarlo<Q>> pending_;
+  static constexpr uint64_t mc_magic = 0x5053414456494d43ULL;
+  // The committed approximation is never overwritten by a partial update.
+  size_t next_update() const {
+    return adaptation_.active ? adaptation_.updates(config_.adapt_iterations)+1 : iteration_+1;
+  }
+  bool needs_elbo() const {
+    return adaptation_.active ? adaptation_.within+1 == static_cast<size_t>(config_.adapt_iterations)
+                              : (iteration_+1) % config_.eval_elbo == 0;
+  }
+  void finish_pending(double score) {
+    auto& p = *pending_;
+    if (adaptation_.active) {
+      ++adaptation_.within;
+      if (adaptation_.within == static_cast<size_t>(config_.adapt_iterations)) {
+        adaptation_.finish_trial(score);
+        q_ = Q(initial_); grad_.set_to_zero(); accumulator_.set_to_zero();
+        if (!adaptation_.active) eta_ = adaptation_.selected;
+      } else { q_ = p.q; grad_ = p.grad; accumulator_ = p.accumulator; }
+    } else {
+      ++iteration_;
+      q_ = p.q; grad_ = p.grad; accumulator_ = p.accumulator;
+      if (p.density) elbo_ = score;
+    }
+    pending_.reset();
+    check_values();
+  }
+  // One attempt (including a dropped evaluation), with deterministic work
+  // after the attempt performed before returning to the caller.
+  void evaluate_one() {
+    if (!pending_) {
+      if (!adaptation_.active && iteration_ == static_cast<size_t>(std::numeric_limits<int>::max()))
+        throw std::overflow_error("ADVI iteration overflow");
+      pending_ = std::make_unique<MonteCarlo<Q>>(n_);
+    }
+    auto& p = *pending_;
+    const bool tuning = adaptation_.active;
+    const size_t update = next_update();
+    const double candidate = tuning ? static_cast<double>(adaptation_.trials+1) : ps_state_trace::missing;
+    const double eta = tuning ? adaptation_.candidate() : eta_;
+    ps_state_trace::context(update, candidate, eta);
+    if (!p.density) {
+      bool failed = false;
+      const size_t before = p.attempts();
+      try {
+        if (!p.gradient_sample(q_, model_, rng_, logger_, config_.grad_samples)) return;
+      } catch (const std::domain_error&) {
+        if (!tuning) throw;
+        if (p.attempts() == before) ++p.dropped;
+        p.grad.set_to_zero(); failed = true;
+      }
+      if (ps_state_trace::enabled())
+        ps_state_trace::emit(update, ps_state_trace::advi_gradient, candidate, failed ? 1 : 0,
+            ps_state_trace::missing, eta, ps_state_trace::missing,
+            failed ? ps_state_trace::missing : p.grad.mu().norm(),
+            failed ? ps_state_trace::missing : scale(p.grad).norm());
+      p.accumulator = accumulator_;
+      const size_t k = tuning ? adaptation_.within+1 : iteration_+1;
+      if (k == 1) p.accumulator += p.grad.square();
+      else p.accumulator = 0.9 * p.accumulator + 0.1 * p.grad.square();
+      prepare_candidate(p);
+      if (needs_elbo()) p.start_density();
+      else finish_pending(0);
+      return;
+    }
+    double score = EtaState::failed_elbo;
+    bool failed = false;
+    try {
+      if (!p.density_sample(model_, rng_, logger_, config_.elbo_samples)) return;
+      score = p.elbo(config_.elbo_samples);
+    } catch (const std::domain_error&) {
+      if (!tuning) throw;
+      failed = true;
+    }
+    elbo_event(update, candidate, eta, score, failed);
+    finish_pending(score);
+  }
+  void prepare_candidate(MonteCarlo<Q>& p) const {
+    const size_t k = adaptation_.active ? adaptation_.within+1 : iteration_+1;
+    const double eta = adaptation_.active ? adaptation_.candidate() : eta_;
+    const double scaled = eta / std::sqrt(static_cast<double>(k));
+    p.q = q_;
+    p.q += scaled * p.grad / (1.0 + p.accumulator.sqrt());
+  }
+  void restore_pending(Decoder& d) {
+    if (d.u64() != mc_magic || d.u64() != 1)
+      throw std::invalid_argument("Unknown ADVI Monte Carlo checkpoint suffix");
+    auto p = std::make_unique<MonteCarlo<Q>>(n_);
+    p->density = d.count(1);
+    const size_t limit = p->density ? config_.elbo_samples : config_.grad_samples;
+    p->successes = d.count(limit-1);
+    p->dropped = d.count((p->density ? limit : 10*limit)-1);
+    p->gradient_attempts = d.count(11*static_cast<size_t>(config_.grad_samples)-1);
+    if ((!p->density && (p->gradient_attempts || !p->attempts())) ||
+        (p->density && (!p->gradient_attempts || !needs_elbo() || (!adaptation_.active && p->gradient_attempts < static_cast<size_t>(config_.grad_samples)))) ||
+        (!adaptation_.active && iteration_ == static_cast<size_t>(std::numeric_limits<int>::max())))
+      throw std::invalid_argument("Invalid ADVI Monte Carlo cursor");
+    if (p->density) {
+      // Setters validate family shape and NaNs; allow infinities in tentative
+      // values (the completed-state checks remain unchanged).
+      auto restore_work = [&](Q& family) {
+        Eigen::VectorXd mu = family.mu(); auto values = scale(family).eval();
+        restore_mc_array(d, mu); restore_mc_array(d, values);
+        family.set_mu(mu);
+        if constexpr (std::is_same_v<Q, Meanfield>) family.set_omega(values);
+        else family.set_L_chol(values);
+      };
+      restore_work(p->grad); restore_work(p->accumulator);
+      if ((p->accumulator.mu().array() < 0).any() || (scale(p->accumulator).array() < 0).any())
+        throw std::invalid_argument("Invalid ADVI squared gradient accumulator");
+      // Reconstruct this deterministic update with the exact upstream
+      // expression. The tentative family may have NaNs that Stan's setters
+      // reject, so do not feed such intermediate values through setters.
+      prepare_candidate(*p);
+      p->elbo_sum = d.ieee();
+    } else {
+      restore_mc_array(d, p->mean_sum); restore_mc_array(d, p->scale_sum);
+      if constexpr (!std::is_same_v<Q, Meanfield>) {
+        for (size_t i = 0; i < n_; ++i)
+          for (size_t j = i+1; j < n_; ++j)
+            if (p->scale_sum(i,j) != 0) throw std::invalid_argument("Invalid ADVI lower triangular accumulator");
+      }
+    }
+    pending_ = std::move(p);
+  }
+  void save_pending(Encoder& e) const {
+    if (!pending_) return;
+    const auto& p = *pending_;
+    e.u64(mc_magic); e.u64(1); e.u64(p.density); e.u64(p.successes);
+    e.u64(p.dropped); e.u64(p.gradient_attempts);
+    if (p.density) {
+      for (const auto* family : {&p.grad, &p.accumulator}) {
+        save_mc_array(e, family->mu()); save_mc_array(e, scale(*family));
+      }
+      e.ieee(p.elbo_sum);
+    } else {
+      save_mc_array(e, p.mean_sum); save_mc_array(e, p.scale_sum);
+    }
+  }
   bool has_elbo() const { return iteration_ >= static_cast<size_t>(config_.eval_elbo); }
   void require_valid() const {
     if (poisoned_) throw std::runtime_error("ADVI state failed during a step");
@@ -126,6 +266,7 @@ template<class Q> class Variational final : public AlgorithmState {
     if ((adaptation_.active && iteration_) ||
         (config_.adapt == 2 && !adaptation_.active && eta_ != adaptation_.selected))
       throw std::invalid_argument("Invalid ADVI adaptation phase");
+    if (d.remaining) restore_pending(d);
     d.done(); check_values();
   }
  public:
@@ -145,8 +286,28 @@ template<class Q> class Variational final : public AlgorithmState {
       check_values();
     }
   }
+  void evaluate(size_t count) override {
+    require_valid();
+    try {
+      for (size_t i = 0; i < count; ++i) {
+        evaluate_one();
+        if (!pending_) break;  // never enter a second update
+      }
+    } catch (...) { poisoned_ = true; throw; }
+  }
   void step(size_t count) override {
     require_valid();
+    if (!adaptation_.active && count > static_cast<size_t>(std::numeric_limits<int>::max()) - iteration_)
+      throw std::overflow_error("ADVI iteration overflow");
+    // Finish an interrupted update before returning to the independent
+    // upstream loop. An adaptation budget never enters posterior ascent.
+    if (pending_) {
+      const bool tuning = adaptation_.active;
+      try { while (pending_) evaluate_one(); }
+      catch (...) { poisoned_ = true; throw; }
+      --count;
+      if (!count || (tuning && !adaptation_.active)) return;
+    }
     if (adaptation_.active) {
       try {
         for (size_t i = 0; i < count && adaptation_.active; ++i) adapt_step();
@@ -194,6 +355,10 @@ template<class Q> class Variational final : public AlgorithmState {
         static_cast<double>(adaptation_.within), adaptation_.initial_elbo,
         adaptation_.selected});
     result.insert(result.end(), adaptation_.scores.begin(), adaptation_.scores.end());
+    result.insert(result.end(), {pending_ ? (pending_->density ? 2.0 : 1.0) : 0.0,
+        pending_ ? static_cast<double>(pending_->successes) : 0.0,
+        pending_ ? static_cast<double>(pending_->dropped) : 0.0,
+        pending_ ? static_cast<double>(pending_->attempts()) : 0.0});
     return result;
   }
   std::vector<uint8_t> checkpoint() const override {
@@ -204,6 +369,7 @@ template<class Q> class Variational final : public AlgorithmState {
     save_family(e, q_); save_family(e, grad_); save_family(e, accumulator_);
     ps_state::save_rng(e, rng_);
     adaptation_.save(e);
+    save_pending(e);
     return std::move(e.bytes);
   }
   void draw(uint32_t seed, double* out, size_t rows, size_t cols, size_t stride) override {

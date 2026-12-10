@@ -649,6 +649,23 @@ extern "C" int ps_state_step_trace(void* ptr, size_t n, ps_history_fn sink, void
   catch (...) { message(err, cap, "Unknown native traced step error"); }
   return -1;
 }
+extern "C" int ps_state_evaluate_steps(void* ptr, size_t n, ps_history_fn sink, void* arg,
+    char* err, size_t cap) noexcept {
+  try {
+    if (!ptr || !n || n > static_cast<size_t>(std::numeric_limits<int>::max()))
+      throw std::invalid_argument("Invalid Monte Carlo step request");
+    tbb::task_arena arena(1);
+    arena.execute([&]() {
+      stan::math::ChainableStack stack;
+      ps_state_trace::Scope scope(sink, arg);
+      static_cast<ps::AlgorithmState*>(ptr)->evaluate(n);
+      scope.finish();
+    });
+    return 0;
+  } catch (const std::exception& e) { message(err, cap, e.what()); }
+  catch (...) { message(err, cap, "Unknown native Monte Carlo step error"); }
+  return -1;
+}
 extern "C" int ps_state_inspect(void* ptr, ps_state_info* info, double* x, double* g,
     size_t n, char* err, size_t cap) noexcept {
   try {

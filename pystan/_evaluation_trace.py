@@ -64,7 +64,8 @@ class EvaluationTrace:
         if (
             type(self.task_id) is not int
             or self.task_id < 1
-            or self.phase not in {"advance", "adapt", "warmup", "posterior", "leapfrog"}
+            or self.phase
+            not in {"advance", "adapt", "warmup", "posterior", "leapfrog", "mc_advance", "mc_adapt"}
             or type(self.limit) is not int
             or not 1 <= self.limit <= _MAX_EVENTS
             or type(self.seen) is not int

@@ -1236,8 +1236,9 @@ Schema 1 and 2 journals remain readable.
 Native events are deliberately separate from continuation state. A scalar
 event, even without truncation, is insufficient to reconstruct the live C++
 stack, partially accumulated numerical objects, or random-number state.
-Fixed-tuning static HMC now supports durable boundaries between full leapfrogs
-(see below). Other algorithms retain the complete-block pause/save contract.
+Fixed-tuning static HMC supports durable boundaries between full leapfrogs,
+and explicit ADVI supports boundaries between Monte Carlo attempts (see below).
+Other algorithms retain the complete-block pause/save contract.
 Each further continuation must explicitly represent its in-flight phase and
 serialize the following state in addition to the completed-step state:
 
@@ -1261,8 +1262,8 @@ continuation uses the same momentum sampling and integrator, with the original
 Metropolis calculation and conditional uniform draw at the end. Generated
 quantities are written only after acceptance/rejection, using the existing RNG.
 
-ADVI MC loops, adaptive static HMC and Pathfinder proposal evaluation are
-subsequent candidates; NUTS requires an explicit representation of the recursive
+Adaptive static HMC and Pathfinder proposal evaluation are subsequent
+candidates; NUTS requires an explicit representation of the recursive
 continuation stack. Checkpointing inside a model evaluation or a single
 half-kick/drift/kick operation is not supported.
 
@@ -1377,3 +1378,124 @@ parameter-sized vectors (roughly 48 extra bytes per unconstrained parameter
 before archive overhead). Use rolling retention for long runs. The local
 filesystem process-failure contract is unchanged; power-loss durability is not
 guaranteed.
+
+
+### Resumable ADVI Monte Carlo evaluations
+
+Both explicit ADVI families (`meanfield` and `fullrank`) support stopping
+between Monte Carlo attempts during stochastic ascent and deferred eta-grid
+search updates. The independent ordinary Stan `calc_ELBO_grad` and `calc_ELBO`
+paths remain the default. The opt-in continuation uses the same sampling calls,
+ordered gradient sums, entropy corrections, update schedule, and retry rules.
+An attempt that is dropped counts against the requested attempt budget. Stan's
+gradient retry limit is ten times `grad_samples`; its ELBO retry limit is
+`elbo_samples`. Successful evaluations, not all attempts, determine the Monte
+Carlo average. Retry exhaustion in main ascent fails the session as before;
+during deferred tuning, the existing domain-error fallback is preserved.
+
+```python
+with model.variational_session(
+    data,
+    algorithm="fullrank",
+    adapt_engaged=False,
+    eta=0.1,
+    grad_samples=10,
+    elbo_samples=100,
+    eval_elbo=1,
+    seed=42,
+) as vi:
+    partial = vi.advance_evaluations(3)
+    assert partial.iteration == 0
+    assert partial.update_in_flight
+    vi.save("partial-vi.zip")
+
+with model.load_checkpoint("partial-vi.zip") as vi:
+    partial, events = vi.advance_evaluations_traced(5, max_events=100)
+    vi.advance(100)  # includes the unfinished update, not 100 extra updates
+    fit = vi.result(draws=1000, seed=3)
+```
+
+`advance_evaluations(n)` runs at most `n` attempts of **one** update; it stops
+when that update completes, even if budget remains. Once all required gradient
+samples are available, the deterministic ascent update is computed; if an ELBO
+estimate is scheduled, that estimate must finish before the approximation is
+published. `state.evaluation_phase` is `"gradient"`, `"elbo"`, or `None`.
+`evaluations_completed` and `evaluations_dropped` count accepted and failed
+samples in the current phase; `evaluation_attempts` counts both phases of the
+current update. The counters reset at the completed update. The approximation,
+iteration, last ELBO and `result()` describe the last completed update. The
+separate result RNG never advances the training RNG. `adapt()` similarly
+finishes an interrupted deferred eta update before continuing its search. The
+initial adaptation ELBO, computed during creation, is not interruptible.
+
+For persistent runs, `evaluation_block_size` is opt-in. The update budget is
+still measured in **completed updates**; a partial attempt block commits no
+update or completed-step diagnostic row. An entire update is committed separately
+when finished. `block_size` is not used in this mode.
+
+```python
+from pystan import CheckpointRetention
+
+with model.checkpoint_run(
+    "vi-run",
+    data,
+    method="vi",
+    algorithm="meanfield",
+    defer_adaptation=True,
+    grad_samples=10,
+    elbo_samples=100,
+    retention=CheckpointRetention(keep_last=2),
+    seed=42,
+) as run:
+    run.adapt(evaluation_block_size=5)
+    run.advance(100, evaluation_block_size=5, native_trace_limit=100)
+
+with model.resume_run("vi-run") as run:
+    run.advance(100, evaluation_block_size=5)
+    fit = run.result(draws=1000)
+```
+
+Manual `run.advance_evaluations(n)` commits a single attempt block; ordinary
+`run.advance(n)` or `run.adapt(n)` can finish a partial update without further
+substep commits. In-progress event archives and callback phases are
+`mc_advance` or `mc_adapt`; the final block uses `advance` or `adapt`. To read
+all internal events in order, use `iter_evaluations()` without a phase filter.
+Only completed updates enter the regular diagnostic history. Native scalar
+progress metrics `mc_phase` (0 idle, 1 gradient, 2 ELBO), `mc_successes`,
+`mc_dropped` and `mc_attempts` report the current partial cursor. Retention and
+crash recovery apply to every committed attempt block.
+
+The persistent Jupyter dashboard accepts `evaluation_block_size` and displays
+an `MC block` control; zero disables further substep checkpoints. Its
+pause/resume controls retain the in-flight update and unspent update budget
+within the current kernel. Reopening retains the native state, not the UI job
+budget.
+
+```python
+dashboard = model.notebook(
+    data,
+    checkpoint_dir="vi-notebook",
+    method="vi",
+    algorithm="fullrank",
+    grad_samples=10,
+    elbo_samples=100,
+    steps=200,
+    evaluation_block_size=5,
+    trace="elbo",
+    auto_start=True,
+)
+fit = await dashboard.wait()
+```
+
+The optional native evaluation entry point requires rebuilding both the Python
+bridge and model binary; ABI remains 22 and ordinary operations with older
+binaries remain supported. Native completed-update payloads retain the same
+layout. The active-update suffix stores the phase, counters and raw ordered
+Monte Carlo sums (or the tentative gradient, squared-gradient accumulator and
+partial ELBO sum); the tentative distribution is reconstructed by the same
+deterministic update expression without model or RNG calls. Partial journal
+commits use schema 5. Existing checkpoints still require their exact original
+model binary. This feature does not checkpoint inside a single model gradient
+or log-density evaluation, eager adaptation, the initial deferred adaptation
+ELBO, or result generation. More frequent commits and fullrank matrix copies
+can be expensive; use larger attempt blocks and retention for large models.

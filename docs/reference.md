@@ -1457,6 +1457,19 @@ state, and `advance(..., leapfrog_block_size=k)` or `submit(..., leapfrog_block_
 commits automatically. Each finished draw is committed separately in this mode.
 Partial commits use journal schema 4 and require a rebuilt model binary. See
 [Resumable static HMC leapfrogs](workflows.md#resumable-static-hmc-leapfrogs).
+For explicit meanfield/fullrank ADVI, `VariationalSession.advance_evaluations(n)`
+and `advance_evaluations_traced(n)` execute up to `n` Monte Carlo attempts of
+one main-phase or deferred eta-search update, including dropped evaluations.
+`VariationalState.update_in_flight`, `evaluation_phase`, `evaluations_completed`,
+`evaluations_dropped`, and `evaluation_attempts` report the partial cursor;
+`mean`, `scale`, ELBO and iteration report the last completed update. Save and
+restore the partial state with the same model binary. Ordinary `advance()` or
+`adapt()` completes that update and includes it in the requested step budget.
+`CheckpointRun.advance_evaluations()` and `evaluation_block_size` on
+`advance()`, `adapt()`, `submit()`, and the persistent notebook support
+schema-5 partial commits. Rebuild both the bridge and model binaries for the
+optional ABI-22 entry point. See [Resumable ADVI Monte Carlo evaluations](workflows.md#resumable-advi-monte-carlo-evaluations).
+
 See [Internal native evaluation events](workflows.md#internal-native-evaluation-events)
 and [Persistent explicit inference runs](workflows.md#persistent-explicit-inference-runs)
 for the full lifecycle, persistence contract, and limitations.

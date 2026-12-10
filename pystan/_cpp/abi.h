@@ -107,6 +107,8 @@ PS_EXPORT void* ps_state_create(void*, const ps_options*, const double*, size_t,
                                 const uint8_t*, size_t, char*, size_t) noexcept;
 PS_EXPORT void ps_state_destroy(void*) noexcept;
 PS_EXPORT int ps_state_step(void*, size_t, char*, size_t) noexcept;
+// Optional ABI-22 extension: at most n Monte Carlo attempts of one ADVI update.
+PS_EXPORT int ps_state_evaluate_steps(void*, size_t, ps_history_fn, void*, char*, size_t) noexcept;
 // Optional ABI-22 extension: observe scalar events during a completed step block.
 PS_EXPORT int ps_state_step_trace(void*, size_t, ps_history_fn, void*, char*, size_t) noexcept;
 PS_EXPORT int ps_state_inspect(void*, ps_state_info*, double*, double*, size_t,
