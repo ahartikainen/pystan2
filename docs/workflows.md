@@ -1236,7 +1236,7 @@ Schema 1 and 2 journals remain readable.
 Native events are deliberately separate from continuation state. A scalar
 event, even without truncation, is insufficient to reconstruct the live C++
 stack, partially accumulated numerical objects, or random-number state.
-Fixed-tuning static HMC supports durable boundaries between full leapfrogs,
+Static HMC (fixed tuning and adaptive warmup) supports durable boundaries between full leapfrogs,
 and explicit ADVI supports boundaries between Monte Carlo attempts (see below).
 Other algorithms retain the complete-block pause/save contract.
 Each further continuation must explicitly represent its in-flight phase and
@@ -1252,8 +1252,8 @@ serialize the following state in addition to the completed-step state:
 
 The implemented static HMC continuation owns the initial rejection point and
 current phase-space point, initial Hamiltonian, actual jittered epsilon and
-leapfrog cursor. The existing native checkpoint includes the fixed metric,
-integration length, completed sample and RNG state. A versioned suffix stores
+leapfrog cursor. The existing native checkpoint includes the current metric,
+integration length, completed sample, RNG and warmup adaptation state. A versioned suffix stores
 only an active trajectory; a completed-transition payload has its original
 layout. IEEE infinities and NaNs inside a rejected proposal are preserved rather
 than repaired, while the original finite completed-state checks remain in force.
@@ -1261,15 +1261,19 @@ The unmodified ordinary Stan transition path remains the default. The opt-in
 continuation uses the same momentum sampling and integrator, with the original
 Metropolis calculation and conditional uniform draw at the end. Generated
 quantities are written only after acceptance/rejection, using the existing RNG.
+During warmup, the continuation executes the same post-transition adaptation
+operations as Stan 2.40 (dual averaging, metric-window updates, step-size search
+and restart). These operations and final warmup disengagement occur exactly
+once at transition completion, never at an intermediate leapfrog checkpoint.
 
-Adaptive static HMC and Pathfinder proposal evaluation are subsequent
-candidates; NUTS requires an explicit representation of the recursive
-continuation stack. Checkpointing inside a model evaluation or a single
-half-kick/drift/kick operation is not supported.
+Pathfinder proposal evaluation is a subsequent candidate; NUTS requires an
+explicit representation of the recursive continuation stack. Checkpointing
+inside a model evaluation, a single half-kick/drift/kick operation or an
+adaptation step-size search is not supported.
 
 ### Resumable static HMC leapfrogs
 
-For a fixed-tuning static HMC session (`num_warmup=0`), with any supported
+For a static HMC session (fixed tuning or adaptive warmup), with any supported
 Euclidean metric (unit, diagonal or dense), call `advance_leapfrogs(n)` to
 execute at most `n` full leapfrogs of the next transition. The first call draws
 momentum and samples the actual step size. Later calls continue the same
@@ -1279,9 +1283,11 @@ flight, and `None` for old binaries or unsupported algorithms. The `state`
 position, log density and iteration still describe the **last completed**
 transition. `trajectory_ready` indicates that all leapfrogs have completed but
 the acceptance decision and output are pending. Calls made at that boundary
-are no-ops; `advance(1)` finalizes the pending transition and returns its draw.
-`advance(n)` also works when a trajectory is in flight: it finishes that one
-first, then performs the remaining `n-1` transitions normally.
+are no-ops; `warmup(1)` during warmup or `advance(1)` during posterior sampling
+finalizes the pending transition and returns its draw. Both methods also work
+when a trajectory is in flight: they finish that one first, then perform the
+remaining transitions normally. The public metric, nominal epsilon and warmup
+count are not updated until the pending transition is finalized.
 
 ```python
 with model.sampler(
@@ -1301,8 +1307,8 @@ The standalone checkpoint does not contain prior draws. For a durable journal,
 use the single-chain `method="sampler"` (not `method="sample"`, which creates a
 collection). `run.advance_leapfrogs(n)` publishes a state-only generation and
 returns the committed snapshot. It does not dispatch job progress callbacks.
-To automate substep commits, pass `leapfrog_block_size` to `advance()` or
-`submit()`. This option commits at most that many leapfrogs, pauses at the next
+To automate substep commits, pass `leapfrog_block_size` to `warmup()`,
+`advance()` or `submit()`. This option commits at most that many leapfrogs, pauses at the next
 committed boundary, then commits the Metropolis decision and one draw separately.
 `block_size` is ignored in this mode. The requested and committed job budgets
 continue to count **draws**, not leapfrogs. A process interruption can roll back
@@ -1333,11 +1339,39 @@ with model.resume_run("hmc-run") as run:
     run.verify()
 ```
 
-Progress callbacks receive a `CheckpointEvent` with phase `"leapfrog"` for
-state-only commits. Its task metrics include `leapfrogs_completed`,
+For adaptive warmup, use the same journal with `num_warmup > 0`:
+
+```python
+with model.checkpoint_run(
+    "adaptive-hmc",
+    data,
+    method="sampler",
+    algorithm="static",
+    metric="dense_e",
+    num_warmup=500,
+    stepsize=0.1,
+    int_time=1.0,
+    seed=42,
+    retention=CheckpointRetention(keep_last=2),
+) as run:
+    run.warmup(leapfrog_block_size=5)
+    run.advance(100, leapfrog_block_size=5)
+    fit = run.fit()
+```
+
+When resuming manually, call `run.warmup()` if `run.state.warmup_remaining`
+is positive, then `run.advance()`. The notebook applies the leapfrog-block
+setting during both phases automatically. Warmup partial commits use the same
+schema-4 layout, with the distinct phase name `"warmup_leapfrog"`; this prevents
+an unfinished warmup trajectory from being interpreted as a posterior draw.
+
+Progress callbacks receive a `CheckpointEvent` with phase `"warmup_leapfrog"`
+during warmup or `"leapfrog"` during posterior sampling for state-only commits.
+Its task metrics include `leapfrogs_completed`,
 `trajectory_in_flight` and `trajectory_ready`; the draw budget is unchanged.
 When native tracing is enabled, partial batches are available from
-`iter_evaluations(phase="leapfrog")`. Their event iteration names the **pending**
+`iter_evaluations(phase="warmup_leapfrog")` or `iter_evaluations(phase="leapfrog")`.
+Their event iteration names the **pending**
 transition; a trace on the subsequent draw may be empty if all integration was
 already recorded. Ordinary posterior diagnostic rows are still published once,
 with the draw. Retention can retire earlier in-flight states without removing
@@ -1364,15 +1398,15 @@ fit = await dashboard.wait()
 
 As before, an unfinished UI draw request is not persisted across kernel
 restarts; the in-flight algorithm and completed draw history are persisted.
-Resuming with ordinary `advance()` also completes an in-flight transition.
+Resuming with ordinary `warmup()` or `advance()` also completes an in-flight transition.
 
 This feature uses the existing ABI-22 state-step/inspect functions, but requires
 rebuilding the model binary. Checkpoints require their exact original model
 binary, so an already saved run cannot be upgraded by replacing that binary.
 Partial journal generations use schema 4; older readers cannot reopen such a
 journal. The original complete-block format and paths are unchanged. Only the
-opt-in fixed-tuning single-chain mode is supported, not adaptive warmup,
-post-adaptation sessions, chain collections or NUTS. Frequent commits cost
+opt-in single-chain static mode is supported, not chain collections or NUTS.
+Frequent commits cost
 additional filesystem operations and storage; the in-flight codec stores six
 parameter-sized vectors (roughly 48 extra bytes per unconstrained parameter
 before archive overhead). Use rolling retention for long runs. The local

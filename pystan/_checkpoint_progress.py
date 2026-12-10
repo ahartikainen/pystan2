@@ -222,7 +222,7 @@ def _event(kind, status, snapshot, traces):
         completed, total, saved = state.iteration, None, 0
         if kind.startswith("sampler"):
             saved = state.iteration
-            if status.phase == "warmup":
+            if status.phase in {"warmup", "warmup_leapfrog"}:
                 completed, total = state.warmup_completed, state.num_warmup
             else:
                 completed = state.sampling_iteration

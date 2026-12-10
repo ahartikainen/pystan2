@@ -229,7 +229,7 @@ struct FixtureState {
   double stepsize = 0.1, metric = 1.0, int_time = 1;
   int leapfrogs = 10;
   size_t cursor = 0;
-  bool can_substep() const { return algorithm == 9 && !warmup; }
+  bool can_substep() const { return algorithm == 9; }
   bool is_sampler() const { return algorithm == 0 || algorithm == 9; }
   bool is_vi() const { return algorithm == 5 || algorithm == 6; }
   explicit FixtureState(int a) : algorithm(a) {}

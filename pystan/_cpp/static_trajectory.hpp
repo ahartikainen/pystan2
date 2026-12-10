@@ -1,4 +1,4 @@
-// GPL-3.0-only. Suspend fixed-tuning Euclidean static HMC between full leapfrogs.
+// GPL-3.0-only. Suspend Euclidean static HMC between full leapfrogs.
 #pragma once
 #include "static_state_access.hpp"
 #include "state_codec.hpp"

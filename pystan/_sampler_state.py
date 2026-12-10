@@ -113,7 +113,7 @@ class SamplerState:
     algorithm: str = "nuts"
     integration_time: float | None = None
     leapfrog_steps: int | None = None
-    # None means the compiled model does not expose resumable fixed-static HMC.
+    # None means the compiled model does not expose resumable static HMC.
     leapfrogs_completed: int | None = None
 
     @property
@@ -423,7 +423,7 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
                 if steps < 1 or steps != details[end]:
                     raise RuntimeError("Wrong native static HMC leapfrog count")
             cursor = None
-            if static and not settings["warmup"] and code == 1:
+            if static and code == 1:
                 if not 0 <= evaluations <= steps:
                     raise RuntimeError("Wrong native static HMC trajectory cursor")
                 cursor = evaluations
@@ -447,18 +447,19 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
 
     def _leapfrog_state(self):
         state = self.state
-        if state.algorithm != "static" or state.num_warmup:
-            raise ValueError("Leapfrog stepping requires static HMC with num_warmup=0")
+        if state.algorithm != "static":
+            raise ValueError("Leapfrog stepping requires static HMC")
         if state.leapfrogs_completed is None:
             raise RuntimeError("Model binary lacks resumable static HMC; rebuild it")
         return state
 
     def advance_leapfrogs(self, n=1):
-        """Advance at most n full leapfrogs of one fixed-tuning HMC transition.
+        """Advance at most n full leapfrogs of one static HMC transition.
 
         Never executes the Metropolis decision or emits a draw. ``state.position``
         remains the last completed transition's position. Once the trajectory is
-        ready, further calls are no-ops; ``advance(1)`` commits the transition.
+        ready, further calls are no-ops; ``warmup(1)`` or ``advance(1)``
+        commits the transition and any pending adaptation.
         ``save()`` may be called at every returned boundary.
         """
         return self._advance_leapfrogs(n, trace_limit=None)
@@ -477,13 +478,14 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
             before = self._leapfrog_state()
             if trace_limit is not None and not self._native.supports_trace(False):
                 raise RuntimeError("Model binary lacks explicit state tracing; rebuild it")
+            phase = "warmup_leapfrog" if before.adapting else "leapfrog"
             count = min(n, before.leapfrog_steps - before.leapfrogs_completed)
             if not count:
                 if trace_limit is None:
                     return before
                 return before, EvaluationTrace(
                     before.chain_id,
-                    "leapfrog",
+                    phase,
                     np.empty((0, len(EvaluationTrace.columns)), dtype=np.float64),
                     0,
                     trace_limit,
@@ -494,7 +496,7 @@ class SamplerSession(_SamplerBlocks, _ExplicitSession):
                     trace = None
                 else:
                     values, seen = self._native.step_trace(count, trace_limit)
-                    trace = EvaluationTrace(before.chain_id, "leapfrog", values, seen, trace_limit)
+                    trace = EvaluationTrace(before.chain_id, phase, values, seen, trace_limit)
                 after = self._leapfrog_state()
                 if (
                     after.iteration != before.iteration

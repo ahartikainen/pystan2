@@ -68,7 +68,7 @@ def test_ready_trajectory_is_idempotent(fake_model):
         assert session.state.iteration == 1
 
 
-@pytest.mark.parametrize("kw", [{}, {"algorithm": "hmc", "num_warmup": 5}])
+@pytest.mark.parametrize("kw", [{}, {"algorithm": "nuts", "num_warmup": 5}])
 def test_wrong_algorithms_do_not_mutate(fake_model, kw):
     with fake_model.sampler(seed=1, **kw) as session:
         before = session._native.checkpoint()
@@ -268,9 +268,9 @@ with model.resume_run(sys.argv[2]) as run:
 
 def test_invalid_journal_mode(fake_model, tmp_path):
     with fake_model.checkpoint_run(tmp_path / "run", **_OPTIONS, chains=1) as run:
-        with pytest.raises(ValueError, match="single fixed-tuning"):
+        with pytest.raises(ValueError, match="single static HMC"):
             run.advance(1, leapfrog_block_size=1)
-        with pytest.raises(ValueError, match="single fixed-tuning"):
+        with pytest.raises(ValueError, match="single static HMC"):
             run.advance_leapfrogs(1)
         assert run.status.committed_blocks == 0
 
@@ -356,3 +356,32 @@ def test_notebook_pauses_inside_trajectory(fake_model, widget_stub, tmp_path, mo
             await dashboard.aclose()
 
     asyncio.run(exercise())
+
+
+def test_adaptive_partial_journal_transport(fake_model, tmp_path):
+    opts = dict(_OPTIONS, num_warmup=8)
+    with fake_model.sampler(**opts) as ordinary:
+        warm = ordinary._warmup(None, raw_fit=True)
+        posterior = ordinary.advance(3)
+        expected = ordinary._native.checkpoint()
+    path = tmp_path / "run"
+    with fake_model.checkpoint_run(path, method="sampler", **opts) as run:
+        run.warmup(2)
+        state = run.advance_leapfrogs(2, native_trace_limit=10)
+        assert state.warmup_completed == 2 and state.trajectory_in_flight
+        assert run.status.phase == "warmup_leapfrog"
+        assert run.verify() == 3
+        assert run.state_at(2).leapfrogs_completed == 2
+        assert len(tuple(run.iter_evaluations(phase="warmup_leapfrog"))) == 1
+    with fake_model.resume_run(path) as run:
+        run.warmup(leapfrog_block_size=2)
+        assert run.state.warmup_completed == 8
+        run.advance_leapfrogs(2, native_trace_limit=10)
+    with fake_model.resume_run(path) as run:
+        assert not run.state.adapting and run.state.trajectory_in_flight
+        run.advance(3, leapfrog_block_size=2)
+        assert read_checkpoint(run.checkpoint_path)[1] == expected
+        np.testing.assert_array_equal(
+            run.fit().draws(inc_warmup=True), np.concatenate([warm.draws(), posterior.draws()])
+        )
+        run.verify()
