@@ -94,8 +94,8 @@ The examples do not download data or require a hosted inference service.
 - Native fit archives preserve numerical output, labels, diagnostics and
   histories. CSV is a numerical exchange format, not a native checkpoint.
 - [Standalone Stan functions](docs/reference.md#standalone-stan-functions) can be
-  compiled and called directly from Python, independently of sampling, with
-  [native gradients, Jacobians, Hessians, HVPs and batching](docs/function-gradients.md).
+  compiled and called directly from Python, independently of sampling, including
+  complex numbers and tuples, with [native gradients, Jacobians, Hessians, HVPs and batching](docs/function-gradients.md).
 - Experimental [OpenCL acceleration](docs/workflows.md#experimental-opencl-acceleration)
   for eligible Stan operations, with explicit device selection and a separate
   opt-in validation workflow. CPU remains the default.

@@ -27,13 +27,31 @@ template <> struct Active<double> {
     return inputs.back();
   }
 };
-template <int R, int C> struct Active<Eigen::Matrix<double, R, C>> {
-  using type = Eigen::Matrix<ADScalar, R, C>;
-  static type convert(const Eigen::Matrix<double, R, C>& x, ADInputs& inputs) {
+template <> struct Active<int> {
+  using type = int;
+  static int convert(int x, ADInputs&) { return x; }
+};
+template <> struct Active<std::complex<double>> {
+  using type = std::complex<ADScalar>;
+  static type convert(const std::complex<double>& x, ADInputs& inputs) {
+    return {Active<double>::convert(x.real(), inputs), Active<double>::convert(x.imag(), inputs)};
+  }
+};
+template <class... T> struct Active<std::tuple<T...>> {
+  using type = std::tuple<typename Active<T>::type...>;
+  static type convert(const std::tuple<T...>& x, ADInputs& inputs) {
+    return std::apply([&](const auto&... items) {
+      return type{Active<T>::convert(items, inputs)...};
+    }, x);
+  }
+};
+template <class T, int R, int C> struct Active<Eigen::Matrix<T, R, C>> {
+  using type = Eigen::Matrix<typename Active<T>::type, R, C>;
+  static type convert(const Eigen::Matrix<T, R, C>& x, ADInputs& inputs) {
     type result(x.rows(), x.cols());
     for (Eigen::Index r = 0; r < x.rows(); ++r)
       for (Eigen::Index c = 0; c < x.cols(); ++c)
-        result(r, c) = Active<double>::convert(x(r, c), inputs);
+        result(r, c) = Active<T>::convert(x(r, c), inputs);
     return result;
   }
 };
@@ -61,14 +79,28 @@ template <> struct ReverseOutput<ADScalar> {
     outputs.push_back(x);
   }
 };
-template <int R, int C> struct ReverseOutput<Eigen::Matrix<ADScalar, R, C>> {
-  static void write(Encoder& out, const Eigen::Matrix<ADScalar, R, C>& x,
+template <> struct ReverseOutput<int> {
+  static void write(Encoder& out, int x, ADInputs&) { Codec<int>::write(out, x); }
+};
+template <> struct ReverseOutput<std::complex<ADScalar>> {
+  static void write(Encoder& out, const std::complex<ADScalar>& x, ADInputs& outputs) {
+    ReverseOutput<ADScalar>::write(out, x.real(), outputs);
+    ReverseOutput<ADScalar>::write(out, x.imag(), outputs);
+  }
+};
+template <class... T> struct ReverseOutput<std::tuple<T...>> {
+  static void write(Encoder& out, const std::tuple<T...>& x, ADInputs& outputs) {
+    std::apply([&](const auto&... items) { (ReverseOutput<T>::write(out, items, outputs), ...); }, x);
+  }
+};
+template <class T, int R, int C> struct ReverseOutput<Eigen::Matrix<T, R, C>> {
+  static void write(Encoder& out, const Eigen::Matrix<T, R, C>& x,
                     ADInputs& outputs) {
     if constexpr (R == 1 || C == 1) out.u64(x.size());
     else { out.u64(x.rows()); out.u64(x.cols()); }
     for (Eigen::Index r = 0; r < x.rows(); ++r)
       for (Eigen::Index c = 0; c < x.cols(); ++c)
-        ReverseOutput<ADScalar>::write(out, x(r, c), outputs);
+        ReverseOutput<T>::write(out, x(r, c), outputs);
   }
 };
 template <class T> struct ReverseOutput<std::vector<T>> {
@@ -111,19 +143,46 @@ template <class Scalar> struct MixedInput<double, Scalar> {
   static Scalar read(double, const Eigen::Matrix<Scalar, -1, 1>& flat,
                      Eigen::Index& offset) { return flat(offset++); }
 };
-template <int R, int C, class Scalar>
-struct MixedInput<Eigen::Matrix<double, R, C>, Scalar> {
-  using Original = Eigen::Matrix<double, R, C>;
-  using type = Eigen::Matrix<Scalar, R, C>;
+template <class Scalar> struct MixedInput<int, Scalar> {
+  using type = int;
+  static void append(int, std::vector<double>&) {}
+  static int read(int x, const Eigen::Matrix<Scalar, -1, 1>&, Eigen::Index&) { return x; }
+};
+template <class Scalar> struct MixedInput<std::complex<double>, Scalar> {
+  using type = std::complex<Scalar>;
+  static void append(const std::complex<double>& x, std::vector<double>& flat) {
+    flat.push_back(x.real()); flat.push_back(x.imag());
+  }
+  static type read(const std::complex<double>&, const Eigen::Matrix<Scalar, -1, 1>& flat,
+                   Eigen::Index& offset) {
+    return {flat(offset++), flat(offset++)};
+  }
+};
+template <class Scalar, class... T> struct MixedInput<std::tuple<T...>, Scalar> {
+  using type = std::tuple<typename MixedInput<T, Scalar>::type...>;
+  static void append(const std::tuple<T...>& x, std::vector<double>& flat) {
+    std::apply([&](const auto&... items) { (MixedInput<T, Scalar>::append(items, flat), ...); }, x);
+  }
+  static type read(const std::tuple<T...>& x, const Eigen::Matrix<Scalar, -1, 1>& flat,
+                   Eigen::Index& offset) {
+    return std::apply([&](const auto&... items) {
+      return type{MixedInput<T, Scalar>::read(items, flat, offset)...};
+    }, x);
+  }
+};
+template <class T, int R, int C, class Scalar>
+struct MixedInput<Eigen::Matrix<T, R, C>, Scalar> {
+  using Original = Eigen::Matrix<T, R, C>;
+  using type = Eigen::Matrix<typename MixedInput<T, Scalar>::type, R, C>;
   static void append(const Original& x, std::vector<double>& flat) {
     for (Eigen::Index r = 0; r < x.rows(); ++r)
-      for (Eigen::Index c = 0; c < x.cols(); ++c) flat.push_back(x(r, c));
+      for (Eigen::Index c = 0; c < x.cols(); ++c) MixedInput<T, Scalar>::append(x(r, c), flat);
   }
   static type read(const Original& x, const Eigen::Matrix<Scalar, -1, 1>& flat,
                    Eigen::Index& offset) {
     type result(x.rows(), x.cols());
     for (Eigen::Index r = 0; r < x.rows(); ++r)
-      for (Eigen::Index c = 0; c < x.cols(); ++c) result(r, c) = flat(offset++);
+      for (Eigen::Index c = 0; c < x.cols(); ++c) result(r, c) = MixedInput<T, Scalar>::read(x(r, c), flat, offset);
     return result;
   }
 };
@@ -177,12 +236,14 @@ def _target(cpp, sig):
 
 def _active_arguments(sig, wrt, method="gradient"):
     if method == "jacobian":
-        if sig.rng or sig.result.base not in {"real", "vector", "row_vector", "matrix"}:
-            raise ValueError("jacobian requires a deterministic real-valued Stan result")
+        if sig.rng or not sig.result.differentiable:
+            raise ValueError(
+                "jacobian requires a deterministic real-valued or complex/tuple Stan result with differentiable coordinates"
+            )
     elif sig.rng or sig.result.base != "real" or sig.result.rank != 0:
         raise ValueError(f"{method} requires a deterministic scalar-real Stan result")
     if wrt is None:
-        indices = tuple(i for i, t in enumerate(sig.arguments) if t.base != "int")
+        indices = tuple(i for i, t in enumerate(sig.arguments) if t.differentiable)
     else:
         try:
             operator.index(wrt)
@@ -197,8 +258,10 @@ def _active_arguments(sig, wrt, method="gradient"):
         raise ValueError(f"{method} requires at least one real-valued argument")
     if len(set(indices)) != len(indices):
         raise ValueError("wrt indices must be unique")
-    if any(sig.arguments[i].base == "int" for i in indices):
-        raise ValueError("Cannot differentiate with respect to Stan integer arguments")
+    if any(not sig.arguments[i].differentiable for i in indices):
+        raise ValueError(
+            "Cannot differentiate with respect to Stan integer arguments or all-integer tuples"
+        )
     return indices
 
 
@@ -378,7 +441,7 @@ class GradientCompiler:
     def evaluate(self, sig, values, wrt, threads):
         active = _active_arguments(sig, wrt)
         threads = _functions._integer(threads, "threads", 1, 2**31 - 1)
-        expected = 1 + sum(values[i].size for i in active)
+        expected = 1 + sum(_functions._coordinates(values[i], sig.arguments[i]) for i in active)
         # All output words, plus the array length and message length, must fit
         # into the existing standalone transport. Reject before native build.
         if expected * 8 + 16 > 2**30:
@@ -393,7 +456,7 @@ class GradientCompiler:
     def jacobian(self, sig, values, wrt, threads):
         active = _active_arguments(sig, wrt, "jacobian")
         threads = _functions._integer(threads, "threads", 1, 2**31 - 1)
-        n = sum(values[i].size for i in active)
+        n = sum(_functions._coordinates(values[i], sig.arguments[i]) for i in active)
         library = self._library(sig, active, "jacobian")
         value, jac = library.evaluate(
             replace(sig, index=0),
@@ -403,14 +466,14 @@ class GradientCompiler:
             threads,
             secondary_result=_functions._type("Eigen::Matrix<double,-1,-1>"),
         )
-        if jac.shape != (np.size(value), n):
+        if jac.shape != (_functions._coordinates(value, sig.result), n):
             raise RuntimeError("Invalid standalone function Jacobian result shape")
         return value, jac
 
     def hessian(self, sig, values, wrt, threads):
         active = _active_arguments(sig, wrt, "hessian")
         threads = _functions._integer(threads, "threads", 1, 2**31 - 1)
-        n = sum(values[i].size for i in active)
+        n = sum(_functions._coordinates(values[i], sig.arguments[i]) for i in active)
         expected = 1 + n + n * n
         if expected * 8 + 16 > 2**30:
             raise ValueError("Standalone function Hessian exceeds the 1 GiB ABI limit")
@@ -442,7 +505,7 @@ class GradientCompiler:
     def hvp(self, sig, values, direction, wrt, threads):
         active = _active_arguments(sig, wrt, "hvp")
         threads = _functions._integer(threads, "threads", 1, 2**31 - 1)
-        n = sum(values[i].size for i in active)
+        n = sum(_functions._coordinates(values[i], sig.arguments[i]) for i in active)
         direction = self._direction(direction, n)
         if (1 + 2 * n) * 8 + 16 > 2**30:
             raise ValueError("Standalone function HVP exceeds the 1 GiB ABI limit")
@@ -454,7 +517,7 @@ class GradientCompiler:
 
     def batch(self, sig, rows, wrt, threads, method, direction):
         active = _active_arguments(sig, wrt, method)
-        n = sum(rows[0][i].size for i in active)
+        n = sum(_functions._coordinates(rows[0][i], sig.arguments[i]) for i in active)
         b = len(rows)
         secondary = None
         if method == "jacobian":
@@ -469,11 +532,12 @@ class GradientCompiler:
             directions = np.asarray(direction)
             if directions.ndim == 1:
                 shared = self._direction(directions, n)
-                rows = [[*row, shared] for row in rows]
+                t = _functions._type("Eigen::Matrix<double,-1,1>")
+                rows = rows.with_column(t, shared, True)
             elif directions.ndim == 2 and directions.shape == (b, n):
-                rows = [
-                    [*row, self._direction(d, n)] for row, d in zip(rows, directions, strict=True)
-                ]
+                t = _functions._type("Eigen::Matrix<double,-1,1>")
+                _functions._argument(directions, replace(t, arrays=1))
+                rows = rows.with_column(t, directions, False)
             else:
                 raise ValueError(f"HVP batch direction must have shape ({n},) or ({b}, {n})")
             wire = self._hvp_wire(sig)
@@ -481,9 +545,12 @@ class GradientCompiler:
         results = library.evaluate_batch(wire, rows, threads, secondary_result=secondary)
         if method == "jacobian":
             for value, jac in results:
-                if jac.shape != (np.size(value), n):
+                if jac.shape != (_functions._coordinates(value, sig.result), n):
                     raise RuntimeError("Invalid standalone function Jacobian result shape")
-            return tuple(_functions._stack_batch(part) for part in zip(*results, strict=True))
+            values, jacobians = zip(*results, strict=True)
+            return _functions._stack_batch(list(values), sig.result), _functions._stack_batch(
+                jacobians
+            )
         if any(result.shape != (words,) for result in results):
             raise RuntimeError(f"Invalid standalone function {method} batch result shape")
         flat = np.stack(results)

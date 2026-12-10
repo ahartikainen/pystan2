@@ -50,8 +50,8 @@ functions {
   real threaded_lpdf(array[] real ys, real mu) {
     return reduce_sum_static(partial_sum, ys, 4, mu);
   }
-  complex unsupported_complex(complex x) { return x; }
-  tuple(real, int) unsupported_tuple(real x) { return (x,1); }
+  complex complex_identity(complex x) { return x; }
+  tuple(real, int) tuple_result(real x) { return (x,1); }
   void unsupported_lp(real x) { target += x; }
   real unsupported_jacobian(real x) { jacobian += x; return x; }
 }
@@ -75,7 +75,7 @@ double draw_rng(const double& x, stan::rng_t& base_rng__,
 void target_lp(const int& n, double& lp__, stan::math::accumulator<double>& lp_accum__,
                std::ostream* pstream__ = nullptr) {}
 // [[stan::function]]
-std::tuple<int,double> bad(const double& x, std::ostream* pstream__ = nullptr) { return {}; }
+std::map<int,double> bad(const double& x, std::ostream* pstream__ = nullptr) { return {}; }
 """
     sigs, unsupported = _wrappers(cpp)
     assert tuple(map(str, sigs)) == ("vector apply(array[] matrix)", "real draw_rng(real)")
@@ -195,11 +195,11 @@ def test_native_scalars_and_overloads(functions):
     for t, expected in (("vector", 6), ("row_vector", -6), ("array[] real", 12)):
         assert functions.ambiguous.overload(t)([1, 2, 3]) == expected
     assert set(functions.unsupported) == {
-        "unsupported_complex",
-        "unsupported_tuple",
         "unsupported_lp",
         "unsupported_jacobian",
     }
+    assert functions.complex_identity(1 + 2j) == 1 + 2j
+    assert functions.tuple_result(3.0) == (3.0, 1)
     assert "unsupported_lp" not in functions
     with pytest.raises(AttributeError):
         _ = functions.unknown

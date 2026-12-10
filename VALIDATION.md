@@ -1791,3 +1791,82 @@ patch base is `ee0d593`; the supplied CI run checked out `0fa7b68f`.
   Windows/macOS, the full inference suite, frozen-model-source integration,
   alternate build profiles/backends and fresh-wheel installation were not
   revalidated in this revision.
+
+
+### Structured standalone functions, compact batches and paired benchmarks
+
+- Exposed `complex`, `complex_vector`, `complex_row_vector`, `complex_matrix`,
+  numeric arrays, heterogeneous/nested tuples and arrays of tuples. The codec
+  represents complex values as adjacent binary64 real/imaginary words and
+  tuple values fieldwise. Python returns typed NumPy arrays and actual tuples,
+  not object arrays. Ordinary scalar and numerical-array transport is unchanged.
+- Real-coordinate AD supports complex and tuple inputs to scalar-real gradient,
+  Hessian and HVP methods and complex/tuple results with Jacobians. Tuple integer
+  leaves are passive and excluded from derivative axes. Complex coordinates
+  are interleaved `(real, imaginary)` per element in C order, not Wirtinger
+  derivatives. `wrt` selects whole arguments. Tests include non-holomorphic
+  conjugation, complex matrix permutations with distinct coordinate ordering,
+  tuple inputs and outputs, nested tuples, arrays of tuples, mixed scalar and
+  vector fields, empty arrays, and second-order structured batches.
+- Added `ps_functions_batch_shared`, an additive standalone ABI-1 entry point.
+  Shared argument frames (including HVP direction) are sent once, batch rows
+  are lazy views, Python passes the bytearray without an extra full-payload
+  copy, and native rows are reconstructed in reusable scratch storage. The
+  older framed batch entry point remains available and is tested alongside
+  the compact path. Native evaluations are sequential, and both layouts
+  still decode each row and copy the outputs. Malformed counts/flags/frames,
+  truncated input, trailing bytes, row-indexed errors and recovery are tested.
+- Reconstructed the preceding HVP/batch commit from the saved repository and
+  format-patches. All four archived source/binary SHA-256 checks passed.
+  Environment: Linux x86-64, Python 3.13.5, NumPy 2.3.5, Clang 17.0.0, Make
+  backend, -O1, PCH, Stan 2.40.0 / Math 5.4.0, stanc3 v2.40.0. Actual native
+  standalone regression: **30 passed** (seven new structured tests and 23
+  previous value/derivative/batch tests), 32 deselected, 132.07 seconds. Built
+  the pybind11 3.1.0 bridge with CMake and separately ran the frozen-model-source
+  integration test: **1 passed**, 16.75 seconds. Targeted non-native function,
+  documentation and public-interface tests: **44 passed, 1 skipped** (optional
+  h5netcdf dependency), 31 deselected. Ruff 0.17.6 lint and formatting passed.
+- Ran `python -m benchmarks.standalone --repeats 5 --build-jobs 1` after the
+  native regression completed. All **39** paired cases passed equivalence
+  checks. Timing uses two warmups per variant, alternating paired order, five
+  wall-clock repetitions, Stan `threads=1`, and excludes compilation. JSON
+  includes individual runs, medians, extrema, environment and exact wire sizes.
+  Native libraries were compiled with -O1; this is a synthetic workload study,
+  not a guarantee of application performance. No other regression compilation
+  was running during the measurement.
+
+  For 1,024 rows, batch versus individual-call median speedups were:
+
+  | Workload | Speedup |
+  | --- | ---: |
+  | Quadratic value | 2.97x |
+  | Quadratic gradient | 4.24x |
+  | Quadratic Hessian | 4.03x |
+  | Quadratic HVP | 5.19x |
+  | Real vector Jacobian | 3.04x |
+  | Complex scalar Jacobian | 2.67x |
+  | Tuple-result Jacobian | 2.19x |
+
+  For a scaled sum of squares, dense-Hessian/HVP median speedups at
+  16, 64, 256, 512 and 1,024 coordinates were 1.41x, 8.40x, 51.52x, 94.26x
+  and 260.38x respectively. At 1,024 coordinates, medians were 124.406 ms
+  versus 0.478 ms. The batch-size-one results demonstrate that batching is
+  not universally faster than individual calls.
+
+  For 1,024 rows sharing an 8,192-element vector, repeated versus compact
+  input payloads were 67,133,448 versus 81,968 bytes (819.02x reduction).
+  Python `tracemalloc` packing peaks were 68,135,353 versus 132,124 bytes
+  (515.69x reduction), and median end-to-end transport times were 234.288 ms
+  versus 36.705 ms (6.38x speedup). This comparison uses both framing paths
+  in the same updated library and lazy row representation; it is not an
+  independent older-revision benchmark. Packing peaks are not process RSS
+  or measurements of native AD memory. The shared vector is still decoded
+  and computed on once per row. For smaller shared values the speedup is
+  much smaller, while payload reduction remains substantial.
+- Limitations: no complex-valued Hessian tensors, Wirtinger API, tuple-field
+  `wrt`, RNG batches, automatic batch chunking, parallel execution of rows or
+  zero-copy output. Standalone support does not extend model parameter or
+  draw extraction types. Stan operations must support the requested AD
+  instantiation; failures remain explicit. Windows/macOS, alternative build
+  profiles, clean-wheel installation and the full inference/non-native suite
+  were not rerun for this revision.

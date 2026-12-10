@@ -6,8 +6,8 @@ import ctypes as ct
 import operator
 import re
 import struct
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
 
@@ -48,18 +48,38 @@ class _Type:
     cpp: str
     base: str
     arrays: int = 0
+    fields: tuple[_Type, ...] = ()
 
     @property
     def stan(self):
-        return ("array[" + "," * (self.arrays - 1) + "] " if self.arrays else "") + self.base
+        name = f"tuple({', '.join(t.stan for t in self.fields)})" if self.fields else self.base
+        return ("array[" + "," * (self.arrays - 1) + "] " if self.arrays else "") + name
 
     @property
     def rank(self):
-        return self.arrays + {"matrix": 2, "vector": 1, "row_vector": 1}.get(self.base, 0)
+        return self.arrays + {"matrix": 2, "vector": 1, "row_vector": 1}.get(
+            self.base.removeprefix("complex_"), 0
+        )
 
     @property
     def dtype(self):
-        return np.int32 if self.base == "int" else np.float64
+        if self.base == "tuple":
+            raise TypeError("A Stan tuple has no single NumPy dtype")
+        return np.int32 if self.base == "int" else np.complex128 if self.complex else np.float64
+
+    @property
+    def complex(self):
+        return self.base.startswith("complex")
+
+    @property
+    def differentiable(self):
+        if self.fields:
+            return any(t.differentiable for t in self.fields)
+        return self.base not in {"int", "void"}
+
+    @property
+    def inner(self):
+        return replace(self, cpp=self.cpp[len("std::vector<") : -1], arrays=self.arrays - 1)
 
 
 def _type(text):
@@ -71,11 +91,20 @@ def _type(text):
     names = {
         "int": "int",
         "double": "real",
+        "std::complex<double>": "complex",
+        "Eigen::Matrix<std::complex<double>,-1,1>": "complex_vector",
+        "Eigen::Matrix<std::complex<double>,1,-1>": "complex_row_vector",
+        "Eigen::Matrix<std::complex<double>,-1,-1>": "complex_matrix",
         "Eigen::Matrix<double,-1,1>": "vector",
         "Eigen::Matrix<double,1,-1>": "row_vector",
         "Eigen::Matrix<double,-1,-1>": "matrix",
         "void": "void",
     }
+    if base.startswith("std::tuple<") and base.endswith(">"):
+        fields = tuple(_type(t) for t in _split_cpp(base[len("std::tuple<") : -1]))
+        if len(fields) < 2 or any(t.base == "void" for t in fields):
+            raise ValueError(f"Unsupported standalone tuple: {text.strip()}")
+        return _Type(cpp, "tuple", arrays, fields)
     if base not in names or (arrays and base == "void"):
         raise ValueError(f"Unsupported standalone type: {text.strip()}")
     return _Type(cpp, names[base], arrays)
@@ -171,12 +200,20 @@ def _dispatch(signatures):
 
 
 def _wire_dtype(t):
-    return np.dtype("<i8" if t.base == "int" else "<f8")
+    return np.dtype("<i8" if t.base == "int" else "<c16" if t.complex else "<f8")
 
 
 def _encode_array(array, t):
+    if t.base == "tuple":
+        if t.arrays:
+            return struct.pack("<Q", len(array)) + b"".join(
+                _encode_array(item, t.inner) for item in array
+            )
+        return b"".join(
+            _encode_array(item, field) for item, field in zip(array, t.fields, strict=True)
+        )
     if t.arrays and t.rank > 1:
-        inner = _Type(t.cpp, t.base, t.arrays - 1)
+        inner = t.inner
         return struct.pack("<Q", len(array)) + b"".join(
             _encode_array(item, inner) for item in array
         )
@@ -189,6 +226,18 @@ def _encode_array(array, t):
 
 def _argument(value, t):
     """Return wire value and promotion cost. Never truncate floats to int."""
+    if t.base == "tuple":
+        if not isinstance(value, (tuple, list)):
+            raise TypeError(f"Expected a tuple/list for {t.stan}")
+        if t.arrays:
+            if len(value) > 2**31 - 1:
+                raise ValueError("Stan function dimensions must fit in a signed 32-bit integer")
+            converted = [_argument(item, t.inner) for item in value]
+            return [item for item, _ in converted], sum(cost for _, cost in converted)
+        if len(value) != len(t.fields):
+            raise TypeError(f"Expected {len(t.fields)} fields for {t.stan}")
+        converted = [_argument(item, field) for item, field in zip(value, t.fields, strict=True)]
+        return tuple(item for item, _ in converted), sum(cost for _, cost in converted)
     try:
         array = np.asarray(value)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -204,6 +253,10 @@ def _argument(value, t):
         if array.size and (int(array.min()) < -(2**31) or int(array.max()) >= 2**31):
             raise ValueError("Stan integer arguments must fit in a signed 32-bit integer")
         cost = 0 if kind in "iu" else 1
+    elif t.complex:
+        if kind not in "iufc":
+            raise TypeError(f"Expected complex arguments for {t.stan}")
+        cost = 0 if kind == "c" else 1 + int(kind in "iu")
     else:
         if kind not in "iuf":
             raise TypeError(f"Expected real arguments for {t.stan}")
@@ -234,6 +287,13 @@ class _Reader:
 def _result(reader, t):
     if t.base == "void":
         return None
+    if t.base == "tuple":
+        if t.arrays:
+            n = reader.count()
+            if n > (len(reader.data) - reader.offset) // 8:
+                raise RuntimeError("Invalid standalone tuple array result size")
+            return [_result(reader, t.inner) for _ in range(n)]
+        return tuple(_result(reader, field) for field in t.fields)
     if t.arrays and t.rank > 1:
         n = reader.count()
         if n == 0:
@@ -241,16 +301,38 @@ def _result(reader, t):
             return np.empty((0,) * t.rank, dtype=t.dtype)
         if n > (len(reader.data) - reader.offset) // 8:
             raise RuntimeError("Invalid standalone array result size")
-        inner = _Type(t.cpp, t.base, t.arrays - 1)
+        inner = t.inner
         return np.stack([_result(reader, inner) for _ in range(n)]).astype(t.dtype, copy=False)
     shape = tuple(reader.count() for _ in range(t.rank))
     size = 1
     for n in shape:
         size *= n
-    result = np.frombuffer(reader.take(size * 8), dtype=_wire_dtype(t)).astype(t.dtype, copy=True)
+    result = np.frombuffer(
+        reader.take(size * _wire_dtype(t).itemsize), dtype=_wire_dtype(t)
+    ).astype(t.dtype, copy=True)
     if not shape:
         return result.item()
     return result.reshape(shape)
+
+
+def _coordinates(value, t):
+    """Number of differentiable real coordinates in the typed value."""
+    if not t.differentiable:
+        return 0
+    if t.base == "tuple":
+        if t.arrays:
+            return sum(_coordinates(item, t.inner) for item in value)
+        return sum(_coordinates(item, field) for item, field in zip(value, t.fields, strict=True))
+    return np.size(value) * (2 if t.complex else 1)
+
+
+def _value_shape(value, t):
+    """Structural shape, including each tuple field; used for batch validation."""
+    if t.base != "tuple":
+        return np.shape(value)
+    if t.arrays:
+        return tuple(_value_shape(item, t.inner) for item in value)
+    return tuple(_value_shape(item, field) for item, field in zip(value, t.fields, strict=True))
 
 
 def _integer(value, name, minimum, maximum):
@@ -293,6 +375,10 @@ class _Library:
         if self.batch_call is not None:
             self.batch_call.argtypes = argtypes
             self.batch_call.restype = ct.c_int
+        self.shared_batch_call = getattr(self.dll, "ps_functions_batch_shared", None)
+        if self.shared_batch_call is not None:
+            self.shared_batch_call.argtypes = argtypes
+            self.shared_batch_call.restype = ct.c_int
         self.free = self.dll.ps_functions_free
         self.free.argtypes = [ct.c_void_p]
         self.free.restype = None
@@ -303,10 +389,17 @@ class _Library:
         output = ct.c_void_p()
         size = ct.c_size_t()
         error = ct.create_string_buffer(8192)
+        # bytearray owns contiguous writable storage. Pass it directly to the
+        # synchronous native call rather than allocating another full bytes copy.
+        pointer = (
+            ct.cast((ct.c_char * len(payload)).from_buffer(payload), ct.c_char_p)
+            if isinstance(payload, bytearray)
+            else payload
+        )
         try:
             status = call(
                 sig.index,
-                payload,
+                pointer,
                 len(payload),
                 seed,
                 chain,
@@ -349,14 +442,14 @@ class _Library:
     def evaluate_batch(self, sig, rows, threads, *, secondary_result=None):
         if self.batch_call is None:
             raise _build.BuildError("Standalone library lacks native batching; recompile functions")
-        payload = bytearray(struct.pack("<Q", len(rows)))
-        for row in rows:
-            frame = _encode_arguments(sig, row)
-            if len(frame) + len(payload) + 8 > 2**30:
-                raise ValueError("Standalone function batch input exceeds the 1 GiB ABI limit")
-            payload.extend(struct.pack("<Q", len(frame)))
-            payload.extend(frame)
-        reader = self._invoke(self.batch_call, sig, bytes(payload), 0, 1, threads)
+        compact = (
+            self.shared_batch_call is not None
+            and isinstance(rows, _BatchRows)
+            and bool(rows.shared)
+        )
+        payload = _batch_payload(sig, rows, compact=compact)
+        call = self.shared_batch_call if compact else self.batch_call
+        reader = self._invoke(call, sig, payload, 0, 1, threads)
         if reader.count() != len(rows):
             raise RuntimeError("Invalid standalone function batch result count")
         results = [self._read_row(reader, sig, secondary_result) for _ in rows]
@@ -364,15 +457,90 @@ class _Library:
         return results
 
 
+def _batch_payload(sig, rows, *, compact=False):
+    payload = bytearray(struct.pack("<Q", len(rows)))
+
+    def append_frame(frame):
+        if len(frame) + len(payload) + 8 > 2**30:
+            raise ValueError("Standalone function batch input exceeds the 1 GiB ABI limit")
+        payload.extend(struct.pack("<Q", len(frame)))
+        payload.extend(frame)
+
+    if compact:
+        payload.extend(struct.pack("<Q", len(sig.arguments)))
+        for i, t in enumerate(sig.arguments):
+            common = i in rows.shared
+            payload.extend(struct.pack("<Q", common))
+            if common:
+                append_frame(_encode_array(rows.columns[i], t))
+        for row in rows:
+            for i, (value, t) in enumerate(zip(row, sig.arguments, strict=True)):
+                if i not in rows.shared:
+                    append_frame(_encode_array(value, t))
+    else:
+        for row in rows:
+            append_frame(_encode_arguments(sig, row))
+    return payload
+
+
 def _encode_arguments(sig, args):
     return b"".join(_encode_array(array, t) for array, t in zip(args, sig.arguments, strict=True))
 
 
-def _stack_batch(results):
+def _stack_batch(results, t=None):
+    if t is not None and t.base == "tuple":
+        shape = _value_shape(results[0], t)
+        if any(_value_shape(item, t) != shape for item in results):
+            raise ValueError("Standalone batch requires equal result shapes for every row")
+        if t.arrays:
+            # Keep array-of-tuples rows as lists, without coercion to object arrays.
+            return results
+        return tuple(
+            _stack_batch(list(items), field)
+            for items, field in zip(zip(*results, strict=True), t.fields, strict=True)
+        )
     try:
-        return np.stack(results)
+        out = np.stack(results)
+        return out if t is None else out.astype(t.dtype, copy=False)
     except ValueError as exc:
         raise ValueError("Standalone batch requires equal result shapes for every row") from exc
+
+
+class _BatchRows(Sequence):
+    """Re-iterable batch rows, without a Python list/ndarray object per cell."""
+
+    def __init__(self, types, columns, shared, size):
+        self.types = tuple(types)
+        self.columns = tuple(columns)
+        self.shared = frozenset(shared)
+        self.size = size
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(self.size))]
+        if index < 0:
+            index += self.size
+        if not 0 <= index < self.size:
+            raise IndexError(index)
+        return [
+            col
+            if i in self.shared
+            else _argument(col[index], t)[0]
+            if t.base == "tuple"
+            else np.asarray(col[index])
+            for i, (col, t) in enumerate(zip(self.columns, self.types, strict=True))
+        ]
+
+    def with_column(self, t, column, shared):
+        return _BatchRows(
+            (*self.types, t),
+            (*self.columns, column),
+            self.shared | ({len(self.types)} if shared else set()),
+            self.size,
+        )
 
 
 @cache
@@ -432,9 +600,10 @@ class StanFunction:
         """Return (value, gradient) for a deterministic scalar-real function.
 
         ``wrt`` is a zero-based argument index or an ordered sequence of
-        indices. By default all non-integer arguments are active. Gradients
-        concatenate active arguments in that order, flattening arrays in C
-        order. Keep data-only arguments passive by specifying ``wrt``.
+        indices. By default all arguments containing real/complex coordinates
+        are active. Gradients concatenate active arguments in that order,
+        flattening arrays in C order, tuples fieldwise, and complex elements as
+        (real, imaginary). Keep data-only arguments passive by specifying ``wrt``.
         The first call compiles a separate native reverse-mode variant.
         """
         sig, values = self._resolve(args)
@@ -443,12 +612,13 @@ class StanFunction:
         return self._gradient_compiler.evaluate(sig, values, wrt, threads)
 
     def jacobian(self, *args, wrt=None, threads=1):
-        """Return (value, Jacobian) for a deterministic real-valued function.
+        """Return (value, Jacobian) for a deterministic differentiable function.
 
         Value retains its ordinary shape; Jacobian has shape (M, N) where M
-        is the number of real output elements (one for a scalar) and N is the
-        number of selected real input elements. Both axes use C order, with
-        input arguments concatenated in ``wrt`` order as in ``gradient``.
+        is the number of real output coordinates (two per complex element,
+        excluding integer tuple fields) and N is the number of selected real
+        coordinates. Both axes use C order, with input arguments concatenated
+        in ``wrt`` order as in ``gradient``.
         """
         sig, values = self._resolve(args)
         if self._gradient_compiler is None:
@@ -485,28 +655,78 @@ class StanFunction:
         shared = tuple(_integer(i, "broadcast index", 0, len(args) - 1) for i in broadcast)
         if len(set(shared)) != len(shared):
             raise ValueError("broadcast indices must be unique")
-        arrays = [np.asarray(arg) for arg in args]
-        varying = [a for i, a in enumerate(arrays) if i not in shared]
-        if not varying or any(a.ndim == 0 for a in varying):
+        # Avoid coercing heterogeneous tuples into object or numeric arrays.
+        # Numeric candidates still use NumPy's complete-column dtype inference.
+        candidates = [sig for sig in self._signatures if len(sig.arguments) == len(args)]
+        arrays = []
+        for i, a in enumerate(args):
+            if i in shared or not any(sig.arguments[i].base != "tuple" for sig in candidates):
+                arrays.append(None)
+                continue
+            try:
+                arrays.append(np.asarray(a))
+            except (TypeError, ValueError):
+                arrays.append(None)
+        varying = [
+            arrays[i] if arrays[i] is not None else a for i, a in enumerate(args) if i not in shared
+        ]
+        if not varying:
             raise ValueError("batch requires a leading batch axis on each non-broadcast argument")
-        size = varying[0].shape[0]
-        if size == 0 or any(a.shape[0] != size for a in varying):
+        try:
+            size = len(varying[0])
+            same = all(len(a) == size for a in varying)
+        except TypeError as exc:
+            raise ValueError(
+                "batch requires a leading batch axis on each non-broadcast argument"
+            ) from exc
+        if size == 0 or not same:
             raise ValueError("batch axes must have the same nonzero length")
-        first = [a if i in shared else a[0] for i, a in enumerate(arrays)]
-        sig, first_row = self._resolve(first)
+        matches, errors = [], []
+        for sig in candidates:
+            values, cost = [], 0
+            try:
+                for i, t in enumerate(sig.arguments):
+                    if i in shared:
+                        value, c = _argument(args[i], t)
+                    elif t.base == "tuple":
+                        if not isinstance(args[i], (list, tuple)):
+                            raise TypeError("Tuple batches require a list or tuple of rows")
+                        value, c = _argument(args[i][0], t)
+                        shape = _value_shape(value, t)
+                        # Validate before dispatch, including integer bounds and
+                        # fixed leaf shapes for differentiation and batching.
+                        for row in range(1, size):
+                            other, extra = _argument(args[i][row], t)
+                            if _value_shape(other, t) != shape:
+                                raise ValueError(
+                                    "Standalone batch requires equal argument shapes for every row"
+                                )
+                            c = max(c, extra)
+                    else:
+                        a = arrays[i]
+                        if a is None:
+                            raise TypeError(f"Expected rectangular batch for {t.stan}")
+                        _, c = _argument(a, replace(t, arrays=t.arrays + 1))
+                        value, _ = _argument(a[0], t)
+                    values.append(value)
+                    cost += c
+                matches.append((cost, sig, values))
+            except (TypeError, ValueError) as exc:
+                errors.append(f"{sig}: {exc}")
+        if not matches:
+            raise ValueError("No matching standalone batch overload: " + "; ".join(errors))
+        minimum = min(item[0] for item in matches)
+        best = [(sig, vals) for cost, sig, vals in matches if cost == minimum]
+        if len(best) != 1:
+            raise TypeError("Ambiguous Stan overload; use overload(*types)")
+        sig, values = best[0]
         if sig.rng or sig.result.base == "void":
             raise ValueError("batch requires a deterministic non-void Stan function")
-        # Validate each complete argument once, including all integer bounds.
-        # Resolve the signature only once: each batch array has a fixed dtype.
-        for i, (a, t) in enumerate(zip(arrays, sig.arguments, strict=True)):
-            if i not in shared:
-                _argument(a, _Type(t.cpp, t.base, t.arrays + 1))
-        rows = [first_row]
-        for k in range(1, size):
-            rows.append(
-                [first_row[i] if i in shared else np.asarray(a[k]) for i, a in enumerate(arrays)]
-            )
-        return sig, rows
+        columns = [
+            values[i] if i in shared else args[i] if t.base == "tuple" else arrays[i]
+            for i, t in enumerate(sig.arguments)
+        ]
+        return sig, _BatchRows(sig.arguments, columns, shared, size)
 
     def batch(self, *args, method="value", wrt=None, direction=None, broadcast=(), threads=1):
         """Evaluate a deterministic function or its derivatives in one native call.
@@ -515,7 +735,8 @@ class StanFunction:
         ``broadcast`` lists shared positional argument indices. ``method`` is
         value, gradient, jacobian, hessian or hvp. HVP directions have shape
         (N,) (shared) or (B, N). Results add a leading batch axis; all rows
-        must have equal result shapes. Native evaluations are sequential,
+        must have equal result shapes. Tuple arguments use lists of rows, and
+        scalar tuple results stack fieldwise. Native evaluations are sequential,
         with ``threads`` controlling Stan's per-call TBB arena.
         """
         if method not in ("value", "gradient", "jacobian", "hessian", "hvp"):
@@ -529,9 +750,7 @@ class StanFunction:
         threads = _integer(threads, "threads", 1, 2**31 - 1)
         sig, rows = self._batch_rows(args, broadcast)
         if method == "value":
-            return _stack_batch(self._library.evaluate_batch(sig, rows, threads)).astype(
-                sig.result.dtype, copy=False
-            )
+            return _stack_batch(self._library.evaluate_batch(sig, rows, threads), sig.result)
         if self._gradient_compiler is None:
             raise RuntimeError("No standalone derivative compiler is attached to this callable")
         return self._gradient_compiler.batch(sig, rows, wrt, threads, method, direction)
@@ -633,8 +852,8 @@ def compile_functions(
 ):
     """Compile a functions block or full Stan program into CPU-only callables.
 
-    Supports real/int scalars, vectors, row vectors, matrices and homogeneous
-    arrays thereof. Inputs are positional; arrays use NumPy shape conventions.
+    Supports real/int/complex scalars, real and complex vectors and matrices,
+    homogeneous arrays, and heterogeneous tuples. Inputs are positional; arrays use NumPy shape conventions.
     RNG calls require a seed and start a fresh Stan RNG on each call. Unsupported
     overloads are reported in ``StanFunctions.unsupported``. As with StanModel,
     compile only trusted source code.
