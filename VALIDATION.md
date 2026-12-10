@@ -1266,3 +1266,72 @@ CMake/Ninja still build the Python extension.
   remain atomic. Synchronization waits for the longest active trajectory in
   a collection. Full native regression, GCC-optimized Stan, Windows/macOS,
   pinned pybind11 3.1.0, and a live notebook frontend are not validated here.
+
+## Stage 9 - interruption stress tests and NUTS cost measurements (2026-12-10)
+
+Base revision: `c36a6f7` (Wolfe/Pathfinder/NUTS/multichain continuation).
+This stage adds validation and benchmark infrastructure, not a new numerical
+algorithm, native ABI, checkpoint format or mandatory dependency.
+
+Local Linux x86-64, Python 3.13.5, Clang 17 `-O2`, Stan 2.40.0 / Math 5.4.0:
+
+- Full pre-existing native collection: **229 passed, 4 skipped, 2 failed**
+  in 319.30 s. The two failures were `test_optimize` and
+  `test_arviz_native_file`, both caused by missing `h5netcdf` at NetCDF
+  serialization. Three independent CmdStan tests and the live notebook test
+  skipped. No numerical continuation comparison failed.
+- Full non-native collection: **461 passed, 40 skipped** in 91.18 s. Skips
+  include missing h5netcdf/Zarr/ipywidgets, absent explicit Eigen include path,
+  and tests for other inference/ArviZ configurations.
+- New native randomized/structural/benchmark tests: **22 passed** in 41.75 s.
+  Six Hamiltonian configurations cover 384 individual chain transitions
+  (288 warmup); both ADVI families, BFGS/LBFGS and single-path Pathfinder
+  use two reproducible scheduling seeds each. Native state and draw byte
+  identity are verified after actual repeated restoration; event counts and
+  array values agree with independent ordinary execution. The five partial
+  native codecs reject 35 known malformed payloads with rebuilt outer hashes.
+- Two additional randomized journal recovery tests passed in 11.97 s,
+  recovering from 12 pre-publication I/O failures (6 per algorithm), including
+  warmup and posterior draw commits. All retained histories, chain order,
+  evaluation events and final native payloads match ordinary execution.
+- Initial test development exposed a fixture registration error and a
+  Pathfinder seed where neither path found a successful approximation. The
+  final test checks identical unavailable-result behavior as well as successful
+  results. No algorithm behavior was changed to satisfy these tests.
+- Ruff 0.17.6 lint and formatting passed. No out-of-memory events in the
+  native regression and benchmark preparation.
+
+The full CI dependency extras and native Windows/GCC/macOS runs remain needed.
+These are same-build deterministic regression tests, not cross-build bitwise
+reproducibility guarantees, mathematical proofs or exhaustive hostile-input
+fuzzing. Multipath Pathfinder, Newton, initialization and adaptation step-size
+search continuation remain outside this patch.
+
+Real-Stan NUTS benchmark (`benchmarks.substeps`): 8 and 128 parameters,
+correlated Gaussian target, two diagonal-metric chains, 24 warmup and 40
+posterior draws per chain, maximum depth 6, 3 repetitions, 4/16-leapfrog
+blocks, rolling retention of two native states. The 42 variant runs (including
+6 ordinary baselines) matched their respective baseline output and completed
+native-state digests. Posterior median wall times, excluding compilation,
+creation, warmup, result assembly and verification:
+
+| Variant | 8 parameters | 128 parameters |
+| --- | ---: | ---: |
+| Ordinary bulk | 1.86 ms | 66.94 ms |
+| Ordinary one draw per call | 39.57 ms | 491.61 ms |
+| In-memory, 4 leapfrogs | 168.78 ms | 975.06 ms |
+| In-memory, 16 leapfrogs | 71.08 ms | 617.12 ms |
+| Durable transition | 313.12 ms | 2594.54 ms |
+| Durable, 4 leapfrogs | 1586.47 ms | 26907.42 ms |
+| Durable, 16 leapfrogs | 569.46 ms | 8582.66 ms |
+
+Observed maximum partial native payload for one post-warmup two-chain
+trajectory: 7664 versus 1600 completed bytes at dimension 8; 125296 versus
+11200 at dimension 128. Rolling retention with 4-leapfrog blocks produced
+413 and 1045 total generations respectively (including initial state).
+Process RSS sampling interval: 0.01 s, so brief peaks may be missed. These
+measurements are for this small benchmark only; durable commits and Python
+state/result inspection dominate cheap models and repeated metadata is costly.
+The benchmark is selectable in the performance workflow; no timing thresholds
+are imposed on ordinary CI. No native algorithm changed in this validation
+revision, so recompiling existing compatible model binaries is unnecessary.

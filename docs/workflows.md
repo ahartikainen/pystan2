@@ -1650,3 +1650,65 @@ compiled binary. Only full leapfrog/evaluation boundaries are interruptible;
 initialization, adaptation step-size search, a single native model evaluation,
 final output generation, and NUTS merges between leaves are atomic. The
 filesystem and retention contract is unchanged.
+
+### Stage 9: validate interruption schedules and measure their cost
+
+The native randomized suite uses independent, deterministic scheduling seeds.
+It varies the substep budget, restores the executing session repeatedly, and
+mixes partial continuation with the ordinary completion API. Ordinary Stan
+execution is the reference, not another run using the continuation code.
+Compare completed native payloads and draw bytes on the same compiled model,
+check event counts and values, and preserve chain IDs and adaptation state.
+The suite also injects pre-publication I/O failures into synchronized warmup
+and sampling journals with rolling retention, and exercises malformed native
+extensions after deliberately recomputing the enclosing archive checksums.
+
+```bash
+PYSTAN_RUN_NATIVE=1 python -m pytest -v tests/test_checkpoint_randomized.py
+PYSTAN_RUN_NATIVE=1 python -m pytest -v -m native
+python -m pytest -q -m 'not native'
+```
+
+The full CI test extra includes the NetCDF backend and notebook dependencies.
+The same-build equivalence tests run in ordinary native CI; they do not assert
+bitwise equality between different platforms, compilers or floating-point
+configurations. These are regression and structural integrity tests, not a
+proof of correctness or an assurance that checkpoints from untrusted sources
+are safe to execute.
+
+The performance workflow has a separate `substeps` comparison. To run it
+locally with a prepared Stan installation:
+
+```bash
+python -m pip install psutil
+python -m benchmarks.substeps --dimensions 8 128 --warmup 24 --draws 40 --repeats 3 --block-sizes 4 16 --rss-interval 0.01 --output substeps.json
+```
+
+Every repetition uses the same model, initial state, seed and warmup schedule,
+with variant order independently randomized. Variants are:
+
+- `ordinary`: bulk warmup and posterior calls using the original transition.
+- `stepwise`: ordinary transitions called individually; isolates the additional
+  Python/API overhead of one call per completed transition.
+- `substeps`: explicit in-memory leapfrog blocks followed by draw publication.
+- `journal-transition`: rolling retention, one durable commit per completed
+  transition, with no leapfrog continuation.
+- `journal`: rolling retention, partial leapfrog commits plus one draw commit
+  per completed transition.
+
+All variants must match the ordinary path's warmup and posterior array
+identities (shape, dtype and bytes), completed native-state checksum, chain
+IDs, columns and leapfrog counts. Compile/preparation work is outside the
+measured regions. The benchmark separately records creation, warmup,
+posterior, and (where applicable) journal assembly/verification wall time.
+Sampled process RSS is optional; it includes existing allocations and may
+miss short-lived peaks. A separate untimed probe records completed and
+maximum observed partial native payload sizes over one post-warmup
+trajectory. These are raw codec sizes, not an exhaustive bound on working
+memory or compressed archive size. Journal storage includes repeated metadata
+and all committed draws; retention removes old native states only.
+
+`--no-journals` isolates the in-memory variants for larger dimensions. Do not
+interpret a small correlated Gaussian benchmark as a universal performance
+result. Model cost, depth, chain imbalance, parameter dimension, metric,
+filesystem, generated quantities and recording frequency all affect overhead.

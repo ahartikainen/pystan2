@@ -19,7 +19,7 @@ on:
       comparison:
         description: Compare configurations on the same runner
         type: choice
-        options: [all, services, simd, lto, profile, derivatives, jobs, threading, batch, curvature, sampling, checkpoints]
+        options: [all, services, simd, lto, profile, derivatives, jobs, threading, batch, curvature, sampling, checkpoints, substeps]
         default: all
 
 permissions:
@@ -44,7 +44,7 @@ jobs:
               branch = os.environ['GITHUB_REF_NAME'].split('/')
               # benchmark/windows/run-01 runs all; benchmark/windows/simd/run-01 runs one.
               selection = branch[2] if len(branch) >= 4 else 'all'
-          if selection != 'all' and selection not in comparisons + ['curvature', 'sampling', 'checkpoints']:
+          if selection != 'all' and selection not in comparisons + ['curvature', 'sampling', 'checkpoints', 'substeps']:
               raise ValueError(f'Unknown comparison: {selection}')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               output.write('comparisons=' + json.dumps(comparisons if selection == 'all' else [selection]) + '\n')
@@ -89,7 +89,11 @@ jobs:
         run: |
           python -m pip install psutil
           python -m benchmarks.checkpoints --rss-interval 0.02 --output reports/checkpoints.json
-      - if: matrix.comparison != 'sampling' && matrix.comparison != 'checkpoints'
+      - if: matrix.comparison == 'substeps'
+        run: |
+          python -m pip install psutil
+          python -m benchmarks.substeps --rss-interval 0.02 --output reports/substeps.json
+      - if: matrix.comparison != 'sampling' && matrix.comparison != 'checkpoints' && matrix.comparison != 'substeps'
         run: python -m benchmarks.paired --comparison ${{ matrix.comparison }} --output reports/${{ matrix.comparison }}.json
       - if: always()
         uses: actions/upload-artifact@v4
