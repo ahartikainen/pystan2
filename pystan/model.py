@@ -1253,6 +1253,21 @@ class StanModel:
             return bound.log_density_gradient(theta, jacobian=jacobian, propto=propto)
         return bound.log_prob(theta, jacobian=jacobian, propto=propto)
 
+    def sample_rmhmc(self, data=None, *, seed=None, batch_workers=1, **kwargs):
+        """Experimental SoftAbs RMHMC, requiring derivatives='third'.
+
+        Independent chains execute serially; batch_workers controls the
+        bound model's parallel third-order contractions. This does not use
+        Stan's NUTS/HMC services or their checkpoint formats.
+        """
+        check_cancel(kwargs.get("cancel_token"))
+        if getattr(self, "_derivatives", None) != "third":
+            raise ValueError("Recompile with derivatives='third' for RMHMC")
+        seed = _seed(seed)
+        return self.bind(data, seed=seed, batch_workers=batch_workers).sample_rmhmc(
+            seed=seed, **kwargs
+        )
+
     def sample_external(self, sampler, data=None, *, seed=None, **kwargs):
         """Call a third-party sampler adapter with a persistent BoundModel."""
         return sampler(self.bind(data, seed=seed), **kwargs)

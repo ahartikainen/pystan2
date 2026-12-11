@@ -26,6 +26,13 @@ from ._pathfinder_state import PathfinderCollection, PathfinderSession, Pathfind
 from ._progress import HistoryBatch, ProgressEvent
 from ._restarts import InferenceRuns
 from ._result_io import FitArchive, load_fit, open_fit
+from ._rmhmc import (
+    IntegrationError,
+    LeapfrogInfo,
+    RMHMCResult,
+    generalized_leapfrog,
+    sample_rmhmc,
+)
 from ._sampler_collection import SamplerCollection
 from ._sampler_state import SamplerSession, SamplerState
 from ._session import InferenceSession, SessionStatus
@@ -58,6 +65,11 @@ __all__ = [
     "to_arviz",
     "ExternalFunction",
     "SoftAbsMetric",
+    "IntegrationError",
+    "LeapfrogInfo",
+    "RMHMCResult",
+    "generalized_leapfrog",
+    "sample_rmhmc",
     "StanFunction",
     "StanFunctions",
     "compile_functions",

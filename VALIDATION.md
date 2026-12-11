@@ -2146,3 +2146,60 @@ with both compilers. Ruff 0.17.6 lint and formatting passed for the changed
 Python files. The four expanded native corruption cases were collected, not
 executed. Windows compilation/runtime and the complete Stan native suite
 remain to be verified in CI.
+
+## Experimental SoftAbs RMHMC
+
+Implemented a Python generalized implicit leapfrog over the bound native
+third-order backend, with componentwise residual checks, bounded iteration
+counts, momentum resampling, a momentum-flip reverse trajectory check,
+Metropolis energy correction, atomic failed-proposal rejection, seeded
+independent chains, and bounded warmup-only dual averaging. The sampler
+always includes the unconstrained transform Jacobian. `StanModel.sample_rmhmc`
+and `BoundModel.sample_rmhmc` are separate opt-in APIs; the returned
+`RMHMCResult` is not a native Stan fit. It supports constrained and unconstrained
+arrays, optional warmup, sample statistics and xarray/ArviZ export. Chains run
+serially; bound-model batch workers can parallelize third-order contractions.
+The existing SoftAbs force calculation is reused, caching the metric at an
+identical position during momentum iterations.
+
+Final local validation: recovered the December 9 repository snapshot and all
+35 intervening format-patches through the external-comparison venv fix.
+Verified the Stan archive checksums, compiled the pybind11 3.1.0 bridge and
+Stan 2.40.0 / Math 5.4.0 with Linux Clang 17 (`-O1`, fast-build).
+
+- Final focused suite: **27 passed, no skips** (24 new Python/analytical tests,
+  two new real-Stan RMHMC tests and the prior real-Stan SoftAbs force test).
+  Includes fixed-point equations, reduction to explicit leapfrog for constant
+  metrics, local cubic energy-error scaling, signed time reversal,
+  momentum-flip involution, finite-difference determinant and symplectic-form
+  checks, seeded Gaussian and quadrature-referenced non-Gaussian sampling,
+  failed and loose solves, domain rejection, cancellation, step-size freezing,
+  result export, zero-size parameters and parallel contraction equivalence.
+- Related documentation, public interface and non-native SoftAbs regressions:
+  **12 passed, 8 deselected**. Ruff 0.17.6 lint/format (176 files) passed.
+- Separate real-Stan smoke run on the proper target `x` proportional to
+  `exp(-x^2/2 - 0.1*x^4)`, independent `s ~ exponential(1)`: two chains,
+  75 warmup and 300 saved draws per chain, seed 42, initial step 0.15,
+  upper step bound 0.4, uniformly selected 3--7 steps, alpha 1. Both final steps
+  were 0.4; zero divergences in warmup or sampling. Mean acceptance probability
+  0.98515 and realized acceptance 0.98833. Observed x mean 0.01593 (reference 0),
+  variance 0.55491 (quadrature 0.61553), s mean 0.96752 (reference 1), variance
+  0.78300 (reference 1). The smoke measurements are descriptive, not convergence
+  or calibration guarantees. The native phase-space map was also checked at
+  two states and three step sizes against a central-difference Jacobian.
+
+Reproduce the focused test suite with a prepared Stan toolchain:
+
+```sh
+PYSTAN_RUN_NATIVE=1 python -m pytest -v tests/test_rmhmc.py tests/test_bound_third.py::test_bound_softabs_hamiltonian
+```
+
+The manual Bound density and SoftAbs validation workflow includes the new test
+file. Hosted Windows/macOS and GCC execution of this revision, full inference
+regressions and clean-wheel installation have not yet been rerun. No claim of
+formal proof or exact finite-precision detailed balance: the exact implicit
+map has the desired geometric properties, but numerical solve/reverse checks
+are tolerance-dependent and finite-difference geometry tests are local.
+No automatic initial step search, metric adaptation, dynamic trajectory
+construction, generated quantities, existing native checkpoint integration,
+or high-dimensional scaling validation is included.

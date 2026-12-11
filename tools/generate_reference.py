@@ -16,6 +16,7 @@ MODULES = {
     ),
     "pystan._result": ("Result",),
     "pystan._density": ("BoundModel",),
+    "pystan._rmhmc": ("RMHMCResult", "LeapfrogInfo", "generalized_leapfrog", "sample_rmhmc"),
     "pystan._session": ("InferenceSession", "SessionStatus"),
     "pystan._notebook": ("NotebookInference",),
     "pystan._checkpoint_run": ("CheckpointRun", "RunStatus"),

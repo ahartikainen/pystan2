@@ -899,11 +899,114 @@ The last two methods require a third-order build. The Hamiltonian is
 factorization evaluates the metric-related force with at most D contracted
 third derivatives, without constructing a rank-three tensor. This still uses
 O(D^2) dense storage, dense eigendecompositions and D directional evaluations;
-it is not a scalable sparse metric or a complete RMHMC integrator/sampler.
+it is not a scalable sparse metric. The Hamiltonian evaluator is also used by
+the experimental sampler described below.
 The returned gradients include the log-determinant contribution. Numerical
 checks cannot guarantee positive-definiteness in arbitrary finite-precision
 reconstructions of an extremely ill-conditioned matrix. The spectral form is
 used for solves and log determinants.
+
+### Experimental SoftAbs RMHMC sampling
+
+The opt-in sampler uses the third-order native density backend with a Python
+implementation of the generalized implicit leapfrog. It is not a Stan service
+and does not replace NUTS or static HMC. Compile with `derivatives="third"`.
+The target is always the unconstrained Stan log density with its transform
+Jacobian, up to additive constants. Use deterministic models and external
+functions only.
+
+```python
+import numpy as np
+import pystan
+
+model = pystan.StanModel(
+    model_code="parameters { real x; } model { target += -0.5*square(x) - 0.1*square(square(x)); }",
+    derivatives="third",
+    services="lazy",
+)
+fit = model.sample_rmhmc(
+    chains=4,
+    iter_warmup=200,
+    iter_sampling=400,
+    initial_position=np.array([0.0]),
+    step_size=0.1,
+    n_steps=(3, 7),
+    alpha=1.0,
+    seed=42,
+    batch_workers=1,
+    save_warmup=True,
+)
+print(fit["x"].shape)  # (4, 400), chain then draw
+print(fit.sample_stats["diverging"].sum())
+print(fit.final_step_size)
+tree = fit.to_datatree()
+```
+
+`bound.sample_rmhmc(...)` reuses a bound model. `pystan.sample_rmhmc(bound, ...)`
+is the corresponding standalone function. Initial positions are unconstrained
+vectors of shape `(D,)` (shared across chains) or `(chains,D)`; the default is
+zero, not random initialization. Use `bound.unconstrain_params(mapping)` for
+constrained starts. Invalid starting positions fail explicitly. Chains run
+serially with independent seeded NumPy RNG streams. `batch_workers` on the
+model binding controls native parallel third-product calculations within a
+chain. Repeating a seed with the same model, configuration and compatible
+numerical environment is deterministic; cross-platform bitwise equality is
+not promised.
+
+Each transition samples momentum from `N(0,G(q))`, chooses a state-independent
+step count (a positive integer or a uniformly sampled inclusive range),
+solves the generalized leapfrog equations, flips momentum, and applies the
+Metropolis energy correction. The two implicit fixed-point solves check
+componentwise residuals against `solver_atol + solver_rtol * max(1, abs(a),
+abs(b))` (defaults 1e-10 each); `max_iterations` defaults to 50. The reverse
+trajectory must recover both the original position and flipped momentum within
+`reverse_atol` and `reverse_rtol` (defaults 1e-8 each, same scaling). Failed
+solves, nonfinite evaluations, absolute energy errors larger than
+`max_energy_error` (1000), and failed reversal checks reject the entire
+transition; there are no smaller-step retries. Reversal checking roughly doubles
+integration work. The exact implicit map is symmetric and symplectic, but
+finite-tolerance solves and a reverse check do not prove exact reversibility,
+volume preservation, or stationarity in floating point. This sampler is
+experimental; validate its results against other methods before relying on them.
+
+Warmup uses bounded dual averaging of the log step size independently for each
+chain (`target_accept=0.8`, `min_step_size=1e-5`, `max_step_size=1.0`). The averaged
+step is frozen after warmup. Set `adapt_step_size=False` to keep the specified
+step throughout. `alpha` and the step-count range are not adapted. There is no
+automatic reasonable-step search, NUTS tree building, metric adaptation,
+checkpoint/continuation, or native Stan service integration in this revision.
+A `CancellationToken` is checked between solves and updates, not inside a long
+native evaluation. Dense SoftAbs costs O(D^2) storage and eigendecompositions;
+this is primarily suitable for small parameter dimensions.
+
+The `RMHMCResult` exposes unconstrained draws `(chain,draw,D)`, constrained
+parameter arrays `(chain,draw,...)`, optional warmup arrays, final step sizes,
+initial positions and the numerical settings. `constrain=False` avoids
+materializing the constrained posterior. Only parameters are transformed;
+transformed parameters and generated quantities are not produced. The result
+is not a `StanFit`. `to_datatree()`, `to_xarray(group=...)`, and `to_arviz()`
+provide labeled analysis output, including an `rmhmc_tuning` group. Use
+`to_datatree().to_netcdf(...)` for xarray storage if a suitable backend is
+installed, not the existing versioned `StanFit` archive API.
+
+Diagnostics, one element per chain and iteration:
+
+| Field | Meaning |
+| --- | --- |
+| `lp`, `energy` | Retained state's log density and phase-space Hamiltonian (energy may be NaN on a failed momentum/energy calculation) |
+| `acceptance_rate`, `accepted` | Metropolis acceptance probability and realized acceptance; failed numerical proposals get probability zero |
+| `energy_error` | Proposed minus initial Hamiltonian, NaN if unavailable |
+| `diverging`, `failure`, `failure_message` | Numerical failure flag, category and bounded message; ordinary Metropolis rejection is not a divergence |
+| `step_size`, `n_steps` | Step size and intended forward step count |
+| `implicit_iterations` | Total attempted fixed-point updates, including reverse checks and failed solves |
+| `reverse_error` | Maximum scaled phase-space recovery error (must be <= 1 on a successful reversal; NaN if unavailable) |
+
+For integrator development independent of Stan, call
+`pystan.generalized_leapfrog(hamiltonian, q, p, step_size)`, where the callable
+returns `(H, dH_dq, dH_dp)`. It accepts a signed nonzero step, optional velocity
+callable, and solver tolerances; it returns `(q_next, p_next, LeapfrogInfo)` or
+raises `IntegrationError`. It does not perform sampling or the reverse check
+by itself.
 
 ### Bound-density benchmark and platform validation
 

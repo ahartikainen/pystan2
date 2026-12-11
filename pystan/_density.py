@@ -313,6 +313,14 @@ class BoundModel:
         lp, grad, metric = self.softabs_metric(theta, alpha=alpha, propto=propto, jacobian=jacobian)
         velocity = metric.solve(momentum)
         energy = -lp + 0.5 * (metric.logdet + momentum @ velocity)
+        force_gradient = self._softabs_force(
+            theta, grad, metric, velocity, propto=propto, jacobian=jacobian
+        )
+        return float(energy), force_gradient, velocity
+
+    def _softabs_force(self, theta, grad, metric, velocity, *, propto=True, jacobian=True):
+        # Shared with the integrator: repeated momentum iterates at the same
+        # position can reuse the Hessian/eigendecomposition.
         # Factor the symmetric spectral contraction weight to reduce D^2
         # pairwise third products to at most D rank-one third products.
         z = metric.eigenvectors.T @ velocity
@@ -328,8 +336,13 @@ class BoundModel:
             theta, directions, propto=propto, jacobian=jacobian
         )
         # The metric is a spectral function of -H(log_density), hence minus.
-        force_gradient = -grad - weights[keep] @ products
-        return float(energy), force_gradient, velocity
+        return -grad - weights[keep] @ products
+
+    def sample_rmhmc(self, **kwargs):
+        """Experimental fixed-length SoftAbs RMHMC (see :func:`pystan.sample_rmhmc`)."""
+        from ._rmhmc import sample_rmhmc
+
+        return sample_rmhmc(self, **kwargs)
 
     def _curvature(self, theta, columns, rows, diagonal, propto, jacobian, method_id):
         def run(native, chunk):

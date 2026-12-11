@@ -82,7 +82,7 @@ jobs:
       - run: python -m ruff check .
       - run: python -m ruff format --check .
       - run: python -c "import pystan; pystan.install_stan(prepare=False)"
-      - run: python -m pytest -v tests/test_bound_third.py tests/test_bridge.py tests/test_bound_density_benchmark.py --junitxml=reports/bound-tests.xml
+      - run: python -m pytest -v tests/test_bound_third.py tests/test_rmhmc.py tests/test_bridge.py tests/test_bound_density_benchmark.py --junitxml=reports/bound-tests.xml
       - run: python -m benchmarks.bound_density --profile smoke --repeats 3 --output reports/bound-density.json
       - if: always()
         uses: actions/upload-artifact@v7

@@ -30,6 +30,7 @@ def inference_tree(
     import xarray as xr
 
     from ._result import Result
+    from ._rmhmc import RMHMCResult
     from .fit import StanFit
 
     if posterior is None and prior is None:
@@ -52,7 +53,7 @@ def inference_tree(
         tree = xr.DataTree()
     else:
         posterior = _unwrap(posterior)
-        if not isinstance(posterior, Result):
+        if not isinstance(posterior, (Result, RMHMCResult)):
             raise TypeError("Supply an individual inference result, not a collection")
         if getattr(posterior, "is_raw_proposals", False):
             raise ValueError(
