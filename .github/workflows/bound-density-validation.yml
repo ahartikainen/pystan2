@@ -1,0 +1,129 @@
+name: Bound density and SoftAbs validation
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Native platform group (macOS runners may be queued separately)
+        type: choice
+        options: [linux, windows, macos, all]
+        default: linux
+      external_comparison:
+        description: Run separate Linux CmdStan and upstream PyStan3 API comparison
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - id: select
+        shell: bash
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          python - <<'PY'
+          import os, json
+          configs = [
+              dict(group='linux', runner='ubuntu-latest', python='3.12', compiler='g++', profile=''),
+              dict(group='linux', runner='ubuntu-latest', python='3.14', compiler='clang++', profile=''),
+              dict(group='windows', runner='windows-2022', python='3.14', compiler='', profile='official-clang-cl'),
+              dict(group='windows', runner='windows-2022', python='3.13', compiler='', profile='official-msvc'),
+              dict(group='macos', runner='macos-15-intel', python='3.13', compiler='clang++', profile=''),
+              dict(group='macos', runner='macos-latest', python='3.13', compiler='clang++', profile=''),
+          ]
+          selected = [c for c in configs if os.environ['TARGET'] in ('all', c['group'])]
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+              f.write('matrix=' + json.dumps({'include': selected}) + '\n')
+          PY
+
+  native:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env:
+      PYSTAN_OPT_LEVEL: '1'
+      PYSTAN_BUILD_JOBS: '1'
+      PYSTAN_RUN_NATIVE: '1'
+      PYTHONUTF8: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      VECLIB_MAXIMUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          echo 'PYSTAN_CXX=${{ matrix.compiler }}' >> "$GITHUB_ENV"
+          echo "PYSTAN_STAN_HOME=$RUNNER_TEMP/stan-2.40.0-math-5.4.0" >> "$GITHUB_ENV"
+          ${{ matrix.compiler }} --version
+          python -c "import sys,platform; print(sys.version,platform.machine())"
+          python -m pip install -e '.[test]'
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-Content -Path $env:GITHUB_ENV -Value 'PYSTAN_STAN_HOME=C:\stan ci\bound-density'
+          Add-Content -Path $env:GITHUB_ENV -Value 'PYSTAN_WINDOWS_PROFILE=${{ matrix.profile }}'
+          $env:PYSTAN_WINDOWS_PROFILE='${{ matrix.profile }}'
+          python -m pip install ninja
+          python pystan/_toolchain.py -- python -m pip install -e '.[test]'
+      - run: python -m ruff check .
+      - run: python -m ruff format --check .
+      - run: python -c "import pystan; pystan.install_stan(prepare=False)"
+      - run: python -m pytest -v tests/test_bound_third.py tests/test_bridge.py --junitxml=reports/bound-tests.xml
+      - run: python -m benchmarks.bound_density --profile smoke --repeats 3 --output reports/bound-density.json
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bound-${{ matrix.runner }}-${{ matrix.python }}-${{ matrix.profile }}
+          path: reports/
+          if-no-files-found: warn
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bound-build-logs-${{ matrix.runner }}-${{ matrix.python }}-${{ matrix.profile }}
+          path: ${{ env.PYSTAN_STAN_HOME }}/pystan-poc/**/*.log
+          if-no-files-found: ignore
+
+  external-comparison:
+    if: inputs.external_comparison
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      PYSTAN_CXX: clang++
+      PYSTAN_OPT_LEVEL: '1'
+      PYSTAN_BUILD_JOBS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - shell: bash
+        run: |
+          echo "PYSTAN_STAN_HOME=$RUNNER_TEMP/pystan-native" >> "$GITHUB_ENV"
+          python -m pip install -e . cmdstanpy==1.3.0
+          python -m venv "$RUNNER_TEMP/pystan3-env"
+          "$RUNNER_TEMP/pystan3-env/bin/python" -m pip install 'pystan==3.10.0' 'httpstan==4.13.0'
+          python -c "import cmdstanpy; assert cmdstanpy.install_cmdstan(version='2.40.0', cores=2)"
+      - shell: bash
+        run: |
+          python -c "import pystan; pystan.install_stan(prepare=False)"
+          python -m benchmarks.bound_density --workspace "$RUNNER_TEMP/bound-comparison" --cmdstan-home "$(python -c 'import cmdstanpy; print(cmdstanpy.cmdstan_path())')" --pystan3-python "$RUNNER_TEMP/pystan3-env/bin/python" --output reports/bound-comparison.json
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bound-external-comparison
+          path: reports/
+          if-no-files-found: warn

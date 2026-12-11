@@ -110,6 +110,10 @@ PS_EXPORT int ps_evaluate(void*, const double*, size_t, int, int, double*, doubl
 PS_EXPORT int ps_derivative_order() noexcept;
 PS_EXPORT int ps_hvp(void*, const double*, const double*, size_t, int, int,
                      int, double*, double*, char*, size_t) noexcept;
+// Optional ABI-22 extension: contracted third derivative of a concrete model.
+// Outputs are log density, gradient and D^3 log_density[u,v,.].
+PS_EXPORT int ps_third_product(void*, const double*, const double*, const double*, size_t,
+                               int, int, double*, double*, double*, char*, size_t) noexcept;
 PS_EXPORT int ps_unconstrain(void*, const char*, double*, size_t, char*, size_t) noexcept;
 PS_EXPORT int ps_unconstrain_array(void*, const double*, size_t, double*, size_t,
                                    char*, size_t) noexcept;

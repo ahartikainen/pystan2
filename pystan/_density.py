@@ -167,6 +167,170 @@ class BoundModel:
             return result[0]
         return np.concatenate([r[0] for r in result]), np.concatenate([r[1] for r in result])
 
+    def log_density_hessian_batch(self, theta, *, propto=True, jacobian=True, method="auto"):
+        """Return (B,), (B,D), (B,D,D) for unconstrained positions (B,D).
+
+        Each worker evaluates independent positions in one native call. Unlike
+        the single-position exact Hessian, this parallelizes over positions,
+        not Hessian columns. Dense output requires O(B D^2) memory.
+        """
+        method_id = self._method(method)
+        theta = self._batch_array(theta)
+        return self._combine(
+            self._parallel_chunks(
+                theta, lambda native, rows: native.hessian_batch(rows, propto, jacobian, method_id)
+            )
+        )
+
+    def _batch_array(self, value, *, shared=False):
+        value = np.asarray(value, dtype=np.float64, order="C")
+        if shared and value.shape == (self.num_params,):
+            return value
+        if value.ndim != 2 or value.shape[1] != self.num_params:
+            raise ValueError("Expected a (points, unconstrained parameters) array")
+        return value
+
+    @staticmethod
+    def _combine(result):
+        if len(result) == 1:
+            return result[0]
+        return tuple(np.concatenate(parts, axis=0) for parts in zip(*result, strict=True))
+
+    def _product_batch(self, theta, direction, second_direction, propto, jacobian, third, method):
+        arrays = [self._batch_array(a, shared=True) for a in (theta, direction)]
+        if third:
+            arrays.append(self._batch_array(second_direction, shared=True))
+        counts = {len(a) for a in arrays if a.ndim == 2}
+        if not counts:
+            raise ValueError("At least one argument must be a matrix of rows")
+        if len(counts) != 1:
+            raise ValueError("Batch row counts differ")
+        size = counts.pop()
+        if not third:
+            arrays.append(np.empty(0, dtype=np.float64))  # ignored by the native HVP path
+        workers = max(1, min(self.batch_workers, size))
+
+        # Shared arrays are passed by reference rather than copied to a (B,D) buffer.
+        def run(native, start, stop):
+            args = [a[start:stop] if a.ndim == 2 else a for a in arrays]
+            return native.product_batch(*args, propto, jacobian, third, method)
+
+        if workers == 1:
+            return run(self._native, 0, size)
+        bounds = [size * i // workers for i in range(workers + 1)]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            result = list(pool.map(run, self._contexts[:workers], bounds[:-1], bounds[1:]))
+        return self._combine(result)
+
+    def hessian_vector_product_batch(
+        self, theta, direction, *, propto=True, jacobian=True, method="auto"
+    ):
+        """Return densities (B,) and HVPs (B,D) at shared or varying positions.
+
+        Both arguments may be (D,) or (B,D), with at least one matrix.
+        One-dimensional arguments are broadcast over rows without tiling.
+        """
+        return self._product_batch(
+            theta, direction, None, propto, jacobian, False, self._method(method)
+        )
+
+    def _require_third(self):
+        if self.derivative_order < 3:
+            raise ValueError("Recompile with derivatives='third' for third-order autodiff")
+
+    def third_product(self, theta, direction, second_direction=None, *, propto=True, jacobian=True):
+        """Return (log density, gradient, D^3 log_density[u,v,.]) in unconstrained coordinates.
+
+        Directions are fixed, not differentiated. If v is omitted, use u twice.
+        Requires derivatives='third'; never falls back to finite differences.
+        """
+        self._require_third()
+        if second_direction is None:
+            second_direction = direction
+        return self._native.third_product(theta, direction, second_direction, propto, jacobian)
+
+    def third_product_batch(
+        self, theta, direction, second_direction=None, *, propto=True, jacobian=True
+    ):
+        """Return (B,), (B,D), (B,D) using shared or varying positions and directions."""
+        self._require_third()
+        if second_direction is None:
+            second_direction = direction
+        return self._product_batch(theta, direction, second_direction, propto, jacobian, True, 0)
+
+    def hessian_directional_columns(self, theta, direction, indices, *, propto=True, jacobian=True):
+        """Selected columns of D_direction Hessian(log_density), shape (D,K)."""
+        self._require_third()
+        theta, direction = self._theta(theta), self._theta(direction)
+        if not np.isfinite(theta).all() or not np.isfinite(direction).all():
+            raise ValueError("Third-product inputs must be finite")
+        indices = self._indices(indices)
+        result = self._parallel_chunks(
+            indices,
+            lambda native, chunk: native.third_columns(theta, direction, chunk, propto, jacobian),
+        )
+        return result[0] if len(result) == 1 else np.concatenate(result, axis=-1)
+
+    def hessian_directional_derivative(self, theta, direction, *, propto=True, jacobian=True):
+        """Directional derivative of the unconstrained Hessian, shape (D,D)."""
+        result = self.hessian_directional_columns(
+            theta, direction, range(self.num_params), propto=propto, jacobian=jacobian
+        )
+        # Analytical symmetry; remove only floating-point roundoff asymmetry.
+        return 0.5 * result + 0.5 * result.T
+
+    def softabs_metric(self, theta, *, alpha=1.0, propto=True, jacobian=True):
+        """Return (log density, gradient, SoftAbsMetric) using the potential Hessian -H."""
+        from ._softabs import SoftAbsMetric, _alpha
+
+        alpha = _alpha(alpha)
+        lp, grad, hess = self.log_density_hessian(
+            theta, propto=propto, jacobian=jacobian, method="autodiff"
+        )
+        return lp, grad, SoftAbsMetric.from_hessian(-hess, alpha=alpha)
+
+    def softabs_metric_directional(
+        self, theta, direction, *, alpha=1.0, propto=True, jacobian=True
+    ):
+        """Return (log density, gradient, metric, D_direction metric) using third-order AD."""
+        self._require_third()
+        lp, grad, metric = self.softabs_metric(theta, alpha=alpha, propto=propto, jacobian=jacobian)
+        dh = self.hessian_directional_derivative(theta, direction, propto=propto, jacobian=jacobian)
+        return lp, grad, metric, metric.directional(-dh)
+
+    def softabs_hamiltonian(self, theta, momentum, *, alpha=1.0, propto=True, jacobian=True):
+        """Return (Hamiltonian, dH/dtheta, dH/dmomentum) for the SoftAbs metric.
+
+        H = -log_density + 0.5*(logdet(G) + p.T @ inv(G) @ p).
+        Omits the constant D/2 log(2*pi). Momentum is held fixed in dH/dtheta.
+        Uses at most D contracted third derivatives, no rank-three tensor.
+        This is a Hamiltonian evaluator, not an RMHMC integrator or sampler.
+        """
+        self._require_third()
+        momentum = self._theta(momentum)
+        if not np.isfinite(momentum).all():
+            raise ValueError("Momentum must be finite")
+        lp, grad, metric = self.softabs_metric(theta, alpha=alpha, propto=propto, jacobian=jacobian)
+        velocity = metric.solve(momentum)
+        energy = -lp + 0.5 * (metric.logdet + momentum @ velocity)
+        # Factor the symmetric spectral contraction weight to reduce D^2
+        # pairwise third products to at most D rank-one third products.
+        z = metric.eigenvectors.T @ velocity
+        weight = (
+            0.5
+            * metric.divided_differences
+            * (np.diag(1 / metric.metric_eigenvalues) - np.outer(z, z))
+        )
+        weights, basis = np.linalg.eigh(weight)
+        keep = weights != 0
+        directions = (metric.eigenvectors @ basis[:, keep]).T
+        _, _, products = self.third_product_batch(
+            theta, directions, propto=propto, jacobian=jacobian
+        )
+        # The metric is a spectral function of -H(log_density), hence minus.
+        force_gradient = -grad - weights[keep] @ products
+        return float(energy), force_gradient, velocity
+
     def _curvature(self, theta, columns, rows, diagonal, propto, jacobian, method_id):
         def run(native, chunk):
             return native.hvp_columns(theta, chunk, rows, diagonal, propto, jacobian, method_id)

@@ -28,6 +28,12 @@
 // stanc3 emits this factory in a separate translation unit.
 stan::model::model_base& new_model(stan::io::var_context&, unsigned int, std::ostream*);
 
+#ifdef PS_MODEL_THIRD
+// Implemented in the generated model translation unit, not in model_base.
+void ps_model_third(stan::model::model_base&, const Eigen::VectorXd&, const Eigen::VectorXd&,
+                    const Eigen::VectorXd&, bool, bool, double&, double*, double*);
+#endif
+
 namespace {
 using Model = stan::model::model_base;
 using Names = std::vector<std::string>;
@@ -522,7 +528,9 @@ extern "C" int ps_evaluate(void* ptr, const double* x, size_t n, int propto, int
   return -1;
 }
 extern "C" int ps_derivative_order() noexcept {
-#ifdef STAN_MODEL_FVAR_VAR
+#if defined(PS_MODEL_THIRD)
+  return 3;
+#elif defined(STAN_MODEL_FVAR_VAR)
   return 2;
 #else
   return 1;
@@ -568,6 +576,35 @@ extern "C" int ps_hvp(void* ptr, const double* x, const double* v, size_t n,
     });
   } catch (const std::exception& e) { message(err, cap, e.what()); }
   catch (...) { message(err, cap, "Unknown HVP error"); }
+  return -1;
+}
+extern "C" int ps_third_product(void* ptr, const double* x, const double* u,
+                                  const double* v, size_t n, int propto, int jacobian,
+                                  double* lp, double* grad, double* product,
+                                  char* err, size_t cap) noexcept {
+  try {
+    if (ps_derivative_order() < 3)
+      throw std::invalid_argument("Recompile with derivatives=third for third-order autodiff");
+#ifdef PS_MODEL_THIRD
+    return serial_model_call([&]() {
+      stan::math::ChainableStack stack;
+      auto& m = *static_cast<State*>(ptr)->model;
+      if (n != m.num_params_r() || !lp || (n && (!x || !u || !v || !grad || !product)))
+        throw std::invalid_argument("Invalid third-product buffers");
+      Eigen::VectorXd theta = Eigen::Map<const Eigen::VectorXd>(x, n);
+      Eigen::VectorXd a = Eigen::Map<const Eigen::VectorXd>(u, n);
+      Eigen::VectorXd b = Eigen::Map<const Eigen::VectorXd>(v, n);
+      if (!theta.allFinite() || !a.allFinite() || !b.allFinite())
+        throw std::invalid_argument("Third-product inputs must be finite");
+      if (n == 0) *lp = density(m, theta, propto, jacobian);
+      else ps_model_third(m, theta, a, b, propto, jacobian, *lp, grad, product);
+      return 0;
+    });
+#else
+    return -1;
+#endif
+  } catch (const std::exception& e) { message(err, cap, e.what()); }
+  catch (...) { message(err, cap, "Unknown third-product error"); }
   return -1;
 }
 extern "C" int ps_unconstrain(void* ptr, const char* json, double* out, size_t n,

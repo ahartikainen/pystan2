@@ -82,6 +82,7 @@ def test_translation_cache_and_load(tmp_path, monkeypatch):
     assert restored._services == "lazy"
     assert restored._lto is True
     assert len(calls) == 1
+    assert "--name=pystan_model" in calls[0]
     assert model.build_info["translation"]["translation_cache_hit"] is False
     assert restored.build_info["translation"]["translation_cache_hit"] is True
     # A different installation has no translation cache, but still has all sources.

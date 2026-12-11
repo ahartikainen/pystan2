@@ -138,7 +138,7 @@ def write_bundle(
     """Write atomically; no native executables, user data or absolute paths."""
     path = Path(path).expanduser()
     metadata = _metadata(files, header, options, name)
-    if derivatives not in {"first", "second"}:
+    if derivatives not in {"first", "second", "third"}:
         raise ValueError("Invalid derivative build mode")
     metadata["derivatives"] = derivatives
     metadata["external_names"] = list(external_names)
@@ -224,7 +224,7 @@ def read_bundle(path):
         options = metadata["stanc_options"]
         if not isinstance(options, list) or not all(isinstance(s, str) for s in options):
             raise ValueError("Invalid model bundle compiler options")
-        if metadata.get("derivatives", "first") not in {"first", "second"}:
+        if metadata.get("derivatives", "first") not in {"first", "second", "third"}:
             raise ValueError("Invalid derivative build mode")
         names = metadata.get("external_names", [])
         if (

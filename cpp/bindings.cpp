@@ -147,6 +147,7 @@ class BoundModel {
   decltype(&ps_evaluate) evaluate_;
   decltype(&ps_log_prob) log_prob_;
   decltype(&ps_hvp) hvp_;
+  decltype(&ps_third_product) third_;
   decltype(&ps_unconstrain) unconstrain_;
   decltype(&ps_unconstrain_array) unconstrain_array_;
   decltype(&ps_constrain) constrain_;
@@ -173,10 +174,10 @@ class BoundModel {
   const int derivative_order;
   BoundModel(Model m, decltype(&ps_metadata) meta, decltype(&ps_num_params) count,
              decltype(&ps_num_constrained) nc, decltype(&ps_evaluate) ev, decltype(&ps_log_prob) lp,
-             decltype(&ps_hvp) hv, int order,
+             decltype(&ps_hvp) hv, decltype(&ps_third_product) third, int order,
              decltype(&ps_unconstrain) unc, decltype(&ps_unconstrain_array) unca,
              decltype(&ps_constrain) con)
-      : model_(std::move(m)), evaluate_(ev), log_prob_(lp), hvp_(hv), unconstrain_(unc), unconstrain_array_(unca),
+      : model_(std::move(m)), evaluate_(ev), log_prob_(lp), hvp_(hv), third_(third), unconstrain_(unc), unconstrain_array_(unca),
         constrain_(con), num_constrained_(nc), metadata(meta(model_.get())),
         num_params(count(model_.get())), derivative_order(order) {}
   size_t num_constrained(bool tp, bool gq) const {
@@ -214,9 +215,9 @@ class BoundModel {
     const auto* xp = x.data(); auto* values = lp.mutable_data(); auto* gp = grad.mutable_data();
     call([&](char* error, size_t cap) {
       for (py::ssize_t i = 0; i < rows; ++i) {
-        int code = gradient ? evaluate_(model_.get(), xp+i*num_params, num_params,
-                          propto, jacobian, values+i, gp+i*num_params, nullptr, 0, error, cap)
-                            : log_prob_(model_.get(), xp+i*num_params, num_params,
+        int code = gradient ? evaluate_(model_.get(), num_params ? xp+i*num_params : xp, num_params,
+                          propto, jacobian, values+i, num_params ? gp+i*num_params : gp, nullptr, 0, error, cap)
+                            : log_prob_(model_.get(), num_params ? xp+i*num_params : xp, num_params,
                           propto, jacobian, values+i, error, cap);
         if (code) return code;
       }
@@ -249,6 +250,122 @@ class BoundModel {
       return hvp_(model_.get(), xp, vp, num_params, propto, jacobian, method, &lp, out, error, cap);
     });
     return py::make_tuple(lp, product);
+  }
+  void check_third() const {
+    if (!third_ || derivative_order < 3)
+      throw py::value_error("Recompile with derivatives='third' for third-order autodiff");
+  }
+  py::tuple third_product(const Vector& x, const Vector& u, const Vector& v,
+                         bool propto, bool jacobian) {
+    check_third(); check(x, num_params); check(u, num_params); check(v, num_params);
+    py::array_t<double> gradient(num_params), product(num_params);
+    double lp;
+    auto* gp = gradient.mutable_data(); auto* tp = product.mutable_data();
+    const auto* xp = x.data(); const auto* up = u.data(); const auto* vp = v.data();
+    call([&](char* error, size_t cap) {
+      return third_(model_.get(), xp, up, vp, num_params, propto, jacobian,
+                    &lp, gp, tp, error, cap);
+    });
+    return py::make_tuple(lp, gradient, product);
+  }
+  // Hessians at multiple positions. Allocate the final NumPy buffers once;
+  // no Python calls or per-row GIL/lock transitions inside the loop.
+  py::tuple hessian_batch(const Vector& x, bool propto, bool jacobian, int method) {
+    if (x.ndim() != 2 || static_cast<size_t>(x.shape(1)) != num_params)
+      throw py::value_error("Expected a (points, unconstrained parameters) array");
+    const auto rows = x.shape(0), n = static_cast<py::ssize_t>(num_params);
+    py::array_t<double> values(rows);
+    py::array_t<double> gradients(py::array::ShapeContainer{rows, n});
+    py::array_t<double> hessians(py::array::ShapeContainer{rows, n, n});
+    const auto* xp = x.data(); auto* lp = values.mutable_data();
+    auto* gp = gradients.mutable_data(); auto* hp = hessians.mutable_data();
+    call([&](char* error, size_t cap) {
+      for (py::ssize_t i = 0; i < rows; ++i) {
+        const auto offset = static_cast<size_t>(i) * num_params;
+        int code = evaluate_(model_.get(), num_params ? xp+offset : xp, num_params,
+                             propto, jacobian, lp+i, num_params ? gp+offset : gp,
+                             num_params ? hp+offset*num_params : nullptr, method, error, cap);
+        if (code) return code;
+      }
+      return 0;
+    });
+    return py::make_tuple(values, gradients, hessians);
+  }
+  // Positions and directions can each be a shared vector or a matrix with
+  // one row per evaluation. Shared buffers need not be materialized B times.
+  py::tuple product_batch(const Vector& x, const Vector& u, const Vector& v,
+                         bool propto, bool jacobian, bool third, int method) {
+    if (third) check_third();
+    py::ssize_t rows = -1;
+    auto shape = [&](const Vector& a) {
+      if (a.ndim() == 1) { check(a, num_params); return; }
+      if (a.ndim() != 2 || static_cast<size_t>(a.shape(1)) != num_params)
+        throw py::value_error("Expected a shared parameter vector or a matrix of rows");
+      if (rows != -1 && rows != a.shape(0)) throw py::value_error("Batch row counts differ");
+      rows = a.shape(0);
+    };
+    shape(x); shape(u); if (third) shape(v);
+    if (rows < 0) throw py::value_error("At least one argument must be a matrix of rows");
+    const auto n = static_cast<py::ssize_t>(num_params);
+    py::array_t<double> values(rows);
+    py::array_t<double> gradients(py::array::ShapeContainer{third ? rows : 0, n});
+    py::array_t<double> products(py::array::ShapeContainer{rows, n});
+    auto* lp = values.mutable_data(); auto* gp = gradients.mutable_data();
+    auto* pp = products.mutable_data();
+    const auto* xp = x.data(); const auto* up = u.data(); const auto* vp = v.data();
+    const bool bx = x.ndim() == 2, bu = u.ndim() == 2, bv = third && v.ndim() == 2;
+    call([&](char* error, size_t cap) {
+      for (py::ssize_t i = 0; i < rows; ++i) {
+        const auto offset = static_cast<size_t>(i) * num_params;
+        const auto* xr = bx && num_params ? xp+offset : xp;
+        const auto* ur = bu && num_params ? up+offset : up;
+        auto* pr = num_params ? pp+offset : pp;
+        int code;
+        if (third) {
+          const auto* vr = bv && num_params ? vp+offset : vp;
+          code = third_(model_.get(), xr, ur, vr, num_params, propto, jacobian,
+                        lp+i, num_params ? gp+offset : gp, pr, error, cap);
+        } else {
+          code = hvp_(model_.get(), xr, ur, num_params, propto, jacobian,
+                      method, lp+i, pr, error, cap);
+        }
+        if (code) return code;
+      }
+      return 0;
+    });
+    if (third) return py::make_tuple(values, gradients, products);
+    return py::make_tuple(values, products);
+  }
+  // Columns of D_u H: contract with a basis direction without allocating
+  // either an identity matrix or a rank-three tensor. Preserve index order.
+  py::array_t<double> third_columns(const Vector& x, const Vector& u,
+                                    const py::sequence& indices, bool propto, bool jacobian) {
+    check_third(); check(x, num_params); check(u, num_params);
+    std::vector<size_t> cols;
+    cols.reserve(indices.size());
+    for (auto item : indices) {
+      auto index = item.cast<py::ssize_t>();
+      if (index < 0 || static_cast<size_t>(index) >= num_params)
+        throw py::index_error("Hessian index out of bounds");
+      cols.push_back(static_cast<size_t>(index));
+    }
+    const auto nc = cols.size();
+    py::array_t<double> result(py::array::ShapeContainer{
+      static_cast<py::ssize_t>(num_params), static_cast<py::ssize_t>(nc)});
+    const auto* xp = x.data(); const auto* up = u.data(); auto* dst = result.mutable_data();
+    std::vector<double> basis(num_params, 0.0), gradient(num_params), product(num_params);
+    call([&](char* error, size_t cap) {
+      for (size_t j = 0; j < nc; ++j) {
+        const auto c = cols[j]; basis[c] = 1.0; double lp;
+        int code = third_(model_.get(), xp, up, basis.data(), num_params, propto, jacobian,
+                          &lp, gradient.data(), product.data(), error, cap);
+        basis[c] = 0.0;
+        if (code) return code;
+        for (size_t i = 0; i < num_params; ++i) dst[i*nc+j] = product[i];
+      }
+      return 0;
+    });
+    return result;
   }
   // Multiple directions at one position: one lock and GIL release, no
   // dense Hessian. The model ABI is unchanged; each call uses ps_hvp.
@@ -618,6 +735,7 @@ class Library {
   decltype(&ps_evaluate) evaluate_;
   decltype(&ps_log_prob) log_prob_;
   decltype(&ps_hvp) hvp_;
+  decltype(&ps_third_product) third_;
   decltype(&ps_unconstrain) unconstrain_;
   decltype(&ps_unconstrain_array) unconstrain_array_;
   decltype(&ps_constrain) constrain_;
@@ -668,6 +786,7 @@ class Library {
       evaluate_ = symbol<decltype(evaluate_)>("ps_evaluate");
       log_prob_ = symbol<decltype(log_prob_)>("ps_log_prob");
       hvp_ = symbol<decltype(hvp_)>("ps_hvp");
+      third_ = optional_symbol<decltype(third_)>("ps_third_product");
       derivative_order_ = symbol<decltype(&ps_derivative_order)>("ps_derivative_order")();
       unconstrain_ = symbol<decltype(unconstrain_)>("ps_unconstrain");
       unconstrain_array_ = symbol<decltype(unconstrain_array_)>("ps_unconstrain_array");
@@ -804,7 +923,7 @@ class Library {
   std::unique_ptr<BoundModel> bind(const std::string& data, uint32_t seed) const {
     py::gil_scoped_release release;
     return std::make_unique<BoundModel>(model(data, seed), metadata_, num_params_,
-      num_constrained_, evaluate_, log_prob_, hvp_, derivative_order_, unconstrain_, unconstrain_array_, constrain_);
+      num_constrained_, evaluate_, log_prob_, hvp_, third_, derivative_order_, unconstrain_, unconstrain_array_, constrain_);
   }
 
   py::tuple run(const std::string& data, const std::string& init,
@@ -1090,6 +1209,10 @@ PYBIND11_MODULE(_native, m) {
       .def("evaluate", &BoundModel::evaluate, py::arg("theta"), py::arg("propto"),
            py::arg("jacobian"), py::arg("hessian"), py::arg("method") = 0)
       .def("hvp", &BoundModel::hvp)
+      .def("third_product", &BoundModel::third_product)
+      .def("hessian_batch", &BoundModel::hessian_batch)
+      .def("product_batch", &BoundModel::product_batch)
+      .def("third_columns", &BoundModel::third_columns)
       .def("hvp_batch", &BoundModel::hvp_batch)
       .def("hvp_columns", &BoundModel::hvp_columns)
       .def("log_prob", &BoundModel::log_prob)

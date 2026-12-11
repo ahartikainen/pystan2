@@ -2048,3 +2048,72 @@ patch base is `ee0d593`; the supplied CI run checked out `0fa7b68f`.
   for a hypothetical dense third tensor. Five alternating warm repetitions,
   no concurrent regression compilation, BLAS one thread; synthetic timings
   exclude compilation and are not general speedup guarantees.
+
+## Bound-model third derivatives, parallel curvature and SoftAbs
+
+- Opt-in `derivatives="third"` instantiates the concrete generated Stan model
+  with `fvar<fvar<var>>`. Two reverse sweeps return the primal, gradient and
+  D^3 log_density[u,v,.]; no dense third tensor or finite differences. The
+  ABI-22 third-product export is optional for compatibility with existing
+  model libraries. First/second modes and numerical curvature retain their
+  semantics. Portable model bundles record the requested derivative mode.
+  External callbacks do not yet provide third derivatives; OpenCL is still
+  first-order only. Nested AD support is specific to the Stan Math operations
+  used by a model.
+- Added native materialized Hessian/HVP/third-product batches, shared and
+  varying input directions, and selected/full directional Hessian derivatives.
+  Independent bound contexts enable ordered parallel evaluation and replicate
+  model data. Zero-dimensional parameters and empty batches are supported.
+- Added dense SoftAbs metric, stable spectral divided differences, solves,
+  logdet, momentum draws, directional derivative and Hamiltonian gradients.
+  Uses the negative log-density Hessian and spectral factorization of the
+  metric-force contraction (at most D third products). No complete RMHMC
+  integrator or sampler is implemented. Dense metric construction and storage
+  still cost O(D^3) eigendecomposition and O(D^2) memory.
+- The external callback regression exposed a pre-existing stanc translation
+  bug: the loop over frozen source names shadowed the requested C++ model
+  name. Fixed that variable and included the intended name in the translation
+  cache identity. The corrected test includes lazy NUTS execution with native
+  scalar callbacks. Existing cached generated code is intentionally rebuilt.
+- Linux Stan 2.40.0 / Math 5.4.0, stanc3 2.40.0, Clang 17, Python 3.13.5,
+  NumPy 2.3.5, -O1: initially 13 focused tests passed. Broad non-native suite
+  before the namespace correction: **673 passed, 4 skipped, 370 deselected**.
+  Initial expanded run: 23 passed, one failed (external callback namespace).
+  Final corrected targeted run: **26 passed**, including derivative order
+  compatibility, analytic constrained-model derivatives under all four flag
+  combinations, normal likelihood, empty coordinates, concurrent batches,
+  SoftAbs repeated/zero/indefinite spectra, Hamiltonian finite-difference and
+  analytic references, custom headers, native callbacks and lazy NUTS,
+  legacy ABI loading, translation cache and benchmark harness tests. Three
+  additional native standalone smoke tests passed after the name correction.
+- Same-host CmdStan 2.40.0 comparison: 28/28 timed cases matched analytical
+  references. Five interleaved warm repetitions per case; Clang 17 -O1,
+  one BLAS thread, four batch workers where requested. Each case evaluates
+  64 points of the same synthetic nonlinear regression model. Medians in ms:
+
+  | Method | N=128, D=8 | N=1024, D=32 |
+  | --- | ---: | ---: |
+  | Individual density + gradient | 0.2496 | 1.0739 |
+  | Serial density + gradient batch | 0.0659 | 0.7879 |
+  | Four-worker density + gradient batch | 0.7359 | 1.3480 |
+  | CmdStan CLI density + gradient | 3.7111 | 16.3991 |
+  | Dense Hessian batch | 9.5830 | 312.2057 |
+  | Serial HVP batch | 1.2454 | 9.6427 |
+  | Four-worker HVP batch | 1.1855 | 4.6327 |
+  | Serial third product batch | 5.3488 | 42.3683 |
+  | Four-worker third product batch | 2.6069 | 12.8007 |
+
+  These timings exclude compilation and include each API's normal transport
+  overhead. CmdStan includes process startup, JSON input and CSV output;
+  its timing is not a measurement of pure native AD performance. Parallel
+  gradients are slower for these small workloads. PyStan3/httpstan could not
+  be installed in this runtime; an isolated-interpreter comparison adapter
+  and a mock adapter test are provided, but no real PyStan3 measurements are
+  claimed. Reproduce with `python -m benchmarks.bound_density --repeats 5`
+  and optional `--cmdstan-home` and `--pystan3-python` arguments.
+- Added a manual Linux (GCC/Clang), Windows (clang-cl/MSVC) and macOS
+  (Intel/ARM64) focused native validation workflow, with an optional isolated
+  external-engine comparison. Its YAML parsed locally, but hosted jobs have
+  not been executed. Full inference suite, clean wheels, and cross-platform
+  native validation are not established by this run.
+- Ruff 0.17.6 lint/format (173 files) and `git diff --check` passed.

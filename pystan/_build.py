@@ -202,8 +202,8 @@ def _build_settings(profile=None, cpu_target=None, derivatives=None):
         raise ValueError("Unknown build_profile")
     if cpu_target not in {"portable", "native", "avx2"}:
         raise ValueError("cpu_target must be portable, native or avx2")
-    if derivatives not in {"first", "second"}:
-        raise ValueError("derivatives must be first or second")
+    if derivatives not in {"first", "second", "third"}:
+        raise ValueError("derivatives must be first, second or third")
     return profile, cpu_target, derivatives
 
 
@@ -226,8 +226,10 @@ def _model_flags(root, compiler, profile, cpu_target, derivatives):
     elif cpu_target == "native":
         machine = platform.machine().lower()
         flags.append("-mcpu=native" if machine in {"arm64", "aarch64"} else "-march=native")
-    if derivatives == "second":
+    if derivatives in {"second", "third"}:
         flags.append(("/D" if windows else "-D") + "STAN_MODEL_FVAR_VAR")
+    if derivatives == "third":
+        flags.append(("/D" if windows else "-D") + "PS_MODEL_THIRD")
     # Native builds can differ on two hosts with an otherwise identical cache.
     # Fingerprint compiler-resolved feature macros, not just '-march=native'.
     signature = ""
@@ -855,6 +857,7 @@ def _translate(
     key = _hash(
         STAN_VERSION,
         stanc.read_bytes(),
+        name,  # Invalidate translations produced with a shadowed model name.
         *flags,
         *(x for item in sorted(files.items()) for x in item),
     )[:40]
@@ -869,9 +872,9 @@ def _translate(
             )
         folder.mkdir(exist_ok=True)
         (folder / "ready").unlink(missing_ok=True)
-        for name, data in files.items():
-            if name == "model.stan" or name.startswith("stan_"):
-                _write(folder / name, data)
+        for source_name, data in files.items():
+            if source_name == "model.stan" or source_name.startswith("stan_"):
+                _write(folder / source_name, data)
         translate_started = time.perf_counter()
         messages = _run(
             [str(stanc), f"--name={name}", *flags, "--o=model.hpp", "model.stan"], folder
@@ -1040,6 +1043,10 @@ def build_model(
     backend = _build_backend(root, config[0])
     configuration_seconds = time.perf_counter() - started
     variant = "functions" if _standalone_functions else _service_variant(services)
+    if config[6] == "third" and not _standalone_functions:
+        # stanc's model_base exposes virtual methods only through second order.
+        # Instantiate the third-order entry point next to the concrete class.
+        cppcode += '\n#include "model_third.hpp"\n'
     cache = root / _CACHE
     cache.mkdir(exist_ok=True)
     # One lock protects all shared upstream dependency files. A single Make DAG

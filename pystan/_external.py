@@ -67,6 +67,8 @@ def validate(functions, derivatives):
     if not isinstance(functions, Mapping):
         raise TypeError("external_functions must map Stan names to ExternalFunction objects")
     entries = dict(functions)
+    if entries and derivatives == "third":
+        raise ValueError("External callbacks do not yet support third-order autodiff")
     if any(
         not isinstance(n, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", n) for n in entries
     ):

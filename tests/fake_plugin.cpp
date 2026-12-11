@@ -216,6 +216,17 @@ extern "C" int ps_hvp(void*, const double* x, const double* v, size_t, int, int,
   *lp = -0.5*x[0]*x[0]; hv[0] = -v[0]; return 0;
 }
 
+// MSVC records dllexport declarations as linker directives even when no
+// caller references them. Supply a rejecting stub only on Windows; Unix
+// fixtures deliberately lack the optional symbol to test legacy loading.
+#ifdef _WIN32
+extern "C" int ps_third_product(void*, const double*, const double*, const double*, size_t,
+                                 int, int, double*, double*, double*, char* err, size_t cap) noexcept {
+  if (err && cap) std::snprintf(err, cap, "Third-order autodiff unavailable");
+  return -1;
+}
+#endif
+
 // Deterministic stateful ABI fixture. This is intentionally not an optimizer:
 // it checks native object ownership, checkpoint transport and exact continuation
 // of nontrivial hidden state, without requiring the Stan toolchain.

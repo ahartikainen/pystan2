@@ -29,6 +29,7 @@ from ._result_io import FitArchive, load_fit, open_fit
 from ._sampler_collection import SamplerCollection
 from ._sampler_state import SamplerSession, SamplerState
 from ._session import InferenceSession, SessionStatus
+from ._softabs import SoftAbsMetric
 from ._stream import BatchJournal, open_history, read_batches
 from ._tuning import SamplingTuning
 from ._variational_state import EtaAdaptationState, VariationalSession, VariationalState
@@ -56,6 +57,7 @@ __all__ = [
     "inference_tree",
     "to_arviz",
     "ExternalFunction",
+    "SoftAbsMetric",
     "StanFunction",
     "StanFunctions",
     "compile_functions",

@@ -68,7 +68,7 @@ def main():
         default="default",
     )
     parser.add_argument("--cpu-target", choices=("portable", "native", "avx2"), default="portable")
-    parser.add_argument("--derivatives", choices=("first", "second"), default="first")
+    parser.add_argument("--derivatives", choices=("first", "second", "third"), default="first")
     parser.add_argument("--jobs", default="auto")
     parser.add_argument("--services", choices=("all", "lazy", "density", "nuts"), default="all")
     parser.add_argument("--lto", action=argparse.BooleanOptionalAction, default=False)

@@ -1494,3 +1494,25 @@ def test_raw_pathfinder_without_target_density_and_invalid_paths(fake_model, tmp
             seed=992,
         )
     assert path.with_name(path.name + ".incomplete").exists()
+
+
+@pytest.mark.bridge
+def test_bound_batches_on_legacy_abi(fake_model):
+    # The fixture has ABI-22 and no third-order capability (the optional
+    # symbol is absent on Unix; Windows supplies a rejecting export stub).
+    # Previously compiled libraries must remain usable.
+    b = fake_model.bind(seed=7, batch_workers=2)
+    x = np.array([[1.0], [2.0], [3.0]])
+    lp, g, h = b.log_density_hessian_batch(x)
+    np.testing.assert_array_equal(lp, -0.5 * x[:, 0] ** 2)
+    np.testing.assert_array_equal(g, -x)
+    np.testing.assert_array_equal(h, -np.ones((3, 1, 1)))
+    lp, hv = b.hessian_vector_product_batch(x, [2.0])
+    np.testing.assert_array_equal(lp, -0.5 * x[:, 0] ** 2)
+    np.testing.assert_array_equal(hv, -2 * np.ones_like(x))
+    with pytest.raises(ValueError, match="derivatives='third'"):
+        b.third_product([1.0], [1.0])
+    with pytest.raises(ValueError, match="derivatives='third'"):
+        b.third_product_batch(np.empty((0, 1)), [1.0])
+    with pytest.raises(ValueError, match="derivatives='second'"):
+        b.softabs_metric([1.0])

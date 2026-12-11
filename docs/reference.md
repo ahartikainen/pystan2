@@ -810,28 +810,118 @@ Environment defaults: `PYSTAN_BUILD_PROFILE`, `PYSTAN_CPU_TARGET`,
 
 `StanModel(..., derivatives="second")` compiles the model, shared services and
 PCH with `STAN_MODEL_FVAR_VAR`; this enables mixed forward-over-reverse AD via
-Stan's model_base virtual methods. Some Stan functions (notably certain implicit
-solvers and ODEs) do not support nested AD; use `derivatives="first"` for those.
+Stan's model_base virtual methods. `derivatives="third"` additionally
+instantiates the concrete model's log density with `fvar<fvar<var>>`. This is
+opt-in, can substantially increase native compilation costs, and requires
+Stan Math operations supporting the requested nested scalar type. Certain
+implicit solvers, ODEs and other operations may require a lower-order build.
+The OpenCL backend currently requires `derivatives="first"`. External scalar
+callbacks currently support only first- and second-order builds.
+
 `bound.derivative_order` and `bound.hessian_method` report capabilities. Exact
 AD refers to differentiation of the implemented expression, not exact real
 arithmetic. `method="auto"` selects the compiled capability; `"autodiff"` refuses
-a first-order model, `"numerical"` explicitly uses finite differences.
+a first-order model, `"numerical"` explicitly uses finite differences. Third
+products and metric derivatives never silently use numerical derivatives.
 
 ```python
+model = StanModel(model_code=code, derivatives="third", services="lazy")
+bound = model.bind(data, batch_workers=4)
 lp, grad, hess = bound.log_density_hessian(theta)
 lp, hv = bound.hessian_vector_product(theta, vector)
 columns = bound.hessian_columns(theta, [0, 2])  # (D, 2)
 block = bound.hessian_block(theta, [0, 2])  # (2, 2)
 diag = bound.hessian_diagonal(theta)  # (D,)
+lp, grad, t = bound.third_product(theta, u, v)  # D^3 log_density[u,v,.]
+dh = bound.hessian_directional_derivative(theta, u)  # (D, D)
+dh_columns = bound.hessian_directional_columns(theta, u, [0, 2])
 ```
 
 Selected columns require one directional derivative each. A full diagonal
-still needs D directions; no sparse/coloring speedup is implied. These are
-unconstrained-coordinate derivatives including the Jacobian by default.
-The portable bundle records the derivative mode, not host-specific CPU flags.
-Exact third derivatives of a bound model log density require additional
-concrete-model support and are not implemented here. Standalone scalar
-functions support contracted third derivatives through `third_product()`.
+still needs D directions; no sparse/coloring speedup is implied. Third products
+contract two fixed directions without constructing a Hessian or third-order
+tensor. Omitting the second direction contracts the first direction twice.
+All operations differentiate the unconstrained log density with the same
+`propto` and `jacobian` flags (both default to True); the directions are held
+constant. Portable bundles record the derivative mode and recompile if needed.
+
+### Batched bound-model derivatives
+
+The existing density and gradient batches accept a `(B, D)` array of positions.
+Additional native batch entry points support dense Hessians, HVPs and third
+products:
+
+```python
+lps, gradients, hessians = bound.log_density_hessian_batch(positions)
+lps, hvps = bound.hessian_vector_product_batch(positions, u)
+lps, gradients, products = bound.third_product_batch(positions, u, v)
+```
+
+`B` is the batch size and `D` the number of unconstrained coordinates. The
+results have shapes `(B,)`, `(B,D)` and, for Hessians, `(B,D,D)`. For HVPs and
+third products, the positions and directions can each be a shared `(D,)`
+vector or a `(B,D)` matrix; at least one must be a matrix, and all matrix row
+counts must agree. Empty batches and zero-coordinate models are supported.
+Shared vectors are not tiled. Calls use contiguous float64 arrays; conversion
+from other dtypes or strides can copy. These are materialized outputs, so
+large Hessian batches can require substantial memory. The standalone
+`iter_batch` API is not a bound-model streaming API.
+
+With `batch_workers > 1` each worker has its own bound model and replicated
+model data. Native batches release the GIL and retain input row order. Workers
+parallelize independent positions or selected derivative columns; small jobs
+can be slower with multiple workers. Do not mutate input arrays during a call.
+
+### SoftAbs and RMHMC Hamiltonian evaluation
+
+`SoftAbsMetric` is a dense spectral metric of the **potential** Hessian
+`A = -hessian(log_density)`, not the log-density Hessian itself. If
+`A = Q diag(lambda) Q.T`, then `G = Q diag(s(lambda)) Q.T` with
+`s(lambda) = lambda / tanh(alpha * lambda)` and `s(0) = 1 / alpha`.
+The implementation uses stable small-argument series and divided differences,
+including repeated eigenvalues. The finite positive smoothing parameter
+`alpha` defaults to 1.0; this is a user choice, not a tuned sampler default.
+The eigenvectors and spectral values are read-only snapshots.
+
+```python
+lp, grad, metric = bound.softabs_metric(theta, alpha=2.0)  # second or third
+G = metric.matrix
+p = metric.sample_momentum(np.random.default_rng(42))
+velocity = metric.solve(p)
+logdet = metric.logdet
+lp, grad, metric, dG = bound.softabs_metric_directional(theta, u, alpha=2.0)
+energy, dH_dtheta, dH_dp = bound.softabs_hamiltonian(theta, p, alpha=2.0)
+```
+
+The last two methods require a third-order build. The Hamiltonian is
+`-log_density + (logdet(G) + p.T @ inv(G) @ p) / 2`, omitting the constant
+`D/2 * log(2*pi)`. Momentum is fixed in the position gradient. A spectral
+factorization evaluates the metric-related force with at most D contracted
+third derivatives, without constructing a rank-three tensor. This still uses
+O(D^2) dense storage, dense eigendecompositions and D directional evaluations;
+it is not a scalable sparse metric or a complete RMHMC integrator/sampler.
+The returned gradients include the log-determinant contribution. Numerical
+checks cannot guarantee positive-definiteness in arbitrary finite-precision
+reconstructions of an extremely ill-conditioned matrix. The spectral form is
+used for solves and log determinants.
+
+### Bound-density benchmark and platform validation
+
+```bash
+python -m benchmarks.bound_density --profile standard --repeats 5
+python -m benchmarks.bound_density --cmdstan-home /path/to/cmdstan \
+    --pystan3-python /path/to/separate/venv/bin/python --output comparison.json
+```
+
+The optional external comparison uses matching synthetic nonlinear regression
+models and checks every result against analytical references. CmdStan timings
+include process startup and JSON/CSV transport; upstream PyStan3 timings use
+its separate log-density and gradient API calls, including HTTP overhead.
+These are end-to-end API timings, not pure AD-kernel or sampler comparisons.
+PyStan3 requires a separate environment because both versions use the
+`pystan` distribution name. The manual **Bound density and SoftAbs
+validation** CI workflow selects Linux, Windows or macOS platform groups and
+can optionally run the isolated external-engine comparison.
 
 ### Experimental native scalar external functions
 
