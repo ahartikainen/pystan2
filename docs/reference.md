@@ -946,12 +946,25 @@ tree = fit.to_datatree()
 is the corresponding standalone function. Initial positions are unconstrained
 vectors of shape `(D,)` (shared across chains) or `(chains,D)`; the default is
 zero, not random initialization. Use `bound.unconstrain_params(mapping)` for
-constrained starts. Invalid starting positions fail explicitly. Chains run
-serially with independent seeded NumPy RNG streams. `batch_workers` on the
-model binding controls native parallel third-product calculations within a
-chain. Repeating a seed with the same model, configuration and compatible
-numerical environment is deterministic; cross-platform bitwise equality is
-not promised.
+constrained starts. Invalid starting positions fail explicitly. Each chain has
+an independent seeded NumPy RNG stream. `parallel_chains=1` is the default;
+set `parallel_chains` to at most `chains` to run multiple independent lanes.
+Each lane has its own identically seeded native data binding, metric cache,
+and reusable executor for native batch operations. `batch_workers` controls
+parallel third-product and curvature calculations **within** a lane. The two
+worker counts multiply; for example, `parallel_chains=4, batch_workers=2`
+creates eight native data contexts. NumPy/BLAS threads are not controlled by
+these options; use a suitable external BLAS thread limit to avoid oversubscription.
+Parallel chains and checkpoints do not support OpenCL or registered external
+callbacks. C++ user-header functions must be deterministic and thread-safe.
+Repeating a seed with the same model, configuration and compatible numerical
+environment is deterministic; cross-platform bitwise equality is not promised.
+
+Bound models reuse their worker threads between parallel native calls rather
+than constructing a fresh executor for each derivative operation. Use
+`bound.close()` to release the worker threads; the native binding remains
+usable and can recreate its workers on demand. Convenience model-level RMHMC
+calls release their owned pools automatically.
 
 Each transition samples momentum from `N(0,G(q))`, chooses a state-independent
 step count (a positive integer or a uniformly sampled inclusive range),
@@ -972,16 +985,81 @@ experimental; validate its results against other methods before relying on them.
 Warmup uses bounded dual averaging of the log step size independently for each
 chain (`target_accept=0.8`, `min_step_size=1e-5`, `max_step_size=1.0`). The averaged
 step is frozen after warmup. Set `adapt_step_size=False` to keep the specified
-step throughout. `alpha` and the step-count range are not adapted. There is no
-automatic reasonable-step search, NUTS tree building, metric adaptation,
-checkpoint/continuation, or native Stan service integration in this revision.
-A `CancellationToken` is checked between solves and updates, not inside a long
-native evaluation. Dense SoftAbs costs O(D^2) storage and eigendecompositions;
-this is primarily suitable for small parameter dimensions.
+step throughout after initialization. `step_size="auto"` opts into a bounded
+one-step search independently for each chain. It begins at 0.05 clipped to the
+configured bounds, doubles or halves the candidate, and retains the largest
+tested acceptable candidate at the bracket (acceptance probability at least
+0.5 and successful forward/reverse solves). A separate reproducible probe RNG
+reuses the same momentum across candidates and does not consume chain RNG
+values. At most `step_search_iterations` (32 by default) probes are performed;
+if no acceptable candidate is found, initialization fails explicitly. This
+is not an adaptation or retry of a real sampling transition. Search works
+without warmup too. `alpha` and the step-count range are not adapted. NUTS tree
+building, metric adaptation and native Stan service integration remain out
+of scope. A `CancellationToken` is checked between solves and updates, not
+inside a long native evaluation. Dense SoftAbs costs O(D^2) storage and
+eigendecompositions per active lane; this is primarily suitable for small
+parameter dimensions.
+
+#### Checkpoint and continue
+
+```python
+fit = model.sample_rmhmc(
+    data,
+    chains=4,
+    parallel_chains=4,
+    batch_workers=1,
+    step_size="auto",
+    seed=42,
+    iter_warmup=200,
+    iter_sampling=400,
+    checkpoint_path="rmhmc.zip",
+    checkpoint_every=25,
+    max_transitions=100,  # stop at a synchronized warmup boundary
+    save_warmup=True,
+)
+assert not fit.completed
+assert fit.transitions_completed == 100
+
+# Restore the original numerical settings, seed, tuning, positions, RNG
+# states and every retained draw. Supply the same data and compiled model.
+fit = model.resume_rmhmc("rmhmc.zip", data, parallel_chains=4)
+assert fit.completed
+
+# Optionally extend the total posterior draw count, without new warmup.
+fit = model.resume_rmhmc("rmhmc.zip", data, iter_sampling=800, parallel_chains=2)
+```
+
+`checkpoint_every` counts transitions **per chain**, not total draws over all
+chains. `max_transitions` is a limit on additional transitions per chain in
+this invocation, including warmup; zero writes the initialized state without
+sampling. `fit.planned_transitions` is warmup plus the total sampling schedule.
+Partial results contain only completed saved warmup and posterior draws, and
+may have an empty posterior. The archive is written initially and atomically
+replaced only after every chain completes the next block. Failed/cancelled
+blocks are not committed; resume from the last successful block. Concurrent
+writers are rejected with a file lock, and new runs refuse existing paths.
+
+The archive uses the checksummed checkpoint envelope with a typed NumPy payload
+(no pickle). It includes retained history as well as positions, PCG64 RNG
+states and dual-averaging accumulators. The model fingerprint, compiled binary
+hash, canonical data hash, transformed-data binding seed, within-chain worker
+count, parameter names and numerical environment must match on resume. This
+is for trusted checkpoints, not portable inference across different builds;
+checksums are integrity checks, not authentication. `model.resume_rmhmc`
+restores the original binding seed and worker count automatically. With a
+live binding, use `bound.resume_rmhmc(path, ...)` or
+`pystan.resume_rmhmc(bound, path, ...)`. You can change `parallel_chains`,
+checkpoint frequency and constrained-result materialization, or increase the
+total sampling length. You cannot restart or change warmup or solver settings.
+The current snapshot rewrites the full retained draw history at each checkpoint
+and is subject to the 1 GiB checkpoint payload limit; it is not an append-only
+streaming journal. Choose the checkpoint interval accordingly.
 
 The `RMHMCResult` exposes unconstrained draws `(chain,draw,D)`, constrained
 parameter arrays `(chain,draw,...)`, optional warmup arrays, final step sizes,
-initial positions and the numerical settings. `constrain=False` avoids
+initial positions, per-chain `initial_step_sizes` and `step_search_evaluations`,
+completion counters and numerical settings. `constrain=False` avoids
 materializing the constrained posterior. Only parameters are transformed;
 transformed parameters and generated quantities are not produced. The result
 is not a `StanFit`. `to_datatree()`, `to_xarray(group=...)`, and `to_arviz()`

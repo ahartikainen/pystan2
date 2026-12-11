@@ -1,7 +1,7 @@
 """Persistent data-bound native model, suitable for external sampler adapters."""
 
 import operator
-from concurrent.futures import ThreadPoolExecutor
+from threading import RLock
 
 import numpy as np
 
@@ -11,12 +11,17 @@ from .fit import _Layout
 class BoundModel:
     """Evaluate unconstrained log density without rebuilding or reparsing data."""
 
-    def __init__(self, native, *, contexts=(), owner=None):
+    def __init__(self, native, *, contexts=(), owner=None, binding=None):
         self._native = native
         self._contexts = (native, *contexts)
         # External native callback addresses must remain alive as long as a
         # bound model can invoke them, even if the caller drops StanModel.
         self._owner = owner
+        self._binding = binding
+        from ._sampler_collection import _TaskPool
+
+        self._workers = _TaskPool(len(self._contexts))
+        self._worker_lock = RLock()
         self._layout, self.num_params = _Layout.from_metadata(native.metadata, ())
         self._parameters, _ = _Layout.from_metadata(native.metadata, (), parameters_only=True)
         self.unconstrained_param_names = tuple(
@@ -47,6 +52,53 @@ class BoundModel:
         """Number of independent data-bound native contexts."""
         return len(self._contexts)
 
+    def _worker_map(self, run, *args):
+        # Serialise submissions from simultaneous callers. Native contexts
+        # retain their own mutexes; each submission owns the pool until its
+        # tasks finish (or the failure barrier joins them).
+        with self._worker_lock:
+            return list(self._workers.map(lambda values: run(*values), zip(*args, strict=True)))
+
+    def close(self):
+        """Release persistent batch worker threads; later calls can recreate them."""
+        with self._worker_lock:
+            self._workers.close()
+
+    def _fork(self):
+        """Create an independent, identically seeded native binding for a chain lane."""
+        if self._owner is None or self._binding is None:
+            raise ValueError("Parallel RMHMC requires a binding created by StanModel.bind")
+        if getattr(self._owner, "_opencl", False):
+            raise ValueError("Parallel RMHMC chains are not supported with OpenCL")
+        if getattr(self._owner, "_external_functions", None):
+            raise ValueError("Parallel RMHMC chains do not support registered external callbacks")
+        encoded, seed = self._binding
+        return self._owner._bind_encoded(encoded, seed, self.batch_workers)
+
+    def _rmhmc_identity(self):
+        """Identify the bound target, binary and numerical environment for resume."""
+        import json
+
+        from . import _checkpoint
+
+        if self._owner is None or self._binding is None:
+            raise ValueError("RMHMC checkpoints require a binding created by StanModel.bind")
+        if getattr(self._owner, "_external_functions", None):
+            raise ValueError("RMHMC checkpoints do not support registered external callbacks")
+        if getattr(self._owner, "_opencl", False):
+            raise ValueError("RMHMC checkpoints do not currently support OpenCL")
+        encoded, seed = self._binding
+        return {
+            "environment": _checkpoint.environment(),
+            "numpy": np.__version__,
+            "model": self._owner.fingerprint,
+            "library": _checkpoint.library_digest(self._owner._library),
+            "data": _checkpoint.digest(_checkpoint.canonical_json(json.loads(encoded))),
+            "binding_seed": seed,
+            "batch_workers": self.batch_workers,
+            "parameters": list(self.unconstrained_param_names),
+        }
+
     def _batch(self, theta, propto, jacobian, gradient):
         if self.batch_workers == 1:
             return self._native.batch(theta, propto, jacobian, gradient)
@@ -58,15 +110,13 @@ class BoundModel:
             return self._native.batch(theta, propto, jacobian, gradient)
         chunks = np.array_split(theta, workers)
 
-        def run(item):
-            native, chunk = item
+        def run(native, chunk):
             return native.batch(chunk, propto, jacobian, gradient)
 
         # Each context has its own native mutex and autodiff evaluation stack.
         # The bridge releases the GIL for the complete chunk. Preserve input
         # row order, including when worker completion order differs.
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            result = list(pool.map(run, zip(self._contexts[:workers], chunks, strict=True)))
+        result = self._worker_map(run, self._contexts[:workers], chunks)
         if gradient:
             return np.concatenate([r[0] for r in result]), np.concatenate([r[1] for r in result])
         return np.concatenate(result)
@@ -127,8 +177,7 @@ class BoundModel:
             return [run(self._native, items)]
         bounds = [len(items) * i // workers for i in range(workers + 1)]
         chunks = [items[bounds[i] : bounds[i + 1]] for i in range(workers)]
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            return list(pool.map(run, self._contexts[:workers], chunks))
+        return self._worker_map(run, self._contexts[:workers], chunks)
 
     def hessian_vector_products(
         self, theta, directions, *, propto=True, jacobian=True, method="auto"
@@ -218,8 +267,7 @@ class BoundModel:
         if workers == 1:
             return run(self._native, 0, size)
         bounds = [size * i // workers for i in range(workers + 1)]
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            result = list(pool.map(run, self._contexts[:workers], bounds[:-1], bounds[1:]))
+        result = self._worker_map(run, self._contexts[:workers], bounds[:-1], bounds[1:])
         return self._combine(result)
 
     def hessian_vector_product_batch(
@@ -343,6 +391,12 @@ class BoundModel:
         from ._rmhmc import sample_rmhmc
 
         return sample_rmhmc(self, **kwargs)
+
+    def resume_rmhmc(self, path, **kwargs):
+        """Continue a trusted RMHMC checkpoint for this exact bound target."""
+        from ._rmhmc import resume_rmhmc
+
+        return resume_rmhmc(self, path, **kwargs)
 
     def _curvature(self, theta, columns, rows, diagonal, propto, jacobian, method_id):
         def run(native, chunk):

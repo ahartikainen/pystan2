@@ -416,3 +416,339 @@ def test_native_rmhmc_sampling(native_model):
     )
     second = native_model.bind({}, seed=8, batch_workers=2).sample_rmhmc(**kwargs)
     np.testing.assert_allclose(second.unconstrained, fit.unconstrained, atol=1e-12, rtol=1e-12)
+
+
+class CheckpointBound(AnalyticBound):
+    """Independent analytical target, including an explicit test-only identity."""
+
+    def _rmhmc_identity(self):
+        return {
+            "precision": self.precision.tolist(),
+            "quartic": self.quartic,
+            "limit": self.limit,
+            "parameters": list(self.unconstrained_param_names),
+        }
+
+    def _fork(self):
+        return CheckpointBound(self.precision.copy(), self.quartic, self.limit)
+
+    def close(self):
+        pass
+
+
+def assert_same_rmhmc(a, b):
+    np.testing.assert_array_equal(a.unconstrained, b.unconstrained)
+    np.testing.assert_array_equal(a.warmup_unconstrained, b.warmup_unconstrained)
+    np.testing.assert_array_equal(a.initial_unconstrained, b.initial_unconstrained)
+    np.testing.assert_array_equal(a.final_step_size, b.final_step_size)
+    np.testing.assert_array_equal(a.initial_step_sizes, b.initial_step_sizes)
+    np.testing.assert_array_equal(a.step_search_evaluations, b.step_search_evaluations)
+    for first, second in [
+        (a.sample_stats, b.sample_stats),
+        (a.warmup_sample_stats, b.warmup_sample_stats),
+        (a.posterior, b.posterior),
+        (a.warmup_posterior, b.warmup_posterior),
+    ]:
+        assert first.keys() == second.keys()
+        for name in first:
+            np.testing.assert_array_equal(first[name], second[name])
+
+
+def test_automatic_initial_step_and_independent_probe_rng():
+    b = CheckpointBound(np.eye(1), quartic=0.1)
+    kw = dict(
+        chains=1,
+        iter_warmup=0,
+        iter_sampling=8,
+        seed=13,
+        max_step_size=0.4,
+        n_steps=(2, 4),
+        adapt_step_size=False,
+    )
+    auto = b.sample_rmhmc(step_size="auto", **kw)
+    assert 1e-5 <= auto.initial_step_sizes[0] <= 0.4
+    assert auto.step_search_evaluations[0] > 0
+    assert auto.completed and auto.transitions_completed == 8
+    fixed = b.sample_rmhmc(step_size=auto.initial_step_sizes[0], **kw)
+    # The search must not consume any sampling RNG values, or retain probe positions.
+    np.testing.assert_array_equal(auto.unconstrained, fixed.unconstrained)
+    for key in auto.sample_stats:
+        np.testing.assert_array_equal(auto.sample_stats[key], fixed.sample_stats[key])
+    assert fixed.step_search_evaluations[0] == 0
+    with pytest.raises(IntegrationError, match="No acceptable initial"):
+        b.sample_rmhmc(step_size="auto", max_iterations=1, step_search_iterations=3, **kw)
+
+
+@pytest.mark.parametrize("save_warmup", [True, False])
+@pytest.mark.parametrize("dimension", [0, 2])
+def test_rmhmc_parallel_checkpoint_roundtrip(tmp_path, save_warmup, dimension):
+    b = CheckpointBound(np.eye(dimension), quartic=0.1)
+    kw = dict(
+        chains=3,
+        iter_warmup=5,
+        iter_sampling=9,
+        step_size="auto",
+        seed=42,
+        max_step_size=0.3,
+        n_steps=(1, 3),
+        save_warmup=save_warmup,
+    )
+    expected = b.sample_rmhmc(**kw)
+    parallel = b.sample_rmhmc(parallel_chains=2, **kw)
+    assert_same_rmhmc(expected, parallel)
+    path = tmp_path / "rmhmc.zip"
+    first = b.sample_rmhmc(
+        checkpoint_path=path, checkpoint_every=2, max_transitions=3, parallel_chains=2, **kw
+    )
+    assert first.transitions_completed == 3 and not first.completed
+    assert first.unconstrained.shape == (3, 0, dimension)
+    assert first.warmup_unconstrained.shape == (3, 3 if save_warmup else 0, dimension)
+    middle = b.resume_rmhmc(path, max_transitions=4, checkpoint_every=3)
+    assert middle.transitions_completed == 7 and not middle.completed
+    assert middle.unconstrained.shape == (3, 2, dimension)
+    final = b.resume_rmhmc(path, parallel_chains=3)
+    assert final.completed and final.transitions_completed == 14
+    assert_same_rmhmc(expected, final)
+    # Completed schedules can be extended without new warmup or RNG reset.
+    extended = b.resume_rmhmc(path, iter_sampling=13, parallel_chains=2)
+    expected_long = b.sample_rmhmc(**{**kw, "iter_sampling": 13})
+    assert extended.completed and extended.transitions_completed == 18
+    assert_same_rmhmc(expected_long, extended)
+
+
+def test_rmhmc_checkpoint_failure_barrier_and_identity(tmp_path, monkeypatch):
+    from pystan import _rmhmc
+    from pystan._rmhmc_checkpoint import read_metadata
+
+    b = CheckpointBound(np.eye(1), quartic=0.1)
+    kw = dict(
+        chains=1,
+        iter_warmup=2,
+        iter_sampling=5,
+        step_size=0.1,
+        max_step_size=0.3,
+        n_steps=1,
+        seed=32,
+        save_warmup=True,
+    )
+    expected = b.sample_rmhmc(**kw)
+    path = tmp_path / "rmhmc.zip"
+    initial = b.sample_rmhmc(checkpoint_path=path, max_transitions=0, **kw)
+    assert initial.transitions_completed == 0 and not initial.completed
+    assert read_metadata(path)["completed"] == 0
+    with pytest.raises(FileExistsError):
+        b.sample_rmhmc(checkpoint_path=path, **kw)
+    with pytest.raises(ValueError, match="target or numerical environment"):
+        CheckpointBound(np.eye(1), quartic=0.2).resume_rmhmc(path)
+    with pytest.raises(ValueError, match="Cannot shorten"):
+        b.resume_rmhmc(path, iter_sampling=4)
+    original = _rmhmc._transition
+    calls = 0
+
+    def fail(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 4:
+            raise RuntimeError("Injected transition failure")
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_rmhmc, "_transition", fail)
+        with pytest.raises(RuntimeError, match="Injected transition failure"):
+            b.resume_rmhmc(path, checkpoint_every=2)
+    # A successful block of two transitions was committed. One more transition
+    # ran in the failed block, but its state/draw must not reach the archive.
+    assert read_metadata(path)["completed"] == 2
+    actual = b.resume_rmhmc(path)
+    assert_same_rmhmc(expected, actual)
+
+
+def test_rmhmc_checkpoint_checksum_and_array_validation(tmp_path):
+    import io
+    import zipfile
+
+    from pystan import _checkpoint
+
+    b = CheckpointBound(np.eye(1))
+    path = tmp_path / "rmhmc.zip"
+    b.sample_rmhmc(
+        chains=1,
+        iter_warmup=0,
+        iter_sampling=2,
+        n_steps=1,
+        seed=9,
+        checkpoint_path=path,
+        max_transitions=1,
+    )
+    metadata, state = _checkpoint.read_checkpoint(path)
+    corrupt = tmp_path / "corrupt.zip"
+    with zipfile.ZipFile(path) as old, zipfile.ZipFile(corrupt, "w") as new:
+        new.writestr("manifest.json", old.read("manifest.json"))
+        new.writestr("state.bin", state[:-1] + bytes([state[-1] ^ 1]))
+    with pytest.raises(ValueError, match="checksum"):
+        b.resume_rmhmc(corrupt)
+    # Valid outer checksums, but malformed numeric payload.
+    with np.load(io.BytesIO(state), allow_pickle=False) as archive:
+        arrays = {key: archive[key] for key in archive.files}
+    arrays["position"] = np.zeros((1, 2))
+    buf = io.BytesIO()
+    np.savez(buf, **arrays)
+    _checkpoint.write_checkpoint(corrupt, metadata, buf.getvalue(), overwrite=True)
+    with pytest.raises(ValueError, match="array"):
+        b.resume_rmhmc(corrupt)
+
+
+def test_rmhmc_checkpoint_cancel_preserves_prefix(tmp_path, monkeypatch):
+    from pystan import _rmhmc
+    from pystan._rmhmc_checkpoint import read_metadata
+
+    b = CheckpointBound(np.eye(1))
+    path = tmp_path / "cancel.zip"
+    kw = dict(
+        chains=1,
+        iter_warmup=2,
+        iter_sampling=4,
+        step_size=0.1,
+        max_step_size=0.3,
+        n_steps=1,
+        seed=32,
+        save_warmup=True,
+    )
+    expected = b.sample_rmhmc(**kw)
+    token = CancellationToken()
+    original = _rmhmc._transition
+    calls = 0
+
+    def cancel(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 4:
+            token.request()
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_rmhmc, "_transition", cancel)
+        with pytest.raises(InferenceCancelled):
+            b.sample_rmhmc(checkpoint_path=path, checkpoint_every=2, cancel_token=token, **kw)
+    assert read_metadata(path)["completed"] == 2
+    assert_same_rmhmc(expected, b.resume_rmhmc(path))
+
+
+@pytest.mark.native
+@NATIVE
+def test_native_rmhmc_parallel_resume(native_model, tmp_path):
+    kw = dict(
+        chains=3,
+        iter_warmup=4,
+        iter_sampling=6,
+        save_warmup=True,
+        step_size="auto",
+        max_step_size=0.3,
+        n_steps=(1, 2),
+        seed=21,
+        batch_workers=2,
+    )
+    serial = native_model.sample_rmhmc({}, **kw)
+    parallel = native_model.sample_rmhmc({}, parallel_chains=2, **kw)
+    assert_same_rmhmc(serial, parallel)
+    path = tmp_path / "native-rmhmc.zip"
+    partial = native_model.sample_rmhmc(
+        {}, parallel_chains=2, checkpoint_path=path, checkpoint_every=2, max_transitions=3, **kw
+    )
+    assert not partial.completed
+    resumed = native_model.resume_rmhmc(path, {}, parallel_chains=3)
+    assert_same_rmhmc(serial, resumed)
+    with pytest.raises(ValueError, match="target or numerical environment"):
+        native_model.bind({}, seed=22, batch_workers=2).resume_rmhmc(path)
+
+
+@pytest.mark.native
+@NATIVE
+def test_native_rmhmc_worker_reuse(native_model):
+    from concurrent.futures import ThreadPoolExecutor
+
+    b = native_model.bind({}, seed=9, batch_workers=2)
+    points = np.array([[0.1, -0.3], [0.2, 0.1], [0.3, 0.2]])
+    try:
+        expected = b.log_density_gradient_batch(points)
+        pool = b._workers._pool
+        assert pool is not None
+        b.log_density_hessian_batch(points)
+        b.third_product_batch(points, np.ones(2))
+        assert b._workers._pool is pool
+        with ThreadPoolExecutor(max_workers=2) as outer:
+            for result in outer.map(b.log_density_gradient_batch, [points, points]):
+                np.testing.assert_array_equal(result[0], expected[0])
+                np.testing.assert_array_equal(result[1], expected[1])
+        assert b._workers._pool is pool
+        with pytest.raises(RuntimeError):
+            b.third_product_batch(points, np.full(2, np.nan))
+        assert b._workers._pool is None
+        np.testing.assert_array_equal(b.log_prob_batch(points), b.log_prob_batch(points))
+        assert b._workers._pool is not None
+        b.close()
+        assert b._workers._pool is None
+        np.testing.assert_array_equal(b.log_density_gradient_batch(points)[1], expected[1])
+    finally:
+        b.close()
+
+
+@pytest.mark.parametrize("threshold,expected,probes", [(0.075, 0.05, 2), (0.03, 0.025, 2)])
+def test_initial_step_search_brackets_and_reuses_probe(monkeypatch, threshold, expected, probes):
+    from pystan import _rmhmc
+
+    random_values = []
+
+    def evaluate(system, q, rng, step, *args):
+        random_values.append(rng.random())
+        return q, {"diverging": step > threshold, "acceptance_rate": float(step <= threshold)}
+
+    monkeypatch.setattr(_rmhmc, "_transition", evaluate)
+    step, count = _rmhmc._find_step(
+        None,
+        np.zeros(1),
+        np.random.default_rng(42),
+        1e-5,
+        1.0,
+        10,
+        {"cancel_token": None},
+        1e-8,
+        1e-8,
+        1000,
+    )
+    assert step == expected and count == probes
+    assert len(set(random_values)) == 1
+
+
+def test_rmhmc_checkpoint_metadata_preview_and_lock(tmp_path, monkeypatch):
+    import zipfile
+
+    from filelock import FileLock, Timeout
+
+    from pystan._rmhmc_checkpoint import read_metadata
+
+    b = CheckpointBound(np.eye(1))
+    path = tmp_path / "rmhmc.zip"
+    # A huge schedule with a zero-transition budget must not allocate the
+    # full planned output (especially the fixed-width diagnostic strings).
+    partial = b.sample_rmhmc(
+        chains=1,
+        iter_warmup=0,
+        iter_sampling=10**9,
+        seed=3,
+        checkpoint_path=path,
+        max_transitions=0,
+    )
+    assert partial.unconstrained.shape == (1, 0, 1)
+    assert path.stat().st_size < 100_000
+    original = zipfile.ZipFile.read
+
+    def manifest_only(self, name, *args, **kwargs):
+        assert name != "state.bin"
+        return original(self, name, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(zipfile.ZipFile, "read", manifest_only)
+        assert read_metadata(path)["completed"] == 0
+    with FileLock(str(path.resolve()) + ".lock", timeout=0), pytest.raises(Timeout):
+        b.resume_rmhmc(path, max_transitions=0)

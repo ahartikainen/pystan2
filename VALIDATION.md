@@ -2203,3 +2203,69 @@ are tolerance-dependent and finite-difference geometry tests are local.
 No automatic initial step search, metric adaptation, dynamic trajectory
 construction, generated quantities, existing native checkpoint integration,
 or high-dimensional scaling validation is included.
+
+## RMHMC continuation, automatic initialization and persistent workers
+
+Reconstructed the December 9 `update/restucture2` snapshot through all 38
+intervening format-patches, ending at the external-comparison setuptools fix.
+Verified the recovered Stan source/stanc SHA-256 checksums. Built the actual
+pybind11 3.1.0 bridge and Stan 2.40.0 / Stan Math 5.4.0 with Linux Clang 17
+(`-O1`, fast-build), Python 3.13.5, NumPy 2.3.5. No native ABI changes.
+
+- `step_size="auto"` performs a bounded initial one-step search at fixed
+  probe momentum, using a distinct SeedSequence child stream. The ordinary
+  fixed-step initialization is unchanged. No posterior transition retries.
+- Bound-model parallel batch operations reuse a bounded Python executor
+  executing native calls, with a submission lock and failure join barrier.
+  Independent RMHMC chain lanes own separate native data bindings and one
+  cached metric per lane. Thread counts multiply, and are opt-in.
+- A separate `rmhmc-v1` checksummed Python-state checkpoint holds RNG,
+  positions, dual-averaging state, settings, diagnostics and the retained
+  prefix. Writes are atomic at synchronized blocks with a file lock. The
+  manifest preview does not load the payload; full restores check its hash,
+  identity, header/shape/dtype, tuning bounds and continuation position.
+  Resume can extend sampling but not restart adaptation. Archives require the
+  exact target, library, data, binding seed and within-chain worker count.
+  Trusted local snapshots rewrite retained history and retain the existing
+  1 GiB payload limit; this is not a streaming journal or a native Stan
+  service checkpoint. Registered external callbacks and OpenCL are excluded
+  from parallel chain execution and checkpoint restore.
+
+Final focused tests:
+
+```sh
+OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m pytest -q tests/test_rmhmc.py tests/test_checkpoint_performance.py -m 'not native'
+PYSTAN_RUN_NATIVE=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m pytest -q tests/test_rmhmc.py tests/test_bound_third.py -m native
+```
+
+- **46 passed**, 4 deselected in the Python run, including old numerical
+  geometry/moment tests, search bracketing and independent RNG, zero-dimensional
+  schedules, serial/parallel equivalence, split warmup and sampling, extension,
+  injected failure/cancellation, wrong target, checksum/header corruption,
+  manifest-only read, concurrent writer rejection and worker failure barrier.
+- **12 passed**, 41 deselected in the actual native run, including exact
+  three-chain resume with two native contraction workers per lane, automatic
+  initialization, native pool reuse/error recovery/concurrent callers, prior
+  first/second/third-order bound-model functionality and RMHMC geometry/sampling.
+- Reproducible warm benchmark: `python -m benchmarks.rmhmc_continuation --repeats 3 --draws 12 --output rmhmc.json`.
+  All outputs matched the references exactly. For 128 repeated two-direction
+  native derivative calls, persistent pool median 9.02 ms versus 48.80 ms
+  when closed/recreated every call (5.41x). Four chains with four warmup and
+  12 posterior transitions each on the cheap two-parameter target took
+  0.531 s serial versus 0.794 s with four parallel lanes (0.67x speedup).
+  This measures end-to-end warm calls, including chain binding and
+  initialization, not pure AD kernels; no claim of general parallel scaling.
+- Ruff 0.17.6 lint and formatting passed. Hosted Windows/macOS, full inference
+  suite, clean wheels and PosteriorDB sampling/calibration were not rerun.
+  The existing manual bound-density validation workflow already includes
+  `tests/test_rmhmc.py`. Finite-tolerance RMHMC remains experimental.
+
+PosteriorDB recovery: the prior `axiomad-stan-inputs.zip` contains 120 Stan
+models and 148 posterior metadata JSON files from commit
+`299b77cfbf813ba581620622b2826592512b5d98` but no observed datasets or reference
+posterior draws. The prior `reference50.json` is a proposed 50-case manifest
+from commit `91027f9cdd13b7e76283fec3f2898f59d4b83ec4`, not an executable or
+fully verified reference set. The earlier smoke plan also contains checksums
+but no data or reference draws. Obtain matching-revision models/data/draws
+for the later calibration campaign; no additional data was needed for these
+synthetic continuation tests.

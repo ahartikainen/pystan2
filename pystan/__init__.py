@@ -31,6 +31,7 @@ from ._rmhmc import (
     LeapfrogInfo,
     RMHMCResult,
     generalized_leapfrog,
+    resume_rmhmc,
     sample_rmhmc,
 )
 from ._sampler_collection import SamplerCollection
@@ -70,6 +71,7 @@ __all__ = [
     "RMHMCResult",
     "generalized_leapfrog",
     "sample_rmhmc",
+    "resume_rmhmc",
     "StanFunction",
     "StanFunctions",
     "compile_functions",

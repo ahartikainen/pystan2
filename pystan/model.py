@@ -1236,14 +1236,17 @@ class StanModel:
         additional contexts. Single density, gradient, HVP and third-product
         evaluations use the first context. Contexts replicate model data.
         """
-        from ._density import BoundModel
-
         workers = _int(batch_workers, "batch_workers", 1)
         if getattr(self, "_opencl", False) and workers != 1:
             raise ValueError("OpenCL currently requires batch_workers=1")
         encoded, seed = _encode(_json_mapping(data)), _seed(seed)
+        return self._bind_encoded(encoded, seed, workers)
+
+    def _bind_encoded(self, encoded, seed, workers):
+        from ._density import BoundModel
+
         contexts = tuple(self._library.bind(encoded, seed) for _ in range(workers))
-        return BoundModel(contexts[0], contexts=contexts[1:], owner=self)
+        return BoundModel(contexts[0], contexts=contexts[1:], owner=self, binding=(encoded, seed))
 
     def log_prob(self, params, data=None, *, jacobian=True, propto=True, gradient=True):
         """Constrained-input convenience; gradient=False requests density only."""
@@ -1256,17 +1259,34 @@ class StanModel:
     def sample_rmhmc(self, data=None, *, seed=None, batch_workers=1, **kwargs):
         """Experimental SoftAbs RMHMC, requiring derivatives='third'.
 
-        Independent chains execute serially; batch_workers controls the
-        bound model's parallel third-order contractions. This does not use
-        Stan's NUTS/HMC services or their checkpoint formats.
+        parallel_chains controls independent chain lanes; batch_workers controls
+        native contractions within each lane. The default uses one of each.
+        This does not use Stan's NUTS/HMC services or their checkpoint formats.
         """
         check_cancel(kwargs.get("cancel_token"))
         if getattr(self, "_derivatives", None) != "third":
             raise ValueError("Recompile with derivatives='third' for RMHMC")
         seed = _seed(seed)
-        return self.bind(data, seed=seed, batch_workers=batch_workers).sample_rmhmc(
-            seed=seed, **kwargs
+        bound = self.bind(data, seed=seed, batch_workers=batch_workers)
+        try:
+            return bound.sample_rmhmc(seed=seed, **kwargs)
+        finally:
+            bound.close()
+
+    def resume_rmhmc(self, path, data=None, **kwargs):
+        """Resume a trusted RMHMC archive using the saved binding seed and worker count."""
+        from ._rmhmc_checkpoint import read_metadata
+
+        check_cancel(kwargs.get("cancel_token"))
+        metadata = read_metadata(path)
+        identity = metadata["identity"]
+        bound = self.bind(
+            data, seed=identity["binding_seed"], batch_workers=identity["batch_workers"]
         )
+        try:
+            return bound.resume_rmhmc(path, **kwargs)
+        finally:
+            bound.close()
 
     def sample_external(self, sampler, data=None, *, seed=None, **kwargs):
         """Call a third-party sampler adapter with a persistent BoundModel."""

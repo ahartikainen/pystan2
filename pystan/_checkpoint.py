@@ -111,30 +111,45 @@ def _write_encoded_checkpoint(path, encoded_metadata, state, *, overwrite=False)
     return path
 
 
+def _read_manifest(archive):
+    if sorted(archive.namelist()) != ["manifest.json", "state.bin"]:
+        raise ValueError("Invalid checkpoint archive entries")
+    for name, limit in (("manifest.json", _MAX_MANIFEST), ("state.bin", _MAX_STATE)):
+        if not 0 < archive.getinfo(name).file_size <= limit:
+            raise ValueError("Invalid checkpoint entry size")
+    manifest = json.loads(archive.read("manifest.json"))
+    if not isinstance(manifest, dict) or set(manifest) != {
+        "format",
+        "schema",
+        "metadata",
+        "manifest_sha256",
+        "state_sha256",
+    }:
+        raise ValueError("Invalid checkpoint manifest")
+    if manifest["format"] != _FORMAT or manifest["schema"] != _SCHEMA:
+        raise ValueError("Unsupported checkpoint schema")
+    checksum = manifest.pop("manifest_sha256")
+    if checksum != digest(canonical_json(manifest)):
+        raise ValueError("Checkpoint manifest checksum mismatch")
+    if not isinstance(manifest["metadata"], dict):
+        raise ValueError("Invalid checkpoint metadata")
+    return manifest
+
+
+def read_checkpoint_metadata(path):
+    """Check only the envelope manifest, without reading the potentially large state.
+
+    This is for choosing a restore configuration. A full read_checkpoint call
+    must still verify the payload checksum before restoring any state.
+    """
+    with zipfile.ZipFile(path, "r") as archive:
+        return _read_manifest(archive)["metadata"]
+
+
 def read_checkpoint(path):
     """Read only the two expected entries, without extracting anything."""
     with zipfile.ZipFile(path, "r") as archive:
-        if sorted(archive.namelist()) != ["manifest.json", "state.bin"]:
-            raise ValueError("Invalid checkpoint archive entries")
-        for name, limit in (("manifest.json", _MAX_MANIFEST), ("state.bin", _MAX_STATE)):
-            if not 0 < archive.getinfo(name).file_size <= limit:
-                raise ValueError("Invalid checkpoint entry size")
-        manifest = json.loads(archive.read("manifest.json"))
-        if not isinstance(manifest, dict) or set(manifest) != {
-            "format",
-            "schema",
-            "metadata",
-            "manifest_sha256",
-            "state_sha256",
-        }:
-            raise ValueError("Invalid checkpoint manifest")
-        if manifest["format"] != _FORMAT or manifest["schema"] != _SCHEMA:
-            raise ValueError("Unsupported checkpoint schema")
-        checksum = manifest.pop("manifest_sha256")
-        if checksum != digest(canonical_json(manifest)):
-            raise ValueError("Checkpoint manifest checksum mismatch")
-        if not isinstance(manifest["metadata"], dict):
-            raise ValueError("Invalid checkpoint metadata")
+        manifest = _read_manifest(archive)
         state = archive.read("state.bin")
         if digest(state) != manifest["state_sha256"]:
             raise ValueError("Native checkpoint checksum mismatch")

@@ -7,9 +7,13 @@ we reject failed solves and proposals that fail an explicit reverse check.
 
 import math
 import operator
+from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
+from filelock import FileLock
 
 from ._cancel import InferenceCancelled, check_cancel
 from ._softabs import _alpha
@@ -367,6 +371,15 @@ class RMHMCResult:
     adapt_step_size: bool
     initial_unconstrained: np.ndarray
     settings: dict
+    transitions_completed: int = 0
+    planned_transitions: int = 0
+    initial_step_sizes: np.ndarray | None = None
+    step_search_evaluations: np.ndarray | None = None
+
+    @property
+    def completed(self):
+        """Whether every planned warmup and sampling transition was executed."""
+        return self.transitions_completed == self.planned_transitions
 
     def __getitem__(self, name):
         return self.posterior[name]
@@ -417,14 +430,19 @@ class RMHMCResult:
                 },
             )
             groups[prefix + "sample_stats"] = _dataset(stats, {}, {}, labels)
+        tuning = {
+            "step_size": ("chain", self.final_step_size),
+            "initial_position": (
+                ("chain", "unconstrained_parameter"),
+                self.initial_unconstrained,
+            ),
+        }
+        if self.initial_step_sizes is not None:
+            tuning["initial_step_size"] = ("chain", self.initial_step_sizes)
+        if self.step_search_evaluations is not None:
+            tuning["step_search_evaluations"] = ("chain", self.step_search_evaluations)
         groups["rmhmc_tuning"] = xr.Dataset(
-            {
-                "step_size": ("chain", self.final_step_size),
-                "initial_position": (
-                    ("chain", "unconstrained_parameter"),
-                    self.initial_unconstrained,
-                ),
-            },
+            tuning,
             coords={
                 "chain": np.arange(1, len(self.final_step_size) + 1),
                 "unconstrained_parameter": np.asarray(self.unconstrained_param_names, dtype=str),
@@ -435,10 +453,57 @@ class RMHMCResult:
                 "iter_warmup": self.iter_warmup,
                 "adapt_step_size": int(self.adapt_step_size),
                 "inference_method": "experimental_softabs_rmhmc",
+                "transitions_completed": self.transitions_completed,
+                "planned_transitions": self.planned_transitions,
                 **self.settings,
             },
         )
         return xr.DataTree.from_dict(groups)
+
+
+def _find_step(
+    system, q, rng, low, high, iterations, options, reverse_atol, reverse_rtol, max_energy_error
+):
+    """Bounded one-step search at the initial position using one fixed momentum.
+
+    This is initialization, never a retry of an actual sampling proposal. The
+    probe RNG is separate from the chain RNG; each candidate uses the same
+    momentum and uniform variate to reduce noise in the search.
+    """
+    state = deepcopy(rng.bit_generator.state)
+    step = min(max(0.05, low), high)
+    best = None
+    grow = None
+    for _count in range(1, iterations + 1):
+        check_cancel(options["cancel_token"])
+        rng.bit_generator.state = deepcopy(state)
+        _, diagnostic = _transition(
+            system, q, rng, step, 1, options, reverse_atol, reverse_rtol, max_energy_error
+        )
+        acceptable = not diagnostic["diverging"] and diagnostic["acceptance_rate"] >= 0.5
+        if acceptable:
+            best = step
+        if grow is None:
+            grow = acceptable
+        elif acceptable != grow:
+            break
+        next_step = min(high, step * 2) if grow else max(low, step / 2)
+        if next_step == step:
+            break
+        step = next_step
+    if best is None:
+        raise IntegrationError("step_size", "No acceptable initial RMHMC step size found")
+    return best, _count
+
+
+@dataclass
+class _Chain:
+    q: np.ndarray
+    rng: np.random.Generator
+    step: float
+    starting_step: float
+    averaging: _DualAveraging
+    search_evaluations: int = 0
 
 
 def sample_rmhmc(
@@ -465,6 +530,12 @@ def sample_rmhmc(
     save_warmup=False,
     constrain=True,
     cancel_token=None,
+    parallel_chains=1,
+    step_search_iterations=32,
+    checkpoint_path=None,
+    checkpoint_every=25,
+    max_transitions=None,
+    resume=False,
 ):
     """Sample using dense SoftAbs RMHMC and Metropolis correction.
 
@@ -472,8 +543,12 @@ def sample_rmhmc(
     Always samples the unconstrained log density with its transform Jacobian.
     Initial positions are unconstrained: shape (D,) or (chains,D); default zero.
     ``n_steps`` is an integer or inclusive (min,max) independently sampled each
-    transition. Chains are serial with independent NumPy SeedSequence streams.
+    transition. Chain lanes are independent, with distinct SeedSequence streams.
+    ``step_size="auto"`` enables a bounded initial search using a separate RNG.
     Warmup adapts only the step size, not alpha; no adaptation after warmup.
+    ``checkpoint_path`` writes atomic synchronized snapshots, ``max_transitions``
+    stops after that many additional transitions per chain. Resume with
+    :func:`resume_rmhmc` to restore settings, RNG state and the complete prefix.
     Failed or non-reversible trajectories leave the position unchanged and are
     recorded as divergences. Finite-tolerance implicit solves remain experimental.
     """
@@ -494,11 +569,22 @@ def sample_rmhmc(
     if hi >= np.iinfo(np.int64).max:
         raise ValueError("n_steps is too large")
     alpha = _alpha(alpha)
-    step_size = _positive(step_size, "step_size")
+    auto_step = isinstance(step_size, str) and step_size == "auto"
+    if not auto_step:
+        step_size = _positive(step_size, "step_size")
     low = _positive(min_step_size, "min_step_size")
     high = _positive(max_step_size, "max_step_size")
-    if not low <= step_size <= high:
+    if low > high or (not auto_step and not low <= step_size <= high):
         raise ValueError("Require min_step_size <= step_size <= max_step_size")
+    parallel_chains = _integer(parallel_chains, "parallel_chains", 1)
+    if parallel_chains > chains:
+        raise ValueError("parallel_chains must not exceed chains")
+    step_search_iterations = _integer(step_search_iterations, "step_search_iterations", 1)
+    checkpoint_every = _integer(checkpoint_every, "checkpoint_every", 1)
+    if max_transitions is not None:
+        max_transitions = _integer(max_transitions, "max_transitions", 0)
+    if checkpoint_path is None and (resume or max_transitions is not None):
+        raise ValueError("resume and max_transitions require checkpoint_path")
     target_accept = float(target_accept)
     if not 0 < target_accept < 1:
         raise ValueError("target_accept must be between zero and one")
@@ -511,6 +597,8 @@ def sample_rmhmc(
         max_iterations=_integer(max_iterations, "max_iterations", 1),
         cancel_token=cancel_token,
     )
+    if resume and initial_position is not None:
+        raise ValueError("Initial positions are restored from the checkpoint")
     if initial_position is None:
         initial_position = np.zeros(d)
     initial = np.asarray(initial_position, dtype=np.float64)
@@ -520,67 +608,369 @@ def sample_rmhmc(
         raise ValueError("initial_position must be finite, shape (D,) or (chains,D)")
     seed = None if seed is None else _integer(seed, "seed", 0)
     sequence = np.random.SeedSequence(seed)
-    draws = np.empty((chains, ns, d))
-    stats = _stats(chains, ns)
-    warmup = np.empty((chains, nw if save_warmup else 0, d))
+    config = dict(
+        chains=chains,
+        iter_warmup=nw,
+        iter_sampling=ns,
+        step_size=step_size,
+        n_steps=[lo, hi],
+        alpha=alpha,
+        seed=int(sequence.entropy),
+        adapt_step_size=bool(adapt_step_size),
+        target_accept=target_accept,
+        min_step_size=low,
+        max_step_size=high,
+        solver_atol=atol,
+        solver_rtol=rtol,
+        max_iterations=options["max_iterations"],
+        reverse_atol=reverse_atol,
+        reverse_rtol=reverse_rtol,
+        max_energy_error=max_energy_error,
+        save_warmup=bool(save_warmup),
+        step_search_iterations=step_search_iterations,
+    )
+    path = None if checkpoint_path is None else Path(checkpoint_path).expanduser().resolve()
+    if path is not None and not path.parent.is_dir():
+        raise FileNotFoundError(path.parent)
+    lock = nullcontext() if path is None else FileLock(str(path) + ".lock", timeout=0)
+    with lock:
+        return _run_chains(
+            bound,
+            initial.copy(),
+            config,
+            options,
+            sequence,
+            parallel_chains,
+            path,
+            checkpoint_every,
+            max_transitions,
+            resume,
+            constrain,
+        )
+
+
+def _run_chains(
+    bound,
+    initial,
+    config,
+    options,
+    sequence,
+    parallel_chains,
+    path,
+    checkpoint_every,
+    max_transitions,
+    resume,
+    constrain,
+):
+    from . import _rmhmc_checkpoint as checkpoint
+    from ._sampler_collection import _TaskPool
+
+    chains, d = initial.shape
+    nw, ns = config["iter_warmup"], config["iter_sampling"]
+    save_warmup = config["save_warmup"]
+    adapt = bool(config["adapt_step_size"] and nw)
+    lo, hi = config["n_steps"]
+    low, high = config["min_step_size"], config["max_step_size"]
+    alpha, target = config["alpha"], config["target_accept"]
+    reverse = (config["reverse_atol"], config["reverse_rtol"], config["max_energy_error"])
+    token = options["cancel_token"]
+    identity = None if path is None else bound._rmhmc_identity()
+    if path is not None and path.exists() and not resume:
+        raise FileExistsError(path)
+    states = []
+    completed = 0
+    saved = False
+
+    def shapes(count):
+        nw_done = min(nw, count) if save_warmup else 0
+        ns_done = max(0, count - nw)
+        return {
+            "initial": ((chains, d), np.float64),
+            "position": ((chains, d), np.float64),
+            "step": ((chains,), np.float64),
+            "starting_step": ((chains,), np.float64),
+            "mean": ((chains,), np.float64),
+            "hbar": ((chains,), np.float64),
+            "adapt_iterations": ((chains,), np.int64),
+            "search_evaluations": ((chains,), np.int64),
+            "draws": ((chains, ns_done, d), np.float64),
+            "warmup": ((chains, nw_done, d), np.float64),
+            **{f"stats_{k}": ((chains, ns_done), dt) for k, dt in _STATS.items()},
+            **{f"warmup_stats_{k}": ((chains, nw_done), dt) for k, dt in _STATS.items()},
+        }
+
+    if resume:
+        completed, rngs, arrays = checkpoint.read(path, identity, config, shapes)
+    stop = nw + ns if max_transitions is None else min(nw + ns, completed + max_transitions)
+    # Allocate only the prefix this invocation can actually populate, not the
+    # entire schedule when stopping deliberately at an early checkpoint.
+    draws = np.empty((chains, max(0, stop - nw), d))
+    stats = _stats(chains, draws.shape[1])
+    warmup = np.empty((chains, min(nw, stop) if save_warmup else 0, d))
     wstats = _stats(chains, warmup.shape[1])
-    final_steps = np.empty(chains)
-    adapt = bool(adapt_step_size and nw)
-    for c, chain_seed in enumerate(sequence.spawn(chains)):
-        rng = np.random.default_rng(chain_seed)
-        system = _SoftAbsSystem(bound, alpha)
-        q = initial[c].copy()
-        # Validate even the full third-order force at initialization. A broken
-        # or unsupported model must fail rather than yield a chain of rejections.
-        _evaluate(system, q, np.zeros(d))
-        step = step_size
-        averaging = _DualAveraging(step, target_accept, low, high)
-        for i in range(nw + ns):
-            check_cancel(cancel_token)
-            if i == nw and adapt:
-                step = averaging.final
-            steps = lo if lo == hi else int(rng.integers(lo, hi + 1))
-            q, diagnostic = _transition(
-                system, q, rng, step, steps, options, reverse_atol, reverse_rtol, max_energy_error
+    if resume:
+        initial = arrays["initial"]
+        if not np.isfinite(initial).all() or not np.isfinite(arrays["position"]).all():
+            raise ValueError("Nonfinite RMHMC checkpoint position")
+        if not isinstance(rngs, list) or len(rngs) != chains:
+            raise ValueError("Invalid RMHMC checkpoint RNG count")
+        nw_done = min(nw, completed) if save_warmup else 0
+        ns_done = max(0, completed - nw)
+        if not np.isfinite(arrays["draws"]).all() or not np.isfinite(arrays["warmup"]).all():
+            raise ValueError("Nonfinite RMHMC checkpoint draws")
+        draws[:, :ns_done] = arrays["draws"]
+        warmup[:, :nw_done] = arrays["warmup"]
+        for key in _STATS:
+            stats[key][:, :ns_done] = arrays[f"stats_{key}"]
+            wstats[key][:, :nw_done] = arrays[f"warmup_stats_{key}"]
+        for c in range(chains):
+            step, starting = (float(arrays[key][c]) for key in ("step", "starting_step"))
+            if not all(low * (1 - 1e-14) <= x <= high * (1 + 1e-14) for x in (step, starting)):
+                raise ValueError("Invalid RMHMC checkpoint step size")
+            averaging = _DualAveraging(starting, target, low, high)
+            averaging.mean = float(arrays["mean"][c])
+            averaging.hbar = float(arrays["hbar"][c])
+            averaging.t = int(arrays["adapt_iterations"][c])
+            search = int(arrays["search_evaluations"][c])
+            if (
+                not math.log(low) - 1e-12 <= averaging.mean <= math.log(high) + 1e-12
+                or not -1 <= averaging.hbar <= 1
+                or averaging.t != (min(nw, completed) if adapt else 0)
+                or not 0 <= search <= config["step_search_iterations"]
+            ):
+                raise ValueError("Invalid RMHMC checkpoint adaptation state")
+            rng = np.random.default_rng()
+            rng.bit_generator.state = rngs[c]
+            states.append(
+                _Chain(arrays["position"][c].copy(), rng, step, starting, averaging, search)
             )
-            if i < nw:
-                if save_warmup:
-                    warmup[c, i] = q
-                    for name, value in diagnostic.items():
-                        wstats[name][c, i] = value
-                if adapt:
-                    step = averaging.update(diagnostic["acceptance_rate"])
-            else:
-                draws[c, i - nw] = q
-                for name, value in diagnostic.items():
-                    stats[name][c, i - nw] = value
-        final_steps[c] = step
+        # A saved draw prefix and the continuation position must agree.
+        last = (
+            draws[:, ns_done - 1]
+            if ns_done
+            else warmup[:, nw_done - 1]
+            if nw_done
+            else initial
+            if completed == 0
+            else None
+        )
+        if last is not None and not np.array_equal(last, arrays["position"]):
+            raise ValueError("RMHMC checkpoint position does not match draw prefix")
+        del arrays, rngs
+        saved = True
+
+    # One independent bound model and metric cache per lane. Each lane can
+    # use a persistent contraction pool. Each chain owns its RNG and tuning.
+    lanes = [bound]
+    tasks = _TaskPool(parallel_chains)
+    try:
+        for _ in range(1, parallel_chains):
+            lanes.append(bound._fork())
+        lane_systems = [_SoftAbsSystem(lane, alpha) for lane in lanes]
+        systems = [lane_systems[c % parallel_chains] for c in range(chains)]
+        groups = [range(i, chains, parallel_chains) for i in range(parallel_chains)]
+        if not resume:
+            chain_seeds = sequence.spawn(chains)
+
+            def initialize(group):
+                result = []
+                for c in group:
+                    rng = np.random.default_rng(chain_seeds[c])
+                    system, q = systems[c], initial[c].copy()
+                    _evaluate(system, q, np.zeros(d))
+                    step = config["step_size"]
+                    search = 0
+                    if step == "auto":
+                        probe = np.random.default_rng(chain_seeds[c].spawn(1)[0])
+                        step, search = _find_step(
+                            system,
+                            q,
+                            probe,
+                            low,
+                            high,
+                            config["step_search_iterations"],
+                            options,
+                            *reverse,
+                        )
+                    result.append(
+                        (
+                            c,
+                            _Chain(
+                                q, rng, step, step, _DualAveraging(step, target, low, high), search
+                            ),
+                        )
+                    )
+                return result
+
+            states = [
+                state
+                for _, state in sorted(
+                    (item for group in tasks.map(initialize, groups) for item in group),
+                    key=lambda item: item[0],
+                )
+            ]
+
+        def publish():
+            nonlocal saved
+            nw_done = min(nw, completed) if save_warmup else 0
+            ns_done = max(0, completed - nw)
+            arrays = {
+                "initial": initial,
+                "position": np.stack([s.q for s in states]),
+                "step": np.array([s.step for s in states], dtype=np.float64),
+                "starting_step": np.array([s.starting_step for s in states], dtype=np.float64),
+                "mean": np.array([s.averaging.mean for s in states], dtype=np.float64),
+                "hbar": np.array([s.averaging.hbar for s in states], dtype=np.float64),
+                "adapt_iterations": np.array([s.averaging.t for s in states], dtype=np.int64),
+                "search_evaluations": np.array(
+                    [s.search_evaluations for s in states], dtype=np.int64
+                ),
+                "draws": draws[:, :ns_done],
+                "warmup": warmup[:, :nw_done],
+                **{f"stats_{k}": a[:, :ns_done] for k, a in stats.items()},
+                **{f"warmup_stats_{k}": a[:, :nw_done] for k, a in wstats.items()},
+            }
+            checkpoint.write(
+                path,
+                identity,
+                config,
+                completed,
+                [s.rng.bit_generator.state for s in states],
+                arrays,
+                overwrite=saved,
+            )
+            saved = True
+
+        if path is not None and not saved:
+            publish()  # A recoverable initial state, even if the first block fails.
+        if resume and stop == completed:
+            # Persist a schedule extension even if no new transitions were requested.
+            publish()
+        while completed < stop:
+            check_cancel(token)
+            end = stop if path is None else min(stop, completed + checkpoint_every)
+
+            def advance(group, begin=completed, end=end):
+                for c in group:
+                    state, system = states[c], systems[c]
+                    for i in range(begin, end):
+                        check_cancel(token)
+                        steps = lo if lo == hi else int(state.rng.integers(lo, hi + 1))
+                        state.q, diagnostic = _transition(
+                            system, state.q, state.rng, state.step, steps, options, *reverse
+                        )
+                        if i < nw:
+                            if save_warmup:
+                                warmup[c, i] = state.q
+                                for name, value in diagnostic.items():
+                                    wstats[name][c, i] = value
+                            if adapt:
+                                state.step = state.averaging.update(diagnostic["acceptance_rate"])
+                                if i + 1 == nw:
+                                    state.step = state.averaging.final
+                        else:
+                            draws[c, i - nw] = state.q
+                            for name, value in diagnostic.items():
+                                stats[name][c, i - nw] = value
+
+            tasks.map(advance, groups)
+            # The worker join barrier is the only commit point. Failure or
+            # cancellation leaves the previous complete archive untouched.
+            completed = end
+            if path is not None:
+                publish()
+    finally:
+        tasks.close()
+        for lane in lanes[1:]:
+            lane.close()
+    nw_done = min(nw, completed) if save_warmup else 0
+    ns_done = max(0, completed - nw)
+
+    # Keep fully populated arrays directly; trim and release excess storage only
+    # for partial runs (including interruption before the first sampling draw).
+    def prefix(a, count):
+        return a if count == a.shape[1] else a[:, :count].copy()
+
+    draws, warmup = prefix(draws, ns_done), prefix(warmup, nw_done)
+    stats = {k: prefix(a, ns_done) for k, a in stats.items()}
+    wstats = {k: prefix(a, nw_done) for k, a in wstats.items()}
     return RMHMCResult(
         draws,
         stats,
         warmup,
         wstats,
-        _constrain(bound, draws, cancel_token) if constrain else {},
-        _constrain(bound, warmup, cancel_token) if constrain else {},
-        final_steps,
+        _constrain(bound, draws, token) if constrain else {},
+        _constrain(bound, warmup, token) if constrain else {},
+        np.array([s.step for s in states]),
         bound.unconstrained_param_names,
-        int(sequence.entropy),
+        config["seed"],
         alpha,
         nw,
         adapt,
         initial.copy(),
         {
-            "initial_step_size": step_size,
+            "initial_step_size": config["step_size"],
             "n_steps_min": lo,
             "n_steps_max": hi,
-            "target_accept": target_accept,
-            "min_step_size": low,
-            "max_step_size": high,
-            "solver_atol": atol,
-            "solver_rtol": rtol,
-            "max_iterations": options["max_iterations"],
-            "reverse_atol": reverse_atol,
-            "reverse_rtol": reverse_rtol,
-            "max_energy_error": max_energy_error,
+            **{
+                k: config[k]
+                for k in (
+                    "target_accept",
+                    "min_step_size",
+                    "max_step_size",
+                    "solver_atol",
+                    "solver_rtol",
+                    "max_iterations",
+                    "reverse_atol",
+                    "reverse_rtol",
+                    "max_energy_error",
+                )
+            },
+            "parallel_chains": parallel_chains,
         },
+        completed,
+        nw + ns,
+        np.array([s.starting_step for s in states]),
+        np.array([s.search_evaluations for s in states], dtype=np.int64),
+    )
+
+
+def resume_rmhmc(
+    bound,
+    path,
+    *,
+    iter_sampling=None,
+    parallel_chains=1,
+    checkpoint_every=25,
+    max_transitions=None,
+    constrain=True,
+    cancel_token=None,
+):
+    """Resume a trusted checkpoint, optionally extending its sampling schedule.
+
+    The target, compiled binary, binding seed and within-chain worker count
+    must match. Only the execution lane count, checkpoint frequency, output
+    transformation and total sampling length may change. The original seed,
+    warmup, adaptation and algorithm settings are restored automatically.
+    """
+    from ._rmhmc_checkpoint import read_metadata
+
+    check_cancel(cancel_token)
+    metadata = read_metadata(path)
+    config = dict(metadata["config"])
+    if iter_sampling is not None:
+        iter_sampling = _integer(iter_sampling, "iter_sampling", 1)
+        if iter_sampling < config["iter_sampling"]:
+            raise ValueError("Cannot shorten an RMHMC checkpoint sampling schedule")
+        config["iter_sampling"] = iter_sampling
+    return sample_rmhmc(
+        bound,
+        **config,
+        checkpoint_path=path,
+        resume=True,
+        parallel_chains=parallel_chains,
+        checkpoint_every=checkpoint_every,
+        max_transitions=max_transitions,
+        constrain=constrain,
+        cancel_token=cancel_token,
     )
