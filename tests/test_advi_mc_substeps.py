@@ -182,8 +182,12 @@ def test_advi_mc_retry_exhaustion(tmp_path):
             assert read_checkpoint(run.checkpoint_path)[1] == saved
 
 
-def test_advi_mc_corrupt_suffix(model, tmp_path):
-    with model.variational_session(_DATA, **_OPTIONS) as session:
+@pytest.mark.parametrize("algorithm", ["meanfield", "fullrank"])
+@pytest.mark.parametrize("threads", [1, 2])
+def test_advi_mc_corrupt_suffix(model, tmp_path, algorithm, threads):
+    with model.variational_session(
+        _DATA, **_OPTIONS, algorithm=algorithm, threads=threads
+    ) as session:
         ordinary = session._native.checkpoint()
         session.advance_evaluations(1)
         raw = session._native.checkpoint()
@@ -193,12 +197,18 @@ def test_advi_mc_corrupt_suffix(model, tmp_path):
     # unique versioned marker rather than assume a constant offset.
     offset = raw.rindex(struct.pack("<Q", 0x5053414456494D43))
     assert offset > 0 and len(raw) > len(ordinary)
+    good = write_checkpoint(tmp_path / "good.zip", meta, raw)
     for i, malformed in enumerate(
         (raw[:-1], raw + b"x", raw[: offset + 24] + struct.pack("<Q", 3) + raw[offset + 32 :])
     ):
         path = write_checkpoint(tmp_path / f"bad-{i}.zip", meta, malformed)
         with pytest.raises(RuntimeError):
             model.load_checkpoint(path)
+        # A failed restore must not poison the service or the valid checkpoint.
+        with model.load_checkpoint(good) as restored:
+            assert restored._native.checkpoint() == raw
+            assert restored.state.evaluation_attempts == 1
+            restored.advance_evaluations(1)
 
 
 def test_advi_mc_journal_cross_process(model, tmp_path):

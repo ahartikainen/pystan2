@@ -2117,3 +2117,32 @@ patch base is `ee0d593`; the supplied CI run checked out `0fa7b68f`.
   not been executed. Full inference suite, clean wheels, and cross-platform
   native validation are not established by this run.
 - Ruff 0.17.6 lint/format (173 files) and `git diff --check` passed.
+
+## Windows explicit-state construction: earlier CI run 131646678371
+
+The supplied logs checked out merge `421145a`. Both Linux jobs reported
+354 passed, five failed and four skipped native tests. Their five external
+C++ function lookup failures match the translation namespace bug addressed
+in the bound-third/SoftAbs revision; that revision reran the external callback
+and header bundle tests, not all five failing tests. All non-native jobs
+passed. Both Windows clang-cl jobs failed in TBB 2020.3's non-void
+`task_arena::execute` delegate when returning a move-only `unique_ptr`.
+The MSVC native job stopped with an access violation in the corrupt ADVI
+checkpoint restore test. The bundled TBB implementation's delegate destroys
+its result storage unconditionally, including after a factory exception
+before a result exists. This is a plausible common cause of the two symptoms,
+not a confirmed Windows crash diagnosis from a native debugger.
+
+Use a void arena delegate with caller-owned result and exception storage.
+Transfer the completed state only after the arena returns, and rethrow the
+original exception outside the arena. No ABI or checkpoint format changes.
+The ADVI corruption test now covers both variational families and thread
+counts one and two, restores a valid checkpoint after each malformed restore,
+and advances the restored state.
+
+Local validation: the focused C++ fixture passed with GCC and Clang (2 tests);
+the actual helper also compiled against the recovered TBB 2020.3 headers
+with both compilers. Ruff 0.17.6 lint and formatting passed for the changed
+Python files. The four expanded native corruption cases were collected, not
+executed. Windows compilation/runtime and the complete Stan native suite
+remain to be verified in CI.

@@ -1,5 +1,6 @@
 // GPL-3.0-only. Common model lifecycle, output callbacks and dispatch.
 #include "service_common.hpp"
+#include "arena_owned.hpp"
 #include "state_trace.hpp"
 #include "sampling_model.hpp"
 #include "variational_history.hpp"
@@ -680,7 +681,7 @@ extern "C" void* ps_state_create(void* ptr, const ps_options* o,
     if (o->threads_per_chain < 0) throw std::invalid_argument("Invalid thread count");
     const int threads = std::max(1, o->threads_per_chain);
     tbb::task_arena arena(threads);
-    auto state = arena.execute([&]() -> std::unique_ptr<ps::AlgorithmState> {
+    auto state = ps::make_owned_in_arena<ps::AlgorithmState>(arena, [&]() -> std::unique_ptr<ps::AlgorithmState> {
       stan::math::ChainableStack stack;
       auto& model = *static_cast<State*>(ptr)->model;
       if (o->algorithm == 9)
