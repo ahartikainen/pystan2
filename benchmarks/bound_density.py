@@ -145,6 +145,25 @@ def _upstream_calls(model, positions):
     return gradients, both
 
 
+def _run_pystan3_worker(python, request, response):
+    # A venv's Python executable can be a symlink to the base interpreter.
+    # Make the path absolute without resolving that symlink, so Python finds
+    # the venv's pyvenv.cfg. Isolated mode excludes inherited Python paths.
+    subprocess.run(
+        [
+            os.path.abspath(python),
+            "-I",
+            str(Path(__file__).resolve()),
+            "--worker-input",
+            str(request),
+            "--worker-output",
+            str(response),
+        ],
+        cwd=request.parent,
+        check=True,
+    )
+
+
 def _pystan3_worker(request, response):
     """Run only in the external PyStan 3 environment; never import local pystan."""
     import httpstan
@@ -347,21 +366,7 @@ def run(
                 json.dumps({"code": CODE, "cases": cases, "seed": seed, "repeats": repeats}),
                 encoding="utf-8",
             )
-            env = os.environ.copy()
-            env.pop("PYTHONPATH", None)
-            subprocess.run(
-                [
-                    str(Path(pystan3_python).resolve()),
-                    str(Path(__file__).resolve()),
-                    "--worker-input",
-                    str(request),
-                    "--worker-output",
-                    str(response),
-                ],
-                cwd=folder,
-                env=env,
-                check=True,
-            )
+            _run_pystan3_worker(pystan3_python, request, response)
             report["external"]["pystan3"] = {
                 "status": "executed",
                 **json.loads(response.read_text(encoding="utf-8")),

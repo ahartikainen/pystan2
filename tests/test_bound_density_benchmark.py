@@ -1,3 +1,8 @@
+import json
+import os
+import venv
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -36,3 +41,31 @@ def test_upstream_api_adapter():
     lp, g = both()
     np.testing.assert_array_equal(lp, [-2.5, -12.5])
     np.testing.assert_array_equal(g, gradients())
+
+
+def test_pystan3_worker_preserves_virtual_environment(tmp_path, monkeypatch):
+    env_dir = tmp_path / "external"
+    venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(env_dir)
+    executable = env_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if os.name != "nt":
+        assert executable.resolve() != executable.absolute()
+
+    worker = tmp_path / "worker.py"
+    worker.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "Path(sys.argv[-1]).write_text(json.dumps({"
+        "'prefix': sys.prefix, 'isolated': sys.flags.isolated"
+        "}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    request = tmp_path / "request.json"
+    request.write_text("{}", encoding="utf-8")
+    response = tmp_path / "response.json"
+    monkeypatch.setattr(bench, "__file__", str(worker))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    bench._run_pystan3_worker(executable.relative_to(tmp_path), request, response)
+    result = json.loads(response.read_text(encoding="utf-8"))
+    assert Path(result["prefix"]).resolve() == env_dir.resolve()
+    assert result["isolated"] == 1

@@ -3,12 +3,12 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: Native platform group (macOS runners may be queued separately)
+        description: Native platform group or external comparison only
         type: choice
-        options: [linux, windows, macos, all]
+        options: [linux, windows, macos, all, external]
         default: linux
       external_comparison:
-        description: Run separate Linux CmdStan and upstream PyStan3 API comparison
+        description: Also run Linux CmdStan and upstream PyStan3 comparison (automatic for external target)
         type: boolean
         default: false
 
@@ -17,6 +17,7 @@ permissions:
 
 jobs:
   plan:
+    if: inputs.target != 'external'
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
@@ -42,6 +43,7 @@ jobs:
           PY
 
   native:
+    if: inputs.target != 'external'
     needs: plan
     strategy:
       fail-fast: false
@@ -80,7 +82,7 @@ jobs:
       - run: python -m ruff check .
       - run: python -m ruff format --check .
       - run: python -c "import pystan; pystan.install_stan(prepare=False)"
-      - run: python -m pytest -v tests/test_bound_third.py tests/test_bridge.py --junitxml=reports/bound-tests.xml
+      - run: python -m pytest -v tests/test_bound_third.py tests/test_bridge.py tests/test_bound_density_benchmark.py --junitxml=reports/bound-tests.xml
       - run: python -m benchmarks.bound_density --profile smoke --repeats 3 --output reports/bound-density.json
       - if: always()
         uses: actions/upload-artifact@v7
@@ -96,7 +98,7 @@ jobs:
           if-no-files-found: ignore
 
   external-comparison:
-    if: inputs.external_comparison
+    if: inputs.target == 'external' || inputs.external_comparison
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
