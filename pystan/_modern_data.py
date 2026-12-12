@@ -1,15 +1,18 @@
 """Optional table/array adapters; all bound data ultimately belongs to Stan."""
 
+import sys
 from collections.abc import Mapping
 
 import numpy as np
 
 
 def _kind(value, package, name):
-    return any(
-        cls.__module__.startswith(package + ".") and cls.__name__ == name
-        for cls in type(value).__mro__
-    )
+    # Optional packages are already imported by callers constructing these
+    # objects. Use their public types, not implementation module names (which
+    # changed for pandas 3). Do not import optional dependencies for NumPy data.
+    module = sys.modules.get(package)
+    cls = getattr(module, name, None)
+    return isinstance(cls, type) and isinstance(value, cls)
 
 
 def _lazy(value):

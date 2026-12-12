@@ -106,6 +106,67 @@ def test_table_data_and_coordinate_conflicts(monkeypatch):
     np.testing.assert_array_equal(coords["X_column"], ["one", "two"])
 
 
+@pytest.mark.parametrize("public_modules", [False, True])
+def test_public_table_types_across_module_layouts(monkeypatch, public_modules):
+    pd = pytest.importorskip("pandas")
+    xr = pytest.importorskip("xarray")
+    model, _ = _mock_model(monkeypatch)
+    # Exercise both older private implementation module names and newer public
+    # module names, regardless of the locally installed package versions.
+    for cls, package, private_module in (
+        (pd.DataFrame, "pandas", "pandas.core.frame"),
+        (pd.Series, "pandas", "pandas.core.series"),
+        (xr.Dataset, "xarray", "xarray.core.dataset"),
+        (xr.DataArray, "xarray", "xarray.core.dataarray"),
+    ):
+        monkeypatch.setattr(cls, "__module__", package if public_modules else private_module)
+
+    class Frame(pd.DataFrame):
+        pass
+
+    frame = Frame({"y": [2, 1]}, index=pd.Index(["b", "a"], name="obs"))
+    array = xr.DataArray([2, 1], dims="obs", coords={"obs": ["b", "a"]}, name="y")
+    for data in (frame, frame.y, array, array.to_dataset(), {"y": array}):
+        posterior = model.bind(data)
+        assert posterior.data == {"y": [2, 1]}
+        assert posterior.dims == {"y": ("obs",)}
+        np.testing.assert_array_equal(posterior.coords["obs"], ["b", "a"])
+    posterior = model.bind({"X": frame}, dims={"X": ["obs", "feature"]})
+    assert posterior.data == {"X": [[2], [1]]}
+    np.testing.assert_array_equal(posterior.coords["feature"], ["y"])
+
+
+def test_materialized_public_pandas_types(monkeypatch):
+    pd = pytest.importorskip("pandas")
+    model, _ = _mock_model(monkeypatch)
+    monkeypatch.setattr(pd.DataFrame, "__module__", "pandas")
+    monkeypatch.setattr(pd.Series, "__module__", "pandas")
+    frame = pd.DataFrame({"y": [2, 1]}, index=pd.Index(["b", "a"], name="obs"))
+
+    class LazyFrame:
+        def __dask_graph__(self):
+            return {"data": 1}
+
+        def __array__(self, *args, **kwargs):
+            raise AssertionError("Implicit lazy conversion")
+
+    calls = []
+    lazy = LazyFrame()
+
+    def compute(*values):
+        calls.append(values)
+        return (frame,)
+
+    monkeypatch.setitem(sys.modules, "dask", SimpleNamespace(compute=compute))
+    with pytest.raises(ValueError, match="compute=True"):
+        model.bind(lazy)
+    assert calls == []
+    posterior = model.bind(lazy, compute=True)
+    assert calls == [(lazy,)]
+    assert posterior.data == {"y": [2, 1]}
+    np.testing.assert_array_equal(posterior.coords["obs"], ["b", "a"])
+
+
 def test_named_dataarray_and_explicit_json(tmp_path, monkeypatch):
     xr = pytest.importorskip("xarray")
     model, _ = _mock_model(monkeypatch)

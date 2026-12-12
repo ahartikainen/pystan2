@@ -6,7 +6,7 @@ from copy import deepcopy
 import numpy as np
 
 from ._functions import FunctionBatchChunk
-from ._modern_data import named_data, pandas_array
+from ._modern_data import _kind, named_data, pandas_array
 from ._modern_execution import InferenceRun, checkpoint_run, resume_run, start_service
 from ._modern_functions import LogDensity
 from ._modern_results import InferenceResult, OptimizeResult, _wrap_result
@@ -14,13 +14,6 @@ from .model import StanModel as _StanModel
 from .model import _int, _json_mapping
 
 _RESERVED_DIMS = {"chain", "draw", "sample", "proposal", "pred_id"}
-
-
-def _xarray_kind(value, name):
-    # Do not import xarray just to accept plain Python or NumPy inputs.
-    return any(
-        cls.__module__.startswith("xarray.") and cls.__name__ == name for cls in type(value).__mro__
-    )
 
 
 def _coordinates(values):
@@ -70,7 +63,7 @@ def _binding_data(data, dims, coords, *, compute=False):
     for name, value in data.items():
         if not isinstance(name, str):
             raise TypeError("Stan data names must be strings")
-        if _xarray_kind(value, "DataArray"):
+        if _kind(value, "xarray", "DataArray"):
             named = _axis_names(value.dims)
             if name in axes and axes[name] != named:
                 raise ValueError(f"dims for {name!r} must match its DataArray dimension order")
