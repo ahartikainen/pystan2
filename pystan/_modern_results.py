@@ -87,18 +87,7 @@ class InferenceResult(Mapping):
 
     def to_datatree(self, **kwargs):
         """Complete labeled inference groups, independent of ArviZ."""
-        tree = self._fit.to_datatree(**kwargs)
-        # The existing backend uses 'sample' for independent approximations.
-        # Rename only sample axes, never the parameter/history axes or raw
-        # Pathfinder proposal axis. Keep the compatibility archive unchanged.
-        for name in list(tree.children):
-            node = tree[name]
-            ds = node.to_dataset()
-            if ds.attrs.get("sample_dims") == ["sample"]:
-                ds = ds.rename({"sample": "draw"})
-                ds.attrs["sample_dims"] = ["draw"]
-                tree[name] = ds
-        return tree
+        return self._fit.to_datatree(**kwargs)
 
     def to_xarray(self, group=None, **kwargs):
         """Primary Dataset or one explicitly requested group."""
@@ -160,7 +149,7 @@ class InferenceResult(Mapping):
             axes = ()
         elif self._independent:
             values = values.reshape((chains * draws, bound.num_params))
-            axes = ("proposal",) if getattr(self._fit, "is_raw_proposals", False) else ("draw",)
+            axes = ("proposal",) if getattr(self._fit, "is_raw_proposals", False) else ("sample",)
         else:
             axes = ("chain", "draw")
         values.setflags(write=False)
@@ -179,8 +168,9 @@ class InferenceResult(Mapping):
             else:
                 primary = self.to_xarray()
                 coords["draw"] = primary.coords["draw"].values
-        if "proposal" in axes:
-            coords["proposal"] = np.arange(values.shape[0])
+        if "sample" in axes or "proposal" in axes:
+            axis = axes[0]
+            coords[axis] = self.to_xarray().coords[axis].values
         return xr.DataArray(
             values, dims=(*axes, "unconstrained_parameter"), coords=coords, name="unconstrained"
         )
@@ -365,6 +355,11 @@ class OptimizeResult(InferenceResult):
     def parameters(self):
         names = self._fit.parameter_names
         return {name: self[name] for name in self if names is None or name in names}
+
+    @property
+    def jacobian_adjustment(self):
+        """Whether the optimized objective includes the transformation Jacobian."""
+        return self._fit.jacobian
 
     @property
     def objective(self):

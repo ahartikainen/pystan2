@@ -6,7 +6,6 @@ import struct
 import numpy as np
 import pytest
 
-from pystan import compile_functions
 from pystan._function_gradient import _active_arguments
 from pystan._functions import (
     StanFunction,
@@ -20,6 +19,7 @@ from pystan._functions import (
     _type,
     _wrappers,
 )
+from pystan.compatibility import compile_functions
 
 NATIVE = pytest.mark.skipif(
     os.environ.get("PYSTAN_RUN_NATIVE") != "1", reason="Native Stan not enabled"

@@ -14,8 +14,9 @@ from time import perf_counter
 
 import numpy as np
 
-from pystan import _build, compile_functions
+from pystan import _build
 from pystan._functions import _batch_payload, _stack_batch
+from pystan.compatibility import compile_functions
 
 SOURCE = """
 functions {

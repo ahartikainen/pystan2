@@ -123,7 +123,7 @@ def test_approximation_shapes(method, cls, result_cls, labels):
     assert fit["beta"].shape == (6, 2)
     assert fit["empty"].shape == (6, 0, 3)
     ds = fit.to_xarray()
-    assert ds.beta.dims == ("draw", "feature")
+    assert ds.beta.dims == ("sample", "feature")
     assert "chain" not in ds.dims
     np.testing.assert_array_equal(ds.beta, fit["beta"])
     assert old.to_xarray().beta.dims == ("sample", "feature")
@@ -178,7 +178,7 @@ def test_modern_result_archives(tmp_path, labels):
         fit.save(path)
         options = {"consolidated": False} if engine == "zarr" else {}
         with xr.open_datatree(path, engine=engine, **options) as tree:
-            assert tree["posterior"]["beta"].dims == ("draw", "feature")
+            assert tree["posterior"]["beta"].dims == ("sample", "feature")
         loaded = pystan.load_result(path)
         assert isinstance(loaded, pystan.VariationalResult)
         for name in fit:
@@ -249,7 +249,7 @@ def test_data_binding_and_argument_mapping(monkeypatch):
     ds = fit.to_xarray("observed_data", observed_data=["y", "zero_data"])
     assert ds.zero_data.shape == (0, 3)
     assert ds.feature.values.tolist() == ["b", "a"]
-    mode = posterior.optimize(max_iterations=20)
+    mode = posterior.optimize(max_iterations=20, jacobian_adjustment=True)
     assert calls[-1][2]["iter"] == 20
     assert isinstance(mode, pystan.OptimizeResult)
     posterior.variational(draws=11, max_iterations=13)
@@ -259,6 +259,13 @@ def test_data_binding_and_argument_mapping(monkeypatch):
     assert calls[-1][2]["num_draws"] == 8 and calls[-1][2]["max_lbfgs_iters"] == 17
     posterior.laplace(mode=mode, draws=12)
     assert calls[-1][2]["mode"] is mode.native_fit
+    assert mode.jacobian_adjustment
+    with pytest.raises(ValueError, match="jacobian_adjustment must match"):
+        posterior.laplace(mode=mode, jacobian_adjustment=False)
+    posterior.laplace(optimize_options={"max_iterations": 15, "algorithm": "newton"})
+    assert calls[-1][2]["optimize_kwargs"]["iter"] == 15
+    with pytest.raises(TypeError, match="Use optimize_options"):
+        posterior.laplace(optimize_kwargs={"iter": 10})
     with pytest.raises(TypeError):
         posterior.sample(iter_sampling=3)
     with pytest.raises(ValueError, match="Raw proposals"):
@@ -296,23 +303,28 @@ def test_native_modern_facade(tmp_path):
     """
     model = pystan.compile_model(code, services="lazy", derivatives="second", build_jobs=1)
     ds = xr.Dataset({"N": 2, "y": ("obs", [0.2, 0.3])}, coords={"obs": ["a", "b"]})
+    pd = pytest.importorskip("pandas")
+    with model.bind(
+        {"N": 2, "y": pd.Series([0.2, 0.3], index=pd.Index(["a", "b"], name="obs"))}, seed=3
+    ) as table_posterior:
+        table_value, table_gradient = table_posterior.log_density.value_and_gradient([0.5])
     with model.bind(ds, seed=3, dims={"empty": ["empty_dim"]}, batch_workers=2) as posterior:
         x = [0.5]
         f = posterior.log_density
-        lp, grad, hess = f.hessian(x)
+        lp, grad, hess = f.value_gradient_hessian(x)
+        assert lp == pytest.approx(table_value)
+        np.testing.assert_array_equal(grad, table_gradient)
         np.testing.assert_allclose(grad, [-1.0])
         np.testing.assert_allclose(hess, [[-3.0]])
-        np.testing.assert_allclose(f.hvp(x, direction=[2.0])[2], [-6.0])
-        np.testing.assert_allclose(f.jvp(x, direction=[2.0])[1], [-2.0])
-        np.testing.assert_allclose(f.vjp(x, cotangent=[2.0])[1], [-2.0])
-        np.testing.assert_allclose(f.batch([[0.5], [0.5]], method="gradient")[1], [[-1.0], [-1.0]])
+        np.testing.assert_allclose(f.hvp(x, direction=[2.0]), [-6.0])
+        np.testing.assert_allclose(f.jvp(x, direction=[2.0]), [-2.0])
+        np.testing.assert_allclose(f.vjp(x, cotangent=[2.0]), [-2.0])
+        np.testing.assert_allclose(f.batch([[0.5], [0.5]], method="gradient"), [[-1.0], [-1.0]])
         np.testing.assert_allclose(
-            f.batch([[0.5], [0.5]], method="hvp", direction=[2.0])[2], [[-6.0], [-6.0]]
+            f.batch([[0.5], [0.5]], method="hvp", direction=[2.0]), [[-6.0], [-6.0]]
         )
-        np.testing.assert_allclose(
-            f.batch([[0.5], [0.5]], method="jacobian")[1], [[[-1.0]], [[-1.0]]]
-        )
-        assert f.batch(np.empty((0, 1)), method="hessian")[2].shape == (0, 1, 1)
+        np.testing.assert_allclose(f.batch([[0.5], [0.5]], method="jacobian"), [[[-1.0]], [[-1.0]]])
+        assert f.batch(np.empty((0, 1)), method="hessian").shape == (0, 1, 1)
         assert f(x) == pytest.approx(lp)
         fit = posterior.sample(chains=2, parallel_chains=1, warmup=10, draws=6, thin=2, seed=42)
         old = model.native_model.sample(
@@ -344,7 +356,7 @@ def test_native_modern_facade(tmp_path):
         fit.save(tmp_path / "fit.zip")
         np.testing.assert_array_equal(pystan.load_result(tmp_path / "fit.zip")["mu"], fit["mu"])
         assert fit.to_xarray("observed_data", observed_data="y").obs.values.tolist() == ["a", "b"]
-        optimum = posterior.optimize(seed=42, jacobian=True)
+        optimum = posterior.optimize(seed=42, jacobian_adjustment=True)
         assert optimum["mu"] == pytest.approx(1 / 6, abs=1e-4)
         gq = posterior.generate_quantities(optimum, seed=42)
         assert gq["sim"].shape == ()
@@ -367,7 +379,11 @@ def test_native_modern_facade(tmp_path):
             assert isinstance(approx, expected_type)
             assert approx["mu"].shape == (8,)
             assert approx["empty"].shape == (8, 0)
-            assert approx.to_xarray().mu.dims == ("draw",)
+            assert approx.to_xarray().mu.dims == ("sample",)
+            assert approx.to_unconstrained(posterior, labeled=True).dims == (
+                "sample",
+                "unconstrained_parameter",
+            )
             assert np.isfinite(approx["mu"]).all()
         fixed = posterior.sample(
             algorithm="fixed_param", chains=1, draws=4, init={"mu": 0.1}, seed=12

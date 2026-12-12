@@ -534,7 +534,11 @@ paths, separately linked external libraries, and arbitrary Python callbacks
 in this header interface are not implemented. User C++ is trusted
 native code and can execute arbitrary operations in the Python process.
 
-### Standalone Stan functions
+### Standalone Stan functions (compatibility API)
+
+The examples in this section use `pystan.compatibility`. The modern facade
+uses the same kernels but distinguishes derivative-only and combined calls;
+see [Modern Python API](modern-api.md#numerical-functions).
 
 Use `pystan.compile_functions(code)` to compile a complete Stan `functions`
 block, or `pystan.compile_functions(file="model.stan")` to compile functions

@@ -5,11 +5,15 @@ __version__ = "2.2026.12.5"
 from ._build import MATH_VERSION, STAN_VERSION, BuildError, install_stan, prepare_stan
 from ._cancel import CancellationToken, InferenceCancelled
 from ._external import ExternalFunction
-from ._functions import FunctionBatchChunk, compile_functions, load_functions
-from ._functions import StanFunction as CompiledFunction
-from ._functions import StanFunctions as CompiledFunctions
+from ._functions import FunctionBatchChunk
 from ._modern import BoundModel, CompiledModel, LogDensity, compile_model, load_model
 from ._modern_execution import InferenceRun, ResumableRun, RunHistoryBatch
+from ._modern_functions import (
+    CompiledFunction,
+    CompiledFunctions,
+    compile_functions,
+    load_functions,
+)
 from ._modern_results import load_result
 from ._opencl import OpenCLDevice, opencl_devices
 from ._progress import ProgressEvent

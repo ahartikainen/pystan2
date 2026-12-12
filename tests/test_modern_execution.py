@@ -54,7 +54,8 @@ def test_background_success_snapshot_and_await(monkeypatch):
             release.set()
 
         async def collect():
-            return await run
+            assert await run is run
+            return await run.result_async()
 
         fit = asyncio.run(collect())
         assert isinstance(fit, pystan.SampleResult)
@@ -133,7 +134,7 @@ def test_background_cancellation_failure_and_cancelled_waiter():
 def test_async_services_identical(fake_model, method, kwargs, expected):  # noqa: F811
     with pystan.CompiledModel(fake_model).bind({}, seed=1) as posterior:
         if method == "laplace":
-            kwargs = dict(kwargs, mode=posterior.optimize(seed=9, jacobian=True))
+            kwargs = dict(kwargs, mode=posterior.optimize(seed=9, jacobian_adjustment=True))
         call = getattr(posterior, method)
         baseline = call(seed=17, **kwargs)
         with call(seed=17, background=True, **kwargs) as run:
@@ -282,8 +283,8 @@ fit.save(sys.argv[2])
         ("value", {}),
         ("gradient", {}),
         ("jacobian", {}),
-        ("hessian", {"curvature": "numerical"}),
-        ("hvp", {"curvature": "numerical", "direction": [2.0]}),
+        ("hessian", {"derivative_method": "numerical"}),
+        ("hvp", {"derivative_method": "numerical", "direction": [2.0]}),
         ("jvp", {"direction": [2.0]}),
         ("vjp", {"cotangent": [2.0]}),
     ],

@@ -3,7 +3,14 @@
 import ast
 
 MODULES = {
-    "pystan._modern": ("compile_model", "load_model", "CompiledModel", "BoundModel", "LogDensity"),
+    "pystan._modern": ("compile_model", "load_model", "CompiledModel", "BoundModel"),
+    "pystan._modern_functions": (
+        "compile_functions",
+        "load_functions",
+        "CompiledFunctions",
+        "CompiledFunction",
+        "LogDensity",
+    ),
     "pystan._modern_results": (
         "InferenceResult",
         "SampleResult",
@@ -79,7 +86,7 @@ def generate(root):
         "",
         "Generated directly from the selected public implementation. Signatures are not imported from the compiled extension. For behavior and examples, use the technical reference; inherited result methods are indexed under `Result` and `StanFit`.",
         "",
-        "The first four sections document the new root-level API. Subsequent implementation sections describe the pre-redesign compatibility and experimental APIs.",
+        "The first five sections document the new root-level API. Subsequent implementation sections describe the pre-redesign compatibility and experimental APIs.",
         "",
     ]
     for module, names in MODULES.items():
@@ -99,7 +106,15 @@ def generate(root):
             node = nodes[name]
             if isinstance(node, ast.ClassDef):
                 lines.extend([f"### `{name}`", "", *describe(node)])
-                for method in node.body:
+                methods = list(node.body)
+                # Include the shared numerical contract in both public callable
+                # classes without importing native code or documenting its private base.
+                if module == "pystan._modern_functions" and name in {
+                    "CompiledFunction",
+                    "LogDensity",
+                }:
+                    methods += nodes["_NumericalFunction"].body
+                for method in methods:
                     if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
                         not method.name.startswith("_") or method.name == "__init__"
                     ):

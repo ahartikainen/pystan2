@@ -207,6 +207,9 @@ def test_generated_public_reference():
     ):
         assert f"`{name}`" in text
     assert "num_paths" in text
+    assert "`CompiledFunction`" in text and "`LogDensity`" in text
+    assert "`third_derivative_product`" in text and "`value_and_gradient`" in text
+    assert "`export_state`" in text and "`result_async`" in text
 
 
 def test_runnable_notebook_sources():

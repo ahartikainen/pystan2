@@ -13,7 +13,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from pystan import FunctionBatchChunk, compile_functions, load_functions
+from pystan import FunctionBatchChunk
 from pystan import _function_bundle as bundle
 from pystan import _functions as functions
 from pystan._function_gradient import GradientCompiler
@@ -28,7 +28,7 @@ from pystan._functions import (
     _view_batch,
     _wrappers,
 )
-from pystan.compatibility import StanFunction, StanFunctions
+from pystan.compatibility import StanFunction, StanFunctions, compile_functions, load_functions
 
 CPP = """
 // [[stan::function]]

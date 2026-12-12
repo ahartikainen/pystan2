@@ -6,9 +6,10 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pytest
 
-from pystan import BuildError, compile_functions, load_functions
+from pystan import BuildError
 from pystan._function_gradient import GradientCompiler, _hessian_dispatch
 from pystan._functions import StanFunction, _batch_payload, _wrappers
+from pystan.compatibility import compile_functions, load_functions
 
 CPP = """
 // [[stan::function]]

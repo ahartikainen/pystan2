@@ -171,13 +171,20 @@ class InferenceRun(_LiveObservations):
         self.result(timeout=timeout)
         return self
 
-    async def _await_result(self):
-        return await asyncio.shield(asyncio.wrap_future(self._future))
+    async def _await_result(self, timeout=None):
+        return await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(self._future)), timeout)
+
+    async def wait_async(self, timeout=None):
+        await self._await_result(timeout)
+        return self
+
+    async def result_async(self, timeout=None):
+        return await self._await_result(timeout)
 
     def __await__(self):
-        return self._await_result().__await__()
+        return self.wait_async().__await__()
 
-    def checkpoint(self, path=None):
+    def checkpoint(self):
         raise RuntimeError(
             "Ordinary inference cannot be checkpointed; use posterior.checkpoint_run()"
         )
@@ -386,13 +393,17 @@ class ResumableRun(_LiveObservations):
             future.result(timeout=timeout)
         return self
 
-    async def _await_job(self):
+    async def wait_async(self, timeout=None):
         if self._future is not None:
-            await asyncio.shield(asyncio.wrap_future(self._future))
+            await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(self._future)), timeout)
         return self
 
+    async def result_async(self, timeout=None, **options):
+        await self.wait_async(timeout)
+        return await asyncio.to_thread(self.result, **options)
+
     def __await__(self):
-        return self._await_job().__await__()
+        return self.wait_async().__await__()
 
     def cancel(self):
         if self._journal.status.lifecycle != "running":
@@ -402,13 +413,13 @@ class ResumableRun(_LiveObservations):
 
     pause = cancel
 
-    def checkpoint(self, path=None):
-        """Return the durable journal directory, or export its latest native state.
+    def checkpoint(self):
+        """Return the durable journal directory used by posterior.resume()."""
+        return self.directory
 
-        An exported state ZIP lacks the journal's draw history. Resume the
-        directory with posterior.resume(), not the exported state ZIP.
-        """
-        return self.directory if path is None else self._journal.export_checkpoint(path)
+    def export_state(self, path):
+        """Export native state only, without journal history (not a resumable journal)."""
+        return self._journal.export_checkpoint(path)
 
     def iter_history(self, *, phase=None):
         for batch in self._journal.iter_diagnostics(phase=phase):
@@ -417,7 +428,7 @@ class ResumableRun(_LiveObservations):
     def iter_evaluations(self, *, phase=None):
         yield from self._journal.iter_evaluations(phase=phase)
 
-    def result(self, *, timeout=None, **options):
+    def result(self, timeout=None, **options):
         self.wait(timeout)
         if self.method == "pathfinder":
             draws = options.pop("draws", 1000)
@@ -474,6 +485,8 @@ def checkpoint_run(posterior, directory, *, method, init, seed, threads, progres
     """Translate common modern names into the explicit engine constructor."""
     _validate_checkpoint_progress(progress)
     legacy = {
+        "jacobian",
+        "initials",
         "initial",
         "inits",
         "num_warmup",
@@ -484,16 +497,28 @@ def checkpoint_run(posterior, directory, *, method, init, seed, threads, progres
     }
     if legacy & options.keys():
         raise TypeError(f"Use modern argument names, not {sorted(legacy & options.keys())}")
-    opts = dict(options, initial=init, seed=seed)
+    opts = dict(options)
+    from ._modern_initialization import checkpoint_initialization
+
+    if method == "optimize":
+        adjustment = opts.get("jacobian_adjustment", False)
+        if type(adjustment) is not bool:
+            raise TypeError("jacobian_adjustment must be a bool")
+    elif "jacobian_adjustment" in opts:
+        raise TypeError("jacobian_adjustment is supported for optimization only")
+    opts.update(checkpoint_initialization(posterior, method, init, seed, opts))
+    if method == "optimize":
+        opts["jacobian"] = opts.pop("jacobian_adjustment", False)
     if method == "sample":
         opts["threads_per_chain"] = threads
-        opts["num_warmup"] = opts.pop("warmup", 0)
+        warmup = opts.pop("warmup", None)
+        opts["num_warmup"] = 1000 if warmup is None else warmup
         if "step_size" in opts:
             opts["stepsize"] = opts.pop("step_size")
     elif method in {"optimize", "variational", "pathfinder"}:
         opts["threads"] = threads
         if method == "pathfinder":
-            paths = opts.pop("paths", 1)
+            paths = opts.pop("paths", 4)
             if paths != 1:
                 method = "pathfinders"
                 opts["num_paths"] = paths

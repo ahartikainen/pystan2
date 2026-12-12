@@ -6,7 +6,9 @@ from copy import deepcopy
 import numpy as np
 
 from ._functions import FunctionBatchChunk
+from ._modern_data import named_data, pandas_array
 from ._modern_execution import InferenceRun, checkpoint_run, resume_run, start_service
+from ._modern_functions import LogDensity
 from ._modern_results import InferenceResult, OptimizeResult, _wrap_result
 from .model import StanModel as _StanModel
 from .model import _int, _json_mapping
@@ -52,15 +54,15 @@ def _merge_coordinate(coords, name, values):
     coords[name] = values
 
 
-def _binding_data(data, dims, coords):
+def _binding_data(data, dims, coords, *, compute=False):
     """Snapshot inputs and their labels without xarray alignment or reordering."""
     labels = {}
-    for name, value in (coords or {}).items():
+    if coords is not None and not isinstance(coords, Mapping):
+        raise TypeError("coords must be a mapping")
+    for name, value in named_data(coords or {}, compute=compute).items():
         _merge_coordinate(labels, name, value)
     axes = {name: _axis_names(names) for name, names in (dims or {}).items()}
-    if _xarray_kind(data, "Dataset"):
-        # Only data_vars are Stan inputs. Coordinates are labels, not implicit data.
-        data = {name: data[name] for name in data.data_vars}
+    data = named_data(data, compute=compute)
     if not isinstance(data, Mapping):
         data = _json_mapping(data)
     values = {}
@@ -77,6 +79,12 @@ def _binding_data(data, dims, coords):
                 if axis in value.coords and value.coords[axis].dims == (axis,):
                     _merge_coordinate(labels, axis, value.coords[axis].values)
             value = value.values
+        pandas = pandas_array(name, value, axes)
+        if pandas is not None:
+            value, named, axis_labels = pandas
+            axes[name] = _axis_names(named)
+            for axis, labels_for_axis in axis_labels.items():
+                _merge_coordinate(labels, axis, labels_for_axis)
         arr = np.asarray(value)
         shape = arr.shape
         if name in axes and arr.size == 0 and len(axes[name]) > arr.ndim:
@@ -150,9 +158,9 @@ class CompiledModel:
         """Explicit access to the compatibility implementation."""
         return self._model
 
-    def bind(self, data=None, *, dims=None, coords=None, seed=None, batch_workers=1):
+    def bind(self, data=None, *, dims=None, coords=None, seed=None, batch_workers=1, compute=False):
         """Bind a snapshot of data and optional dimension labels to the model."""
-        values, axes, labels, shapes = _binding_data(data, dims, coords)
+        values, axes, labels, shapes = _binding_data(data, dims, coords, compute=compute)
         native = self._model.bind(values, seed=seed, batch_workers=batch_workers)
         try:
             shapes.update({name: var.dims for name, var in native._layout.variables.items()})
@@ -168,7 +176,9 @@ class CompiledModel:
 
     def expose_functions(self):
         """Return the model's frozen standalone Stan functions."""
-        return self._model.expose_functions()
+        from ._modern_functions import CompiledFunctions
+
+        return CompiledFunctions(self._model.expose_functions())
 
     def __repr__(self):
         return f"<CompiledModel {self.name!r}>"
@@ -218,7 +228,7 @@ class BoundModel:
         return deepcopy(self._coords)
 
     @property
-    def num_params(self):
+    def num_unconstrained_parameters(self):
         return self._bound.num_params
 
     @property
@@ -233,10 +243,6 @@ class BoundModel:
     def native_bound(self):
         """Explicit escape hatch for external samplers and legacy operations."""
         return self._bound
-
-    def density(self, *, propto=True, jacobian=True):
-        """Log-density function with explicit Stan normalization conventions."""
-        return LogDensity(self._bound, propto=propto, jacobian=jacobian)
 
     def unconstrain(self, parameters):
         """Map constrained parameter values to the Stan coordinate vector."""
@@ -323,6 +329,7 @@ class BoundModel:
         self,
         *,
         algorithm="lbfgs",
+        jacobian_adjustment=False,
         max_iterations=2000,
         seed=None,
         init="random",
@@ -332,10 +339,13 @@ class BoundModel:
         **options,
     ):
         """Return a point estimate, not a posterior draw."""
+        if type(jacobian_adjustment) is not bool:
+            raise TypeError("jacobian_adjustment must be a bool")
         return self._infer(
             "optimize",
             dict(
                 algorithm=algorithm,
+                jacobian=jacobian_adjustment,
                 iter=max_iterations,
                 seed=seed,
                 inits=init,
@@ -427,6 +437,8 @@ class BoundModel:
         self,
         *,
         mode=None,
+        optimize_options=None,
+        jacobian_adjustment=True,
         draws=1000,
         seed=None,
         threads=1,
@@ -435,22 +447,54 @@ class BoundModel:
         init="random",
         **options,
     ):
-        """Gaussian approximation around a compatible optimized mode."""
+        """Gaussian approximation around a mode with a matching Jacobian convention."""
+        if type(jacobian_adjustment) is not bool:
+            raise TypeError("jacobian_adjustment must be a bool")
         if isinstance(mode, OptimizeResult):
+            if mode.jacobian_adjustment != jacobian_adjustment:
+                raise ValueError("Mode and Laplace jacobian_adjustment must match")
             mode = mode.native_fit
         elif isinstance(mode, InferenceResult):
             raise TypeError("mode must be an optimization result or native mode")
+        if "optimize_kwargs" in options:
+            raise TypeError("Use optimize_options rather than optimize_kwargs")
         if mode is None:
-            optimize_options = dict(options.pop("optimize_kwargs", {}) or {})
-            if "inits" in optimize_options:
-                raise TypeError("Use init rather than optimize_kwargs['inits']")
-            optimize_options["inits"] = init
-            options["optimize_kwargs"] = optimize_options
-        elif not (isinstance(init, str) and init == "random"):
-            raise ValueError("init is only used when finding a Laplace mode")
+            optimizer = dict(optimize_options or {})
+            forbidden = {
+                "iter",
+                "inits",
+                "init",
+                "seed",
+                "jacobian",
+                "jacobian_adjustment",
+                "threads",
+                "progress",
+                "background",
+                "coords",
+                "dims",
+                "cancel_token",
+            }
+            if forbidden & optimizer.keys():
+                raise TypeError(
+                    f"Use Laplace's shared arguments and max_iterations, not {sorted(forbidden & optimizer.keys())}"
+                )
+            optimizer["iter"] = optimizer.pop("max_iterations", 2000)
+            optimizer["inits"] = init
+            optimizer["threads"] = threads
+            options["optimize_kwargs"] = optimizer
+        elif optimize_options is not None or not (isinstance(init, str) and init == "random"):
+            raise ValueError("init and optimize_options are only used when finding a Laplace mode")
         return self._infer(
             "laplace_sample",
-            dict(mode=mode, draws=draws, seed=seed, threads=threads, progress=progress, **options),
+            dict(
+                mode=mode,
+                draws=draws,
+                jacobian=jacobian_adjustment,
+                seed=seed,
+                threads=threads,
+                progress=progress,
+                **options,
+            ),
             background=background,
         )
 
@@ -464,6 +508,10 @@ class BoundModel:
 
         if not isinstance(result, InferenceResult):
             raise TypeError("Expected an inference result")
+        if getattr(result.native_fit, "is_raw_proposals", False):
+            raise ValueError(
+                "Raw Pathfinder proposals are not posterior samples; resample before generating quantities"
+            )
         if type(background) is not bool:
             raise TypeError("background must be a bool")
         data, dims, coords = self.data, self.dims, self.coords
@@ -501,7 +549,7 @@ class BoundModel:
         directory,
         *,
         method="sample",
-        init=None,
+        init="random",
         seed=None,
         threads=1,
         progress=False,
@@ -509,7 +557,8 @@ class BoundModel:
     ):
         """Create a durable run with an explicit native stateful engine.
 
-        Unlike ordinary inference, init=None means zero unconstrained coordinates.
+        The common initialization choices are random, zero or a constrained mapping.
+        A complete unconstrained vector is also supported by the explicit engines.
         Advance in blocks with run.warmup(), run.adapt() or run.advance().
         """
         return checkpoint_run(
@@ -558,7 +607,7 @@ def _readonly_result(result):
     return result
 
 
-class LogDensity:
+class _DensityKernel:
     """Callable scalar function of unconstrained coordinates, using native AD."""
 
     def __init__(self, native, *, propto=True, jacobian=True):

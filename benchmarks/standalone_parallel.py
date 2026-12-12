@@ -11,7 +11,8 @@ from pathlib import Path
 
 import numpy as np
 
-from pystan import _build, compile_functions
+from pystan import _build
+from pystan.compatibility import compile_functions
 
 from .standalone import _compare, _paired
 

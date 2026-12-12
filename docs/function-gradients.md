@@ -1,4 +1,10 @@
-# Standalone function derivatives (experimental)
+# Standalone function derivatives (compatibility API)
+
+This page documents the historical combined-return API under
+`pystan.compatibility`. For the modern derivative-only and combined methods,
+see [Modern Python API](modern-api.md#numerical-functions). The native types,
+AD kernels, buffer rules and bundle formats described here also apply to the
+modern facade.
 
 Standalone deterministic functions can be differentiated without binding model
 data or running a sampler. Scalar `real` results support gradients, Jacobians,
