@@ -1,522 +1,108 @@
 # PyStan 2 — experimental modernization
 
-**Version 2.2026.12.5 · Unofficial proof of concept · Not an official PyStan release.**
+**[Read the documentation →](https://ahartikainen.github.io/pystan2/)** · [Quick start](docs/index.md) · [Runnable tutorials](docs/index.md#learn-by-example)
 
-This is an experimental, source-level replacement of the older PyStan 2 development
-repository. It retains a small PyStan 2-style Python interface while replacing the
-Cython model extensions, bundled historical Stan tree, distutils builds and in-package
-statistical analysis with a native in-process bridge, pinned modern Stan sources and
-ArviZ. The original PyStan project and Stan contributors deserve credit for the
-interface and underlying inference algorithms. See [LICENSE](LICENSE).
+**Version 2.2026.12.5 · Unofficial, experimental · Not an official PyStan release.**
 
-**Status:** real Stan 2.40.0 compilation and eight of nine native tests passed on
-Linux (GCC/Clang) and Windows (installed clang-cl/MSVC) in the preceding CI run.
-The remaining optimization accuracy assertion and macOS Pathfinder build error
-are addressed in this revision. The new revision has passed local fixture tests
-but still needs a native CI run. Treat this branch as an experimental implementation,
-not a validated inference engine. See [VALIDATION.md](VALIDATION.md).
+Modern Stan 2.40.0 / Stan Math 5.4.0 inference in a local Python process, with
+native compilation caching, direct NumPy draw buffers and optional xarray and
+ArviZ integration. The project keeps PyStan 2 conventions available while
+providing a modern API and a selected PyStan 3-style data-bound interface.
+See [the license](LICENSE) and [validation status](VALIDATION.md).
 
-## Dependencies and architecture
+## Start here
 
-| Component | Choice |
-| --- | --- |
-| Python | CPython 3.12+ (normal GIL-enabled builds) |
-| Stan / stanc3 / CmdStan | 2.40.0 |
-| Stan Math | 5.4.0 (matching upstream bundled dependencies, including Eigen 5.0.1) |
-| Python native binding | pybind11 3.1.0, CMake 3.24+, scikit-build-core |
-| Model toolchain | C++17; GNU Make + GCC/Clang on Unix, native clang-cl/MSVC on Windows |
-| Draw storage | NumPy 2, native float64, Fortran-order |
-| Analysis | ArviZ 1.3+ / arviz-base 1.3.1+; optional legacy ArviZ 0.x |
-
-Inspired by httpstan's reuse of model-independent compilation units and CmdStanPy's
-in-memory draw access interface, but without an HTTP server or per-chain CmdStan
-processes. CmdStan supplies the pinned source tree, stanc3 and dependency build
-rules. It is not the sampler executable used at runtime.
-
-```text
-Stan source -> stanc3 -> generated C++ -> model.o ------+
-Stan + Math headers -> cached PCH -----------^          |
-Stan services -> cached independent service objects ---+--> model.so/dylib/dll
-TBB + Sundials -> cached dependency libraries ---------+
-Python -> pybind11 bridge -> versioned C ABI -----------> model library
-                    -> native threads, independent Stan chains
-                    <- directly written NumPy draws -> ArviZ
-```
-
-The native bridge releases the GIL during model creation and sampling. Each chain
-constructs its own model from the same data and writes into its disjoint array
-slice. There is one output buffer, no CSV serialization, no per-draw Python calls,
-and no extra copy of a complete set of draws between the Stan callback and NumPy.
-Stan's service itself still constructs its row vector, which the callback copies
-into the output. This is not a claim that every step of Stan is zero-copy.
-
-A small versioned C ABI avoids exposing C++ types across the boundary between the
-Python extension and the Stan model library. On Windows both the extension and the Stan model can use the MSVC ABI with
-clang-cl (preferred) or cl. The native backend never requires MSYS2 or MinGW. Model libraries remain
-loaded for the life of the Python process to avoid unsafe destruction of native
-thread-local state. Compile only trusted Stan source and use trusted cache locations.
-Native code executes in the Python process and is not sandboxed.
-
-## Installation from source
-
-Use a new virtual environment. This project has the same distribution/import name
-as official PyStan, so do not install them together.
+From the repository root in a fresh Python 3.12+ environment, on Linux:
 
 ```sh
-python -m pip install -e ".[analysis,test]"
+python -m pip install -e ".[docs,notebook]"
 python -m pystan install --jobs 2
 ```
 
-The second command downloads the complete **version-pinned** CmdStan release archive
-and prepares the common objects and precompiled header. It validates source header and stanc versions.
-It does not verify a separately pinned cryptographic digest of the archive. The
-first install requires network access to GitHub and PyPI and sufficient disk space
-and RAM for a native Stan build. Once the source tree and wheels exist, compiling
-new models and sampling need not access the network.
-
-To reuse an existing release tree, use a dedicated copy of the complete CmdStan
-2.40.0 source distribution (not a GitHub source snapshot with empty submodules):
-
-```sh
-python -m pystan prepare --stan-home /path/to/cmdstan-2.40.0 --jobs 2
-```
-
-Set `PYSTAN_STAN_HOME` to that same location for subsequent Python sessions, or pass
-`stan_home=` to model-building functions. The default is a platform-specific
-user cache. On Unix the path must not contain spaces or shell/make metacharacters.
-The native Windows backend passes paths as individual subprocess arguments. The
-installer does not overwrite existing trees. On Unix, preparation rebuilds TBB and Sundials if this is the first preparation of
-that tree; keep `make/local` empty. Do not share a source tree with an active
-CmdStan build. Windows keeps its patched headers and objects in a private cache
-without modifying the upstream headers. The cache uses locks and
-content-addressed model names; it is local to the prepared toolchain.
-Treat the pinned upstream Stan tree as immutable: do not edit or replace headers
-in place. Use a fresh tree when updating upstream dependencies.
-
-### OS-specific toolchains (CI targets; unverified locally)
-
-- **Linux:** GNU Make, GCC/G++ or Clang/Clang++, and standard development tools.
-- **macOS:** Xcode Command Line Tools, including Apple Clang and Make. Native ARM64
-  and x86_64 toolchains are intended; the workflow tests its macOS runner architecture.
-- **Windows x64:** Native MSVC ABI using `clang-cl` by default, with the installed
-  Visual Studio 2022 SDK or the same portable LLVM/MSVC setup as the prior
-  httpstan experiment. No GNU Make, MinGW or MSYS2 is used on Windows.
-
-| Profile (`PYSTAN_WINDOWS_PROFILE`) | C++ compiler | SDK / linker |
-| --- | --- | --- |
-| `official-clang-cl` | Installed LLVM clang-cl | Installed VS 2022 / Windows SDK |
-| `portable-clang-cl` | Portable LLVM 20.1.8 | Portable MSVC / Windows SDK |
-| `official-msvc` | Installed cl | Installed VS 2022 / Windows SDK |
-| `portable-msvc` | Portable cl | Portable MSVC / Windows SDK |
-
-The default automatically selects `portable-clang-cl` if its files already exist,
-otherwise `official-clang-cl`. MSVC profiles are secondary experimental targets.
-The portable installer is adapted from the earlier httpstan build: it verifies
-pinned SHA-256 digests of the installer and LLVM archive and defaults to MSVC
-14.44 / SDK 26100. The existing httpstan cache is reused via
-`HTTPSTAN_TOOLCHAIN_DIR`, or explicitly override it with `PYSTAN_TOOLCHAIN_DIR`.
-Without either variable the cache is `%LOCALAPPDATA%\httpstan\toolchain`.
-A preinstalled compiler/SDK is not required in the portable profiles. The
-Microsoft tools are downloaded locally, not bundled in the package or wheel.
-Review the Microsoft Build Tools and SDK license terms before using `--accept-license`.
-
-For an existing portable compiler, from the repository root in cmd.exe:
-
-```bat
-set "PYSTAN_WINDOWS_PROFILE=portable-clang-cl"
-set "PYSTAN_STAN_HOME=C:\stan\cmdstan-2.40.0"
-python -m pip install ninja
-python pystan\_toolchain.py --profile portable-clang-cl -- python -m pip install -e ".[analysis,test]"
-python -m pystan install --jobs 4
-```
-
-If the portable toolchain is missing, first run (only after accepting the terms):
-
-```bat
-python pystan\_toolchain.py --profile portable-clang-cl --install --accept-license
-```
-
-For installed LLVM / Visual Studio, substitute `official-clang-cl` for
-`portable-clang-cl`. The toolchain script activates only the child process,
-leaves global PATH unchanged and selects Ninja for the Python extension build.
-The model builder activates the selected profile internally, including when
-called from an ordinary Python process. Select the profile and toolchain
-location before launching Python. The profile, compiler, SDK, flags, and
-private bridge source contribute to the Windows cache key.
-
-On Windows, the build prepares the matching x64 TBB DLL/import library,
-SUNDIALS C objects/static libraries, a native `.pch`, and the four independent
-Stan service `.obj` files. One bounded executor schedules independent compiler
-processes; the model-specific translation unit remains single. The linked model
-DLL loads TBB from its own directory. PCH is enabled by default and
-`PYSTAN_PCH=0` creates a separate cache entry. These Windows paths are CI targets,
-not yet tested against real Stan locally. Both installed Windows compiler profiles
-successfully built Stan and ran inference in the preceding CI run; portable
-profiles remain unverified.
-
-On Unix `PYSTAN_CXX` selects the Stan C++ compiler and `PYSTAN_MAKE` selects Make.
-`PYSTAN_OPT_LEVEL` selects compiler optimization (`0`, `1`, `2`, `3`, `s`;
-default `3`; on Windows `3` maps to `/O2`). Use a fresh Unix Stan tree when changing
-compiler/flags. `STAN_THREADS` is enabled for thread-local autodiff; separately
-configurable within-chain parallelism, GPU/OpenCL and MPI are outside the PoC.
-The default stanc optimization is `--O1`. Use `stanc_options=["--O0"]` to disable it.
-Do not enable fast-math or unsafe floating-point flags for probabilistic inference.
-
-## Minimal model interface
+On Windows, see [native toolchain setup](docs/reference.md#os-specific-toolchains-ci-targets-unverified-locally).
+The installer downloads Stan, Stan Math, RapidJSON and stanc3 directly from
+their upstream GitHub repositories, using pinned versions. Neither CmdStan nor
+CmdStanPy nor an HTTP server is needed to build or run models. Linux and
+Windows CI are active. macOS CI and hosted benchmarks are temporarily disabled;
+macOS support is not presently validated. Linux and Windows build backends
+handle [paths containing spaces](docs/reference.md#paths-containing-spaces)
+without manual drive mappings (full native CI validation pending). Compile only
+trusted model code.
 
 ```python
 import pystan
 
-code = """
-data { int<lower=1> N; vector[N] y; }
-parameters { real mu; }
-model { mu ~ normal(0, 1); y ~ normal(mu, 1); }
-generated quantities {
-    vector[N] log_lik;
-    for (i in 1:N) log_lik[i] = normal_lpdf(y[i] | mu, 1);
-}
-"""
-data = {"N": 4, "y": [0.2, 0.4, -0.3, 0.1]}
-model = pystan.StanModel(model_code=code, model_name="normal")
-fit = model.sample(data, chains=4, iter_warmup=500, iter_sampling=1000, seed=123, parallel_chains=4)
-```
-
-`StanModel(file="model.stan")` and `pystan.stanc(...)` also work with the same
-source compiler. Stan 2.40 syntax is required; very old Stan programs may need
-migration (e.g. `array[N] real x;` rather than the old postfix array syntax).
-The data may be a mapping of Python/NumPy values or a Stan JSON data file. This
-initial implementation serializes the data to JSON once in Python and parses it
-per chain inside Stan. It is optimized for draw access rather than a zero-copy
-input-data interface. Data cannot contain NaN or infinity in this JSON adapter.
-
-### Fast compilation of a single model
-
-```python
-model = pystan.StanModel(model_code=code, build_jobs=4)
-```
-
-`build_jobs` is the maximum GNU Make job budget for **one** model. It is not a
-batch-model API and does not change `parallel_chains`. The default is two jobs
-(or one on a single-core machine) to limit peak memory consumption. Use
-`python -m pystan install --jobs 4` or `python -m pystan prepare --jobs 4`
-to precompile the reusable parts before compiling any model. The same operation
-is available as `pystan.prepare_stan(jobs=4)`.
-
-The cached parts are:
-
-- The model-independent Stan/Stan Math umbrella header as a native GCC `.gch`
-  or Clang `.pch` (enabled by default). This uses the same PIC, threading,
-  visibility, optimization and compiler settings as the model library.
-- Four independent service objects: lifecycle/dispatch, NUTS, fixed-parameter
-  sampling, optimization, ADVI, Laplace and single-path Pathfinder. Their templates use Stan's `model_base` interface rather
-  than the generated model type, so the objects are reusable.
-- The upstream TBB and Sundials dependencies and the stanc3 compiler.
-
-On an unprepared tree, stanc3 is obtained first if necessary. On Unix a single
-Make dependency graph builds the header and dependencies, compiles independent
-service objects and the generated model as jobs become available, and links the
-library. On Windows the bounded native compile pool performs the analogous
-preparation and linking with clang-cl or cl. A prepared tree only needs the model-specific translation unit and
-linking for a new model. Identical translated models reuse their library. The
-shared tree is locked to prevent overlapping Make processes from corrupting
-shared artifacts. The generated C++ itself remains one translation unit:
-there is no safe general-purpose parallel split of arbitrary stanc output.
-
-A PCH avoids repeated parsing and may reuse template work, but model-specific
-template instantiation and optimization are still required. Setting `build_jobs`
-to a larger value does not make that single compilation run on multiple cores.
-Cold preparation can consume substantial RAM; increase the job limit carefully.
-Set `PYSTAN_PCH=0` before compilation to diagnose a compiler/PCH incompatibility.
-That uses a separate common cache entry and does not change the sampling API.
-The speedup is model- and compiler-dependent and has not yet been benchmarked
-with the real Stan toolchain.
-
-### Modern draw access
-
-| Call | Shape / meaning |
-| --- | --- |
-| `fit.draws()` | `(saved_draw, chain, scalar_column)`, includes sampler columns |
-| `fit.draws(inc_warmup=True)` | Same layout including any saved warmup |
-| `fit.draws(concat_chains=True)` | `(saved_draw * chain, scalar_column)`, chain-major concatenation |
-| `fit.stan_variable("mu")` | `(saved_draw * chain, ...)`, original variable dimensions |
-| `fit.stan_variables()` | Dictionary of selected structured model variables |
-| `fit.method_variables()` | Dictionary of `(saved_draw, chain)` sampler columns |
-| `fit.draws_xr()` | xarray Dataset with named chain and draw dimensions |
-| `fit.draws_pd()` | pandas DataFrame, bracketed scalar column names |
-| `fit.column_names` | Raw Stan dot-indexed scalar column names |
-
-The underlying buffer is immutable after sampling. Raw and structured views share
-memory where their index layout permits it. Removing saved warmup and then
-combining chains, non-affine index layouts, permutation, explicit dtype conversion,
-or selecting noncontiguous columns can allocate. All rectangular scalar/vector/matrix/
-array outputs are represented as float64; the conversion layer can cast selected
-variables via `dtypes`. Complex and tuple outputs are explicitly unsupported.
-
-### ArviZ (recommended)
-
-```python
-import arviz as az
-
-idata = fit.to_datatree(
-    log_likelihood={"y": "log_lik"},
-    observed_data="y",
-    coords={"observation": range(data["N"])},
-    dims={"y": ["observation"]},
-)
-print(az.summary(idata))
-```
-
-The DataTree uses `arviz_base.from_dict` with named groups including `posterior`,
-`sample_stats`, `log_likelihood`, `posterior_predictive`, `predictions`, observed
-and constant data. Use `save_warmup=True` both when sampling and converting if
-warmup groups are needed. `log_likelihood` maps the target group variable name to
-a Stan output variable name. `log_lik` is detected by default; pass `False` to
-keep it in the posterior. All MCMC analysis and visualization belongs in ArviZ.
-ArviZ 1.x does not currently implement direct `az.from_pystan(fit)` dispatch.
-Keep the PyStan 2.x API for sampling and extraction, but use the explicit
-DataTree conversion for current ArviZ. No monkey-patching of ArviZ is needed.
-The portable result file can be read independently of PyStan and the compiler:
-
-```python
-idata.to_netcdf("fit.nc", engine="h5netcdf")
-with az.from_netcdf("fit.nc", engine="h5netcdf") as restored:
-    print(az.summary(restored, var_names=["mu"]))
-```
-
-The `analysis` extra includes a NetCDF backend. CI verifies the round trip of
-posterior, statistics, log likelihood, predictive/observed data and warmup groups.
-ArviZ 0.x is optional; the `to_inference_data` adapter and lazy `sim` shim are
-best-effort compatibility for old consumers, not the primary analysis API.
-New code should use PyStan 2-style sampling with the current ArviZ DataTree.
-
-### Selected PyStan 2 compatibility
-
-```python
-fit = model.sampling(
-    data=data, chains=4, iter=2000, warmup=1000, seed=123, n_jobs=4, control={"adapt_delta": 0.9}
-)
-a = fit.extract(permuted=True)["mu"]
-b = fit.extract(permuted=False)  # legacy columns: model columns, then lp__
-c = fit["mu"]  # permuted extraction
-params = model.optimizing(data=data, seed=123)  # LBFGS point estimate
-```
-
-Supported compatibility calls include `StanModel`, `stan`, `stanc`, `sampling`,
-`optimizing`, core `vb`, `extract`, indexing, `flatnames`, `sim`, `get_sampler_params`,
-`get_logposterior`, `get_seed`, `get_stancode` and `get_adaptation_info`.
-Legacy `iter` includes warmup; modern `iter_sampling` does not. Legacy `sampling`
-saves warmup by default. `pars` selects complete variables for legacy extraction
-and default conversion; it does not reduce native output storage. Permuted
-extraction preserves alignment across variables, but its permutation is not
-bit-for-bit identical to PyStan 2. Old pickled Cython model/fit objects cannot be
-loaded by this implementation. New fit pickles contain NumPy data; new model
-pickles contain generated source and rebuild/load the library on restoration.
-As with all Python pickles, never unpickle untrusted data.
-
-NUTS with diagonal metric (adapted or not) and fixed-parameter sampling remain
-available. Legacy arguments not supported raise explicit errors. `refresh`,
-`check_hmc_diagnostics`, `verbose` and model-name obfuscation are compatibility
-placeholders. No automatic R-hat, ESS, plotting or other analysis is included.
-
-## Portable model bundles and caches
-
-The compiler caches stanc3 output by the complete frozen source snapshot and
-translator binary/options, and native libraries by generated C++, external
-headers and the shared native compiler configuration. Changing input data or
-sampling settings does not invalidate these caches. `library_path` exposes the
-local compiled library path. The default cache remains under `PYSTAN_STAN_HOME`.
-
-```python
-model = pystan.StanModel(file="model.stan", include_paths=["includes"], build_jobs=8)
-model.save("model.zip")
-restored = pystan.load_model("model.zip", build_jobs=8)
-```
-
-The ZIP is a versioned **source-only** bundle, not a pickle or a relocatable
-native DLL. It includes a manifest with SHA-256 checksums, pinned Stan/Math
-versions, model name, package version, stanc options, the original Stan source
-and frozen, rewritten copies of all static local Stan includes and user C++
-headers. The original source may contain its original paths or comments; the
-canonical compilation inputs do not depend on them. Local binary/PCH caches
-are reused when compatible; loading on a different platform compiles from
-source using the destination's toolchain. Install the matching Stan release
-on the destination first. The bundle does not redistribute the compiler,
-Stan/Math, data, posterior draws, or native binaries. It is not a self-contained
-offline Stan installation. Only load trusted model source, especially C++.
-
-## Inference services
-
-The modern methods use the same compiled native model (no CSV parsing).
-CmdStanPy-inspired interfaces are deliberately not drop-in copies of every
-option. See the native tests for examples.
-
-```python
-mode = model.optimize(data, algorithm="LBFGS", jacobian=True, seed=42)
-mode.stan_variable("mu")
-mode.create_inits()  # constrained parameter mapping, excludes GQ and TP
-mode.termination_code  # Stan's converged__ code, not a boolean
-mode.converged
-
-vi = model.variational(data, algorithm="fullrank", output_samples=2000, seed=42)
-vi.variational_mean
-vi.to_datatree()
-
-laplace = model.laplace_sample(mode=mode, draws=2000, seed=42)
-pf = model.pathfinder(data, num_paths=1, num_draws=1000, seed=42)
-gq = model.generate_quantities(data, previous_fit=vi, seed=42)
-```
-
-Optimization supports LBFGS, BFGS and Newton, including Jacobian adjustment and
-termination codes. Only the final point is stored; optimizer convergence must
-be checked by the caller. Stan's convergence tolerances apply to objective,
-gradient and step changes, not a guaranteed absolute error in every parameter.
-LBFGS and BFGS expose their tolerance settings; Newton uses Stan's own stopping rule. Native ADVI supports meanfield and fullrank and
-separates the initial variational-mean row from approximate posterior draws.
-`vb` exposes the core old mapping, without CSV/diagnostic paths. The ADVI
-`lp__` column is a historical placeholder; `log_p__` and `log_g__` are retained,
-and the placeholder is omitted from ArviZ sample statistics. Laplace uses
-Stan's native approximation around an unconstrained mode (matching Jacobian
-settings); the mode must be a suitable maximum with negative-definite Hessian.
-Pathfinder is single-path only, without multi-path PSIS resampling. These
-approximate fits use `StanFit` with an `inference_method` attribute in the
-DataTree posterior group. They are not independent MCMC chains; do not apply
-MCMC convergence diagnostics to them as if they were.
-
-Generated quantities can be recalculated from existing in-memory fit or mode
-objects, including with another model having matching parameter names/shapes.
-This path currently calls the native constrained/unconstrained transforms per
-draw. It does not import CmdStan CSVs or implement bulk native parallel GQ.
-
-## Log density, gradients and Hessians
-
-```python
-bound = model.bind(data)
-theta = bound.unconstrain_params({"mu": 0.3})
-lp, grad = bound.log_density_gradient(theta, jacobian=True)
-lp, grad, hess = bound.log_density_hessian(theta, jacobian=True)
-params = bound.constrain_params(theta)
-```
-
-The bound model parses input data once and uses the existing native model
-library; no subprocess or recompilation per evaluation. Gradients use Stan
-reverse-mode AD. The dense Hessian uses central finite differences of AD
-gradients (roughly two additional gradient evaluations per unconstrained
-parameter), symmetrized after evaluation. It is not exact second-order AD.
-`propto=False` retains normalizing terms present in the Stan program, while
-`jacobian` controls the unconstraining Jacobian. These are derivatives of the
-Stan model's target with respect to unconstrained parameters, not derivatives
-with respect to observed data. For an interior mode, `-hess` is local precision
-if positive definite. The persistent object serializes evaluations of one
-instance; create independent bound models for concurrent evaluations.
-
-`model.log_prob(params, data)` is a constrained-input convenience returning
-`(log_density, gradient)` (not a pandas DataFrame). Live `StanFit` objects also
-support legacy `log_prob`, `grad_log_prob`, `constrain_pars` and
-`unconstrain_pars`. Fit pickles intentionally do not retain native handles;
-use `model.bind(fit.data)` after reloading to evaluate derivatives.
-
-## User-defined functions
-
-Ordinary functions in a Stan `functions` block are compiled by stanc3. Include
-files are snapshotted. An external C++ function may be declared in Stan and
-implemented in a supplied header (automatically enables `--allow-undefined`):
-
-```stan
-functions { real scaled_square(real x); }
-parameters { real x; }
-model { target += -scaled_square(x); }
-```
-
-```cpp
-#pragma once
-namespace pystan_model_namespace {
-template <typename T>
-auto scaled_square(const T& x, std::ostream*) { return 2.0 * x * x; }
-}
-```
-
-```python
 model = pystan.StanModel(
-    file="model.stan", user_header="functions.hpp", cpp_include_paths=["headers"]
+    model_code="""
+    data { int<lower=1> N; vector[N] y; }
+    parameters { real mu; }
+    model { mu ~ normal(0, 1); y ~ normal(mu, 1); }
+"""
 )
-model.save("custom-model.zip")
+fit = model.sample(
+    {"N": 4, "y": [0.2, 0.4, -0.3, 0.1]},
+    chains=4,
+    iter_warmup=500,
+    iter_sampling=1000,
+    seed=42,
+)
+print(fit.variable("mu").shape)  # (1000, 4): draw, chain
+print(fit.to_xarray())  # labeled Dataset: chain, draw
+
+import arviz as az  # optional
+
+print(az.summary(fit.to_arviz()))
 ```
 
-The header must implement Stan's generated C++ calling convention and work
-with Stan Math autodiff types; do not cast autodiff arguments to doubles.
-Nested static local includes are bundled; standard and pinned upstream
-headers resolve from the destination installation. Macro-generated include
-paths, separately linked external libraries, arbitrary Python callbacks, and
-standalone `expose_stan_functions` are not implemented. User C++ is trusted
-native code and can execute arbitrary operations in the Python process.
+## Documentation
 
-## External samplers (experimental)
+- [User guide and installation](docs/index.md)
+- [Normal mean: sampling, optimization, ADVI, Pathfinder, Laplace, histories and prior simulation](docs/normal.md)
+- [Eight Schools: hierarchical modeling, labeled results and diagnostics](docs/eight-schools.md)
+- [Linear regression: prediction, posterior predictive checks and PSIS-LOO](docs/regression.md)
+- [Result types, dimensions, persistence and CSV interchange](docs/results.md)
+- [Sessions, restarts, progress and notebook controls](docs/workflows.md)
+- [Detailed technical reference: build, derivatives, performance and advanced APIs](docs/reference.md)
+- [Compatibility contract](API_COMPATIBILITY.md) and [validation record](VALIDATION.md)
+- [Build and publish the documentation from a branch](docs/building.md)
+- [Runnable Jupyter notebooks](docs/notebooks.md)
+- [Release validation and migration](docs/releasing.md)
+- [PosteriorDB: paired NUTS versus SoftAbs RMHMC benchmarks](docs/posteriordb-benchmark.md)
 
-`nuts-rs` is an alternative sampler, not a Stan compiler. `sample_external`
-accepts an adapter that can call the bound model's log density, gradient and
-transforms. The adapter owns the algorithm and result type.
-
-```python
-result = model.sample_external(my_sampler_adapter, data)
-# Optional alternative: pip install ".[nuts]"
-result = model.sample_nutpie(data, draws=1000, tune=1000, chains=4)
-```
-
-The optional nutpie helper calls its public BridgeStan compilation API and
-returns nutpie's own result. It currently accepts only a self-contained model
-with default stanc flags. This does **not** make this package's private C ABI
-BridgeStan-compatible or reuse its native binary. It may require a separate
-compiler and Stan version, and is not included in default Windows CI. No
-MinGW integration is enabled in the main build. The nutpie helper has not
-been tested with real nutpie in this environment.
-
-Other current limitations: dense/unit metric, static HMC, custom inverse
-metrics, multi-path Pathfinder, profile/CSV/diagnostic file output, complex
-and tuple output, model-level standalone function export, and unsupported
-legacy options. Sampling uses current Stan algorithms, so results need not
-match old versions at identical seeds. ArviZ remains the analysis layer.
-
-## Validation and development
+Runnable examples (from the checkout root; compile the models locally):
 
 ```sh
-python -m pytest -q -m "not native"
-python -m ruff format --check .
-python -m ruff check .
-python -m pystan install --jobs 2
+python -m examples.normal --output-dir example-output/normal
+python -m examples.eight_schools --output-dir example-output/eight-schools
+python -m examples.regression --output-dir example-output/regression
 ```
 
-Then enable real integration tests (`set PYSTAN_RUN_NATIVE=1` in cmd.exe, or
-`export PYSTAN_RUN_NATIVE=1` in bash) and run:
+Each example writes numerical summaries and plots from the actual run. Use
+`--quick` for smoke-test budgets and `--no-storage` to skip optional native
+fit/model archives and CSV output. Short runs are not convergence evidence.
+The examples do not download data or require a hosted inference service.
 
-```sh
-python -m pytest -v -m native
-python -m pip wheel --no-deps . -w dist
-```
+## Interface and analysis
 
-CI targets Python 3.12–3.14, GCC/Clang on Linux/macOS, and installed native
-clang-cl on Windows. The portable clang-cl and MSVC jobs are opt-in using the
-workflow-dispatch flag or repository variable `PYSTAN_ACCEPT_MSVC_LICENSE=yes`.
-An additional installed MSVC job is experimental. One Linux job builds directly
-from an unprepared source tree; other jobs prepare it first. CI builds wheels
-and validates the latest ArviZ conversion and NetCDF round trip. The tests include model compilation cache
-reuse, shared precompiled objects and headers, simultaneous chain output, thinning, data validation,
-scalar and matrix/array ordering, deterministic fixed-parameter output, native optimization/VI/Laplace/Pathfinder,
-analytic density derivatives, user headers, source bundle reload and ArviZ conversion. See [VALIDATION.md](VALIDATION.md) for what was actually executed.
+- `pystan` is the modern API, `pystan.pystan2api` opts into legacy extraction,
+  and `pystan.pystan3api` uses a data-bound interface.
+- `sample`, `optimize`, `vi`, `pathfinder` (single or multi-path PSIS), `laplace_sample`,
+  fixed-parameter simulation and standalone generated quantities have distinct
+  native result classes.
+- `to_datatree()` requires xarray but not ArviZ; `to_arviz()` targets
+  ArviZ 1.x DataTree or ArviZ 0.x InferenceData. Point estimates have no
+  artificial draws, and approximations use `sample` rather than MCMC chains.
+- Native fit archives preserve numerical output, labels, diagnostics and
+  histories. CSV is a numerical exchange format, not a native checkpoint.
+- [Standalone Stan functions](docs/reference.md#standalone-stan-functions) can be
+  compiled and called directly from Python, independently of sampling, including
+  complex numbers and tuples, with [native gradients, Jacobians, Hessians, HVPs, JVPs, VJPs, third products, seeded RNG and parallel/streamed batching, portable bundles and borrowed buffers](docs/function-gradients.md).
+- Experimental [OpenCL acceleration](docs/workflows.md#experimental-opencl-acceleration)
+  for eligible Stan operations, with explicit device selection and a separate
+  opt-in validation workflow. CPU remains the default.
+- Optional disk-backed draws and histories, structured partial-run recovery,
+  and lazy NetCDF/Zarr archive inspection are documented in the
+  [workflows guide](docs/workflows.md).
 
-Run `python benchmarks/access.py` for a synthetic NumPy access microbenchmark.
-It does not measure real Stan inference or compiler speed. For comparisons, use the
-same model, Stan version, seed, settings and hardware with CmdStanPy and this PoC;
-measure compilation, sampler runtime, extraction and peak resident memory separately.
-
-## Upstream references
-
-- Stan and CmdStan: https://github.com/stan-dev/cmdstan/tree/v2.40.0
-- Stan Math: https://github.com/stan-dev/math/tree/v5.4.0
-- httpstan: https://github.com/stan-dev/httpstan
-- CmdStanPy: https://github.com/stan-dev/cmdstanpy
-- ArviZ / arviz-base: https://github.com/arviz-devs/arviz-base
-- pybind11: https://github.com/pybind/pybind11
-
-This branch is not affiliated with or supported by the upstream projects. The
-original GPL-3.0 license is retained; the external Stan distribution and its
-bundled third-party libraries retain their own licenses.
+See the [remaining work and release checks](docs/index.md#release-checklist)
+before treating this development branch as a stable release.

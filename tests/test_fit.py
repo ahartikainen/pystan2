@@ -66,9 +66,13 @@ def test_non_affine_layout():
 
 
 def test_legacy_and_pickle(fit):
-    ex = fit.extract()
+    ex = fit.extract(permuted=True)
     assert ex["theta"].shape == (15,)
     assert ex["matrix"].shape == (15, 2, 3)
+    assert ex["empty"].shape == (15, 0)
+    assert fit.extract("empty", permuted=False)["empty"].shape == (5, 3, 0)
+    empty = fit.extract("empty", permuted=True, dtypes={"empty": np.int32})["empty"]
+    assert empty.shape == (15, 0) and empty.dtype == np.int32
     np.testing.assert_array_equal(ex["matrix"][:, 0, 0] - ex["theta"], 100)
     assert fit.flatnames[-1] == "lp__"
     assert "matrix[2,3]" in fit.flatnames
@@ -82,7 +86,7 @@ def test_legacy_and_pickle(fit):
 
 
 def test_arviz(fit):
-    pytest.importorskip("arviz_base")
+    pytest.importorskip("xarray")
     tree = fit.to_datatree(
         posterior_predictive="y_rep",
         log_likelihood={"y": "log_lik"},
@@ -110,7 +114,7 @@ def test_pandas_xarray(fit):
 
 def test_arviz_legacy(fit):
     az = pytest.importorskip("arviz")
-    if not hasattr(az, "from_pystan"):
+    if int(az.__version__.split(".")[0]) >= 1:
         pytest.skip("ArviZ 0.x only")
     tree = fit.to_inference_data(observed_data="y")
     assert tree.posterior.theta.shape == (3, 5)
@@ -120,7 +124,7 @@ def test_arviz_legacy(fit):
 
 def test_current_arviz_analysis(fit):
     az = pytest.importorskip("arviz")
-    if not hasattr(az, "convert_to_datatree"):
+    if int(az.__version__.split(".")[0]) < 1:
         pytest.skip("Current ArviZ DataTree API required")
     tree = fit.to_datatree(log_likelihood={"y": "log_lik"}, observed_data="y")
     assert az.convert_to_datatree(tree) is tree
@@ -134,7 +138,7 @@ def test_arviz_netcdf_roundtrip(fit, tmp_path):
     az = pytest.importorskip("arviz")
     pytest.importorskip("h5netcdf")
     xr = pytest.importorskip("xarray")
-    if not hasattr(az, "convert_to_datatree"):
+    if int(az.__version__.split(".")[0]) < 1:
         pytest.skip("Current ArviZ DataTree API required")
     tree = fit.to_datatree(
         posterior_predictive="y_rep",
@@ -154,3 +158,30 @@ def test_arviz_netcdf_roundtrip(fit, tmp_path):
     # The current generic converter should also open an ArviZ file by path.
     with az.convert_to_datatree(str(path), engine="h5netcdf") as restored:
         xr.testing.assert_equal(restored.posterior.to_dataset(), tree.posterior.to_dataset())
+
+
+def test_ordered_default(fit):
+    assert fit.extract().shape == (5, 3, 18)
+    np.testing.assert_array_equal(fit["theta"], fit.draws()[:, :, fit._layout.lookup["theta"]])
+    np.testing.assert_array_equal(fit.extract("theta")["theta"], fit["theta"])
+    assert np.shares_memory(fit["theta"], fit.draws())
+    assert not fit["theta"].flags.writeable
+    assert fit.variable("theta", copy=True).flags.writeable
+    assert "_permutations" not in fit.__dict__
+    assert fit.extract("theta", permuted=True)["theta"].shape == (15,)
+
+
+def test_output_block_metadata():
+    from pystan.fit import _Layout
+
+    metadata = "P\t1\nV\tx\nV\ttp\nV\tgq\nV\tempty\t0\nC\tx\nC\ttp\nC\tgq\nA\tx\nB\tx\nU\tx\nT\tx\nT\ttp\nT\tempty\nG\tx\nG\tgq\n"
+    for tp, gq, expected in (
+        (False, False, ["x"]),
+        (True, False, ["x", "tp", "empty"]),
+        (False, True, ["x", "gq"]),
+        (True, True, ["x", "tp", "gq", "empty"]),
+    ):
+        layout, n = _Layout.from_metadata(metadata, (), save_transformed=tp, save_generated=gq)
+        assert n == 1
+        assert list(layout.variables) == expected
+        assert list(layout.flat) == [name for name in expected if name != "empty"]

@@ -1,0 +1,208 @@
+/* PyStan documentation: restrained scientific palette and responsive layout.
+   All colors are theme variables; no external fonts or scripts are needed. */
+:root {
+  --md-text-font: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --md-code-font: ui-monospace, "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+}
+
+[data-md-color-scheme="default"] {
+  --md-primary-fg-color: #13283d;
+  --md-primary-fg-color--light: #26465f;
+  --md-primary-fg-color--dark: #0b1c2e;
+  --md-primary-bg-color: #fff;
+  --md-primary-bg-color--light: #d3e2ec;
+  --md-accent-fg-color: #087c6e;
+  --md-typeset-a-color: #086c62;
+  --ps-panel: #f3f7fa;
+  --ps-border: #dce5eb;
+  --ps-accent: #086c62;
+  --ps-muted: #526579;
+}
+
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #13283d;
+  --md-primary-fg-color--light: #26465f;
+  --md-primary-fg-color--dark: #0b1c2e;
+  --md-primary-bg-color: #f4f8fc;
+  --md-primary-bg-color--light: #cbd9e4;
+  --md-accent-fg-color: #64e2c6;
+  --md-typeset-a-color: #7de6d0;
+  --ps-panel: #202c3b;
+  --ps-border: #3a4c60;
+  --ps-accent: #7de6d0;
+  --ps-muted: #b6c4d2;
+}
+
+.md-grid {
+  max-width: 76rem;
+}
+
+.md-header__title {
+  font-weight: 650;
+  letter-spacing: -.025em;
+}
+
+.md-header__button.md-logo img {
+  width: 1.65rem;
+  height: 1.65rem;
+}
+
+.md-typeset {
+  line-height: 1.65;
+}
+
+.md-typeset h1,
+.md-typeset h2,
+.md-typeset h3 {
+  font-weight: 650;
+  letter-spacing: -.025em;
+}
+
+.md-typeset h1 {
+  color: var(--md-default-fg-color);
+}
+
+.md-typeset h2 {
+  margin-top: 1.8em;
+}
+
+.md-typeset .highlight pre,
+.md-typeset .admonition,
+.md-typeset details {
+  border-radius: .45rem;
+}
+
+.md-typeset .highlight pre {
+  border: 1px solid var(--ps-border);
+}
+
+.md-typeset code {
+  font-size: .82em;
+}
+
+.md-typeset table:not([class]) {
+  border: 1px solid var(--ps-border);
+  border-radius: .4rem;
+}
+
+.md-typeset table:not([class]) th {
+  background: var(--ps-panel);
+  font-weight: 650;
+}
+
+.md-typeset .grid.cards > ul > li,
+.md-typeset .grid > .card {
+  border: 1px solid var(--ps-border);
+  border-radius: .65rem;
+  padding: 1rem;
+  box-shadow: none;
+}
+
+.md-typeset .grid.cards > ul > li:hover,
+.md-typeset .grid.cards > ul > li:focus-within {
+  border-color: var(--ps-accent);
+  box-shadow: 0 .2rem .7rem #13283d14;
+}
+
+.md-typeset .md-button {
+  border-radius: .4rem;
+  font-size: .72rem;
+  font-weight: 650;
+  padding: .5em 1em;
+}
+
+.md-typeset .md-button--primary {
+  background: #086c62;
+  border-color: #086c62;
+  color: #fff;
+}
+
+.md-typeset .md-button:not(.md-button--primary) {
+  border-color: var(--ps-accent);
+  color: var(--ps-accent);
+}
+
+.md-typeset .md-button:hover,
+.md-typeset .md-button:focus-visible {
+  background: #075b53;
+  border-color: #075b53;
+  color: #fff;
+}
+
+.md-typeset :is(a, button, summary):focus-visible {
+  outline: 2px solid var(--ps-accent);
+  outline-offset: 3px;
+}
+
+/* The homepage is a separate Markdown document, not a bespoke JS app. */
+.ps-hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 1.4rem;
+  padding: clamp(1.1rem, 3vw, 2.2rem);
+  margin: .2rem 0 1.6rem;
+  border: 1px solid var(--ps-border);
+  border-radius: .85rem;
+  background: var(--ps-panel);
+}
+
+.ps-hero h1 {
+  margin: .2rem 0 .7rem;
+  font-size: clamp(1.9rem, 4vw, 2.8rem);
+  line-height: 1.12;
+  letter-spacing: -.045em;
+}
+
+.ps-hero p {
+  margin: .7rem 0;
+}
+
+.ps-hero .ps-eyebrow {
+  margin: 0;
+  color: var(--ps-accent);
+  font-size: .62rem;
+  font-weight: 750;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+}
+
+.ps-hero .ps-meta,
+.ps-hero .ps-code-caption {
+  color: var(--ps-muted);
+  font-size: .65rem;
+}
+
+.ps-hero .ps-code-caption {
+  font-weight: 650;
+  letter-spacing: .02em;
+}
+
+.ps-hero .ps-actions {
+  display: flex;
+  gap: .45rem;
+  flex-wrap: wrap;
+}
+
+.ps-hero-code {
+  min-width: 0;
+}
+
+.ps-hero-code .highlight {
+  margin: .4rem 0;
+}
+
+.ps-hero-code .highlight pre {
+  margin: 0;
+}
+
+.ps-home-section {
+  margin-top: 1.4rem;
+}
+
+@media screen and (max-width: 48em) {
+  .ps-hero {
+    grid-template-columns: minmax(0, 1fr);
+    gap: .7rem;
+  }
+}

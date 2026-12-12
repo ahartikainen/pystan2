@@ -10,6 +10,7 @@ import tarfile
 
 import pytest
 
+from pystan import _native_tasks
 from pystan import _toolchain as tc
 from pystan import _windows_build as wb
 from pystan._build import BuildError
@@ -86,9 +87,13 @@ def test_target_cache_and_cleanup(tmp_path, monkeypatch):
         calls.append(command)
         target.touch()
 
-    monkeypatch.setattr(wb, "_run", success)
-    wb._target(["compiler"], target, {})
-    wb._target(["compiler"], target, {})
+    monkeypatch.setattr(_native_tasks, "_run", success)
+    timings = {}
+    wb._target(["compiler"], target, {}, timings=timings)
+    assert timings[str(target)] >= 0
+    timings.clear()
+    wb._target(["compiler"], target, {}, timings=timings)
+    assert timings == {}
     assert len(calls) == 1
     target.unlink()
 
@@ -96,7 +101,7 @@ def test_target_cache_and_cleanup(tmp_path, monkeypatch):
         target.touch()
         raise BuildError("compiler failed")
 
-    monkeypatch.setattr(wb, "_run", failure)
+    monkeypatch.setattr(_native_tasks, "_run", failure)
     with pytest.raises(BuildError, match="compiler failed"):
         wb._target(["compiler"], target, {})
     assert not target.exists()
@@ -163,3 +168,236 @@ def test_stan_math_from_chars_overlay(tmp_path):
     assert "std::from_chars(value.data(), value.data() + value.size(), num_threads)" in changed
     assert "end != value.data() + value.size()" in changed
     assert source.read_text(encoding="utf-8") == old
+
+
+@pytest.fixture
+def fvar_limits_header(tmp_path):
+    """Minimal version of the out-of-class fvar numeric_limits layout."""
+    math = tmp_path / "math"
+    source = math / "stan/math/fwd/core/std_numeric_limits.hpp"
+    source.parent.mkdir(parents=True)
+    fields = {
+        "is_specialized": "bool",
+        "is_integer": "bool",
+        "is_signed": "bool",
+        "digits": "int",
+        "has_denorm": "float_denorm_style",
+        "round_style": "float_round_style",
+    }
+    declarations = "\n".join(f"  static const {kind} {name};" for name, kind in fields.items())
+    definitions = "\n".join(
+        f"template <typename T>\nconst {kind} numeric_limits<stan::math::fvar<T> >::{name}\n"
+        f"    = {'true' if name == 'is_specialized' else 'numeric_limits<double>::' + name};"
+        for name, kind in fields.items()
+    )
+    source.write_text(
+        "#pragma once\n#include <limits>\n"
+        "namespace stan { namespace math { template <typename T> struct fvar {}; }}\n"
+        "namespace std {\n"
+        "template <typename T> struct numeric_limits<stan::math::fvar<T>> {\n"
+        f"{declarations}\n"
+        "  static constexpr int max_digits10{numeric_limits<T>::max_digits10};\n"
+        f"}};\n{definitions}\n}}\n",
+        encoding="utf-8",
+    )
+    return math, source, tmp_path / "overlay"
+
+
+def test_fvar_numeric_limits_overlay(fvar_limits_header):
+    math, source, overlay = fvar_limits_header
+    original = source.read_bytes()
+    wb._patch_fvar_numeric_limits(math, overlay)
+    target = overlay / source.relative_to(math)
+    changed = target.read_text(encoding="utf-8")
+    assert "static constexpr bool is_specialized = true;" in changed
+    assert "static constexpr bool is_integer = numeric_limits<double>::is_integer;" in changed
+    assert "static constexpr bool is_signed = numeric_limits<double>::is_signed;" in changed
+    assert "static constexpr int max_digits10{numeric_limits<T>::max_digits10};" in changed
+    assert "numeric_limits<stan::math::fvar<T> >::" not in changed
+    assert source.read_bytes() == original
+    # Applying to a previously patched source also preserves its contents.
+    wb._patch_fvar_numeric_limits(overlay, overlay)
+    assert target.read_text(encoding="utf-8") == changed
+
+
+def test_fvar_numeric_limits_overlay_rejects_missing_definition(fvar_limits_header):
+    math, source, overlay = fvar_limits_header
+    source.write_text(
+        source.read_text(encoding="utf-8").replace("::is_integer\n", "::other\n"),
+        encoding="utf-8",
+    )
+    with pytest.raises(BuildError, match="numeric_limits definition: is_integer"):
+        wb._patch_fvar_numeric_limits(math, overlay)
+    assert not (overlay / source.relative_to(math)).exists()
+
+
+def test_fvar_numeric_limits_constant_expressions(fvar_limits_header):
+    math, source, overlay = fvar_limits_header
+    wb._patch_fvar_numeric_limits(math, overlay)
+    # Exercise the same enum/trait pattern used by Eigen, with nested fvar.
+    cpp = overlay.parent / "traits.cpp"
+    cpp.write_text(
+        f"#include <{source.relative_to(math).as_posix()}>\n"
+        "template <typename T> struct GenericTraits {\n"
+        "  enum { IsInteger = std::numeric_limits<T>::is_integer,\n"
+        "         IsSigned = std::numeric_limits<T>::is_signed };\n"
+        "};\n"
+        "using Scalar = stan::math::fvar<stan::math::fvar<double>>;\n"
+        "using Limits = std::numeric_limits<Scalar>;\n"
+        "static_assert(!GenericTraits<Scalar>::IsInteger);\n"
+        "static_assert(GenericTraits<Scalar>::IsSigned);\n"
+        "static_assert(Limits::is_specialized);\n"
+        "static_assert(Limits::digits == std::numeric_limits<double>::digits);\n"
+        "static_assert(Limits::has_denorm == std::numeric_limits<double>::has_denorm);\n"
+        "static_assert(Limits::round_style == std::numeric_limits<double>::round_style);\n"
+        "static_assert(Limits::max_digits10 == std::numeric_limits<double>::max_digits10);\n"
+        "const bool* address = &Limits::is_signed;\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        env = tc.toolchain_environment()
+        family = tc.family(tc.profile())
+        cxx = tc.tool(family, env)
+        target = cpp.with_suffix(".obj")
+        command = [
+            cxx,
+            *wb.flags("2", family),
+            "/I" + str(overlay),
+            "/c",
+            str(cpp),
+            "/Fo" + str(target),
+        ]
+        wb._target(command, target, env)
+    else:
+        compilers = [path for name in ("g++", "clang++") if (path := shutil.which(name))]
+        if not compilers:
+            pytest.skip("C++17 compiler required")
+        for i, cxx in enumerate(compilers):
+            target = cpp.with_name(f"traits-{i}.o")
+            wb._target(
+                [cxx, "-std=c++17", "-I", str(overlay), "-c", str(cpp), "-o", str(target)],
+                target,
+                os.environ.copy(),
+            )
+
+
+@pytest.fixture
+def glm_header(tmp_path):
+    """Model the reported CRT/AD overload collision in a small header."""
+    math = tmp_path / "math"
+    fun = math / "stan/math/prim/fun"
+    fun.mkdir(parents=True)
+    (fun / "value_of.hpp").write_text(
+        "#pragma once\n#include <cmath>\n#include <utility>\n"
+        "namespace stan::math {\n"
+        "struct Var { double value; };\n"
+        "template<class T> struct Fvar { T value; };\n"
+        "template<class T, class = decltype(std::declval<T>().value)>\n"
+        "bool isfinite(T&& v) { return std::isfinite(v.value); }\n"
+        "}\n"
+        "namespace mock_crt {\n"
+        "template<class T> bool isfinite(T v) { return true; }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (fun / "value_of_rec.hpp").write_text(
+        "#pragma once\n#include <stan/math/prim/fun/value_of.hpp>\n"
+        "namespace stan::math {\n"
+        "inline double value_of_rec(double x) { return x; }\n"
+        "inline double value_of_rec(Var x) { return x.value; }\n"
+        "template<class T> double value_of_rec(Fvar<T> x) { return value_of_rec(x.value); }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    source = math / "stan/math/prim/prob/normal_id_glm_lpdf.hpp"
+    source.parent.mkdir(parents=True)
+    source.write_text(
+        "#pragma once\n#include <stan/math/prim/fun/value_of.hpp>\n"
+        "namespace stan::math {\n"
+        "template<class T> bool glm_check(T y_scaled_sq_sum) {\n"
+        "  using std::isfinite;\n"
+        "  using mock_crt::isfinite;\n"
+        "  if (!isfinite(y_scaled_sq_sum)) { return false; }\n"
+        "  return true;\n}\n}\n",
+        encoding="utf-8",
+    )
+    return math, source, tmp_path / "overlay"
+
+
+def test_glm_isfinite_overlay(glm_header):
+    math, source, overlay = glm_header
+    original = source.read_bytes()
+    wb._patch_glm_isfinite(math, overlay)
+    target = overlay / source.relative_to(math)
+    changed = target.read_text(encoding="utf-8")
+    assert "std::isfinite(stan::math::value_of_rec(y_scaled_sq_sum))" in changed
+    assert changed.count("#include <stan/math/prim/fun/value_of_rec.hpp>") == 1
+    assert source.read_bytes() == original
+    wb._patch_glm_isfinite(overlay, overlay)
+    assert target.read_text(encoding="utf-8") == changed
+
+
+def test_glm_isfinite_overlay_rejects_unexpected_source(glm_header):
+    math, source, overlay = glm_header
+    source.write_text(source.read_text().replace("!isfinite", "!other"), encoding="utf-8")
+    with pytest.raises(BuildError, match="normal_id_glm isfinite check"):
+        wb._patch_glm_isfinite(math, overlay)
+    assert not (overlay / source.relative_to(math)).exists()
+
+
+def test_glm_isfinite_overload_resolution(glm_header):
+    import subprocess
+
+    math, source, overlay = glm_header
+    wb._patch_glm_isfinite(math, overlay)
+    cpp = overlay.parent / "glm.cpp"
+    cpp.write_text(
+        f"#include <{source.relative_to(math).as_posix()}>\n"
+        "#include <limits>\n"
+        "int main() {\n"
+        "  using namespace stan::math;\n"
+        "  const double inf = std::numeric_limits<double>::infinity();\n"
+        "  const double nan = std::numeric_limits<double>::quiet_NaN();\n"
+        "  return !(glm_check(1.0) && glm_check(Var{1.0}) && "
+        "glm_check(Fvar<Var>{{1.0}}) && !glm_check(inf) && "
+        "!glm_check(Var{nan}) && !glm_check(Fvar<Var>{{inf}}));\n}\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        env = tc.toolchain_environment()
+        family = tc.family(tc.profile())
+        cxx = tc.tool(family, env)
+        target = cpp.with_suffix(".obj")
+        wb._target(
+            [
+                cxx,
+                *wb.flags("2", family),
+                "/I" + str(overlay),
+                "/I" + str(math),
+                "/c",
+                str(cpp),
+                "/Fo" + str(target),
+            ],
+            target,
+            env,
+        )
+    else:
+        compilers = [path for name in ("g++", "clang++") if (path := shutil.which(name))]
+        if not compilers:
+            pytest.skip("C++17 compiler required")
+        for i, cxx in enumerate(compilers):
+            exe = cpp.with_name(f"glm-{i}")
+            original = subprocess.run(
+                [cxx, "-std=c++17", "-I", str(math), str(cpp), "-o", str(exe)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert original.returncode != 0
+            assert "ambiguous" in original.stderr.lower()
+            wb._target(
+                [cxx, "-std=c++17", "-I", str(overlay), "-I", str(math), str(cpp), "-o", str(exe)],
+                exe,
+                os.environ.copy(),
+            )
+            subprocess.run([str(exe)], check=True)

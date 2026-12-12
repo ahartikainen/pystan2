@@ -1,0 +1,93 @@
+site_name: PyStan 2
+site_description: Local Stan inference in Python - experimental modernization, examples and API guide
+repo_url: https://github.com/ahartikainen/pystan2
+repo_name: ahartikainen/pystan2
+edit_uri: ''
+site_url: !ENV [DOCS_SITE_URL, '']
+docs_dir: build/docs-source
+site_dir: build/docs-site
+use_directory_urls: true
+theme:
+  name: material
+  language: en
+  font: false  # Use system fonts; no external font requests.
+  logo: assets/brand/pystan-mark.svg
+  favicon: assets/brand/pystan-mark.svg
+  icon:
+    repo: fontawesome/brands/github
+  palette:
+    - media: '(prefers-color-scheme)'
+      toggle:
+        icon: material/brightness-auto
+        name: Switch to light mode
+    - media: '(prefers-color-scheme: light)'
+      scheme: default
+      primary: custom
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: '(prefers-color-scheme: dark)'
+      scheme: slate
+      primary: custom
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Follow system preference
+  features:
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.tabs.link
+extra_css:
+  - assets/stylesheets/pystan.css
+hooks:
+  - tools/docs_provenance_hook.py
+plugins:
+  - search
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - toc:
+      permalink: true
+validation:
+  links:
+    anchors: warn
+    unrecognized_links: warn
+nav:
+  - Home: README.md
+  - Learn:
+      - Getting started: docs/index.md
+      - Normal mean: docs/normal.md
+      - Eight Schools: docs/eight-schools.md
+      - Linear regression: docs/regression.md
+      - Jupyter notebooks: docs/notebooks.md
+      - Executed tutorial results: docs/example-results.md
+  - Workflows:
+      - Working with results: docs/results.md
+      - Interactive inference: docs/workflows.md
+  - Reference:
+      - Technical reference: docs/reference.md
+      - Standalone function derivatives: docs/function-gradients.md
+      - Generated Python API: docs/api-index.md
+      - Compatibility: API_COMPATIBILITY.md
+  - Development:
+      - Validation: VALIDATION.md
+      - Performance benchmarks: benchmarks/paired-windows-2026-12-08.md
+      - PosteriorDB NUTS vs RMHMC: docs/posteriordb-benchmark.md
+      - Building documentation: docs/building.md
+      - Build information: docs/build-info.md
+      - Release and migration: docs/releasing.md

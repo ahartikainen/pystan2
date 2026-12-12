@@ -2,26 +2,27 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
+import time
 import urllib.request
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from . import _native_tasks
 from . import _toolchain as tc
-from ._build import STAN_VERSION, BuildError, _hash, _run, _write
-
-SERVICES = (
-    "services",
-    "sample_nuts",
-    "sample_fixed",
-    "optimize",
-    "variational",
-    "laplace",
-    "pathfinder",
+from ._build import (
+    BuildError,
+    _hash,
+    _library_name,
+    _ready_name,
+    _run,
+    _service_objects,
+    _write,
 )
-SUNDIALS_LIBS = ("cvodes", "idas", "kinsol", "nvecserial")
+from ._native_tasks import SUNDIALS_LIBS, _execute, _sundials_sources, _target
+
 MACROS = (
     "PS_BUILD_PLUGIN",
     "BOOST_DISABLE_ASSERTS",
@@ -72,6 +73,7 @@ def fingerprint(root, compiler_path, optimization):
         *(f"{p}:{p.stat().st_size}:{p.stat().st_mtime_ns}" for p in tools),
         Path(__file__).read_bytes(),
         Path(tc.__file__).read_bytes(),
+        Path(_native_tasks.__file__).read_bytes(),
     )
 
 
@@ -101,10 +103,9 @@ def _one(directory, pattern):
 
 def dependency_paths(root):
     stan = root / "stan"
-    math = stan / "lib/stan_math"
+    math = root / "math"
     libs = math / "lib"
-    rapid = _one(stan / "lib", "rapidjson*")
-    rapid = rapid / "include" if (rapid / "include/rapidjson/document.h").is_file() else rapid
+    rapid = root / "rapidjson/include"
     if not (rapid / "rapidjson/document.h").is_file():
         raise BuildError(f"RapidJSON headers missing in {rapid}")
     return (
@@ -126,16 +127,6 @@ def _download(url, target):
         part.replace(target)
     finally:
         part.unlink(missing_ok=True)
-
-
-def ensure_stanc(root):
-    target = root / "bin/stanc.exe"
-    if not target.is_file():
-        target.parent.mkdir(exist_ok=True)
-        _download(
-            f"https://github.com/stan-dev/stanc3/releases/download/v{STAN_VERSION}/windows-stanc",
-            target,
-        )
 
 
 def _prepare_tbb(tbb_include, common):
@@ -188,6 +179,65 @@ def _patch_stan_math(math, common):
     return overlay
 
 
+def _patch_fvar_numeric_limits(math, overlay):
+    """Make Stan Math's forward-mode traits MSVC constant expressions."""
+    relative = Path("stan/math/fwd/core/std_numeric_limits.hpp")
+    text = (math / relative).read_text(encoding="utf-8")
+    # Eigen 5 instantiates GenericNumTraits<fvar<var>> in the nested-AD PCH.
+    # MSVC rejects the old out-of-class initializers in enum constant
+    # expressions. Move the original integral/enum initializers into their
+    # declarations (inline constexpr in C++17). Do not alter their values,
+    # fvar arithmetic, or the already-constexpr members/functions.
+    declarations = re.compile(
+        r"\bstatic const (bool|int|float_denorm_style|float_round_style) (\w+);"
+    )
+    for match in list(declarations.finditer(text)):
+        kind, name = match.groups()
+        definition = re.compile(
+            r"template\s*<\s*typename\s+T\s*>\s*const\s+"
+            + kind
+            + r"\s+numeric_limits\s*<\s*stan::math::fvar\s*<\s*T\s*>\s*>"
+            + r"\s*::\s*"
+            + name
+            + r"\s*=\s*([^;]+);"
+        )
+        matches = list(definition.finditer(text))
+        if len(matches) != 1 or text.count(match[0]) != 1:
+            raise BuildError(f"Unexpected Stan Math fvar numeric_limits definition: {name}")
+        value = matches[0][1].strip()
+        text = definition.sub("", text, count=1)
+        text = text.replace(match[0], f"static constexpr {kind} {name} = {value};", 1)
+    for name in ("is_integer", "is_signed", "is_specialized"):
+        if not re.search(r"\bstatic constexpr bool " + name + r"\b\s*[={]", text):
+            raise BuildError(f"Missing constexpr Stan Math fvar numeric_limits trait: {name}")
+    target = overlay / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _write(target, text.encode("utf-8"))
+
+
+def _patch_glm_isfinite(math, overlay):
+    """Avoid the Windows CRT/Stan AD overload collision in normal_id_glm."""
+    relative = Path("stan/math/prim/prob/normal_id_glm_lpdf.hpp")
+    text = (math / relative).read_text(encoding="utf-8")
+    old = "if (!isfinite(y_scaled_sq_sum))"
+    new = "if (!std::isfinite(stan::math::value_of_rec(y_scaled_sq_sum)))"
+    # Stan's isfinite recursively checks the primal value. Explicitly extract
+    # it for the predicate only; leave the AD expression and partials intact.
+    if text.count(old) == 1 and new not in text:
+        text = text.replace(old, new, 1)
+    elif old in text or text.count(new) != 1:
+        raise BuildError("Unexpected Stan Math normal_id_glm isfinite check")
+    include = "#include <stan/math/prim/fun/value_of_rec.hpp>"
+    if include not in text:
+        anchor = "#include <stan/math/prim/fun/value_of.hpp>"
+        if text.count(anchor) != 1:
+            raise BuildError("Unexpected Stan Math normal_id_glm value_of include")
+        text = text.replace(anchor, anchor + "\n" + include, 1)
+    target = overlay / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _write(target, text.encode("utf-8"))
+
+
 def _patch_sundials(source, common):
     include = common / "sundials-include"
     if not (include / "ready").is_file():
@@ -205,57 +255,6 @@ def _patch_sundials(source, common):
             _write(path, changed.encode())
         (include / "ready").touch()
     return include
-
-
-def _sundials_sources(source):
-    src = source / "src"
-    common = [p for p in (src / "sundials").glob("*.c") if p.name != "sundials_profiler.c"]
-    for folder in (
-        "sunmatrix/band",
-        "sunmatrix/dense",
-        "sunlinsol/band",
-        "sunlinsol/dense",
-        "sunnonlinsol/newton",
-        "sunnonlinsol/fixedpoint",
-    ):
-        common.extend(p for p in (src / folder).glob("*.c") if not p.name.startswith("f"))
-    groups = {
-        name: sorted(set(common + list((src / name).glob("*.c"))))
-        for name in SUNDIALS_LIBS
-        if name != "nvecserial"
-    }
-    groups["nvecserial"] = [
-        src / "nvector/serial/nvector_serial.c",
-        src / "sundials/sundials_math.c",
-    ]
-    for name, sources in groups.items():
-        if not sources or not all(p.is_file() for p in sources):
-            raise BuildError(f"Missing SUNDIALS sources for {name}")
-    return groups
-
-
-def _execute(tasks, jobs):
-    """One bounded pool for independent C/C++ compile tasks, not multiple models."""
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = [pool.submit(task) for task in tasks]
-        for future in futures:
-            future.result()
-
-
-def _target(command, target, env, *, outputs=()):
-    paths = (target, *outputs)
-    if all(p.is_file() for p in paths):
-        return
-    for p in paths:
-        p.unlink(missing_ok=True)
-    try:
-        _run(command, target.parent, log=target.with_suffix(target.suffix + ".log"), env=env)
-        if not all(p.is_file() for p in paths):
-            raise BuildError(f"Compiler did not produce {paths}")
-    except BaseException:
-        for p in paths:
-            p.unlink(missing_ok=True)
-        raise
 
 
 def _pch_command(cxx, args, common):
@@ -278,12 +277,12 @@ def _pch_command(cxx, args, common):
     return command, pch, obj, use
 
 
-def ready(common, config):
+def ready(common, config, variant="all"):
     required = [
-        "ready",
+        _ready_name(variant),
         "tbb.lib",
         "tbb.dll",
-        *(name + ".obj" for name in SERVICES),
+        *(name + ".obj" for name in _service_objects(variant)),
         *("sundials_" + name + ".lib" for name in SUNDIALS_LIBS),
     ]
     if config[3]:
@@ -291,27 +290,50 @@ def ready(common, config):
     return all((common / name).is_file() for name in required)
 
 
-def build(root, common, config, jobs, model=None):
+def build(root, common, config, jobs, model=None, *, variant="all", timings=None, phases=None):
     """Prepare/reuse native libraries and compile one generated model if supplied."""
     from functools import partial
 
-    cxx, opt, _, use_pch = config
+    target_task = partial(_target, timings=timings)
+    phase_started = time.perf_counter()
+    cxx, opt, _, use_pch, extra, _, _, link_flags, linker = config
     cxx = str(cxx)
     env = tc.toolchain_environment()
     family = tc.family(tc.profile())
     *includes, sundials = dependency_paths(root)
     _prepare_tbb(includes[4], common)
+    if phases is not None:
+        phases["toolchain_and_tbb_seconds"] = time.perf_counter() - phase_started
+    phase_started = time.perf_counter()
     include = _patch_sundials(sundials, common)
     overlay = _patch_stan_math(includes[1], common)
+    if "/DSTAN_MODEL_FVAR_VAR" in extra:
+        _patch_glm_isfinite(includes[1], overlay)
+        if family == "cl":
+            _patch_fvar_numeric_limits(includes[1], overlay)
     args = [
         *flags(opt, family),
-        *["/I" + str(p) for p in (overlay, *includes, include, sundials / "src/sundials", common)],
+        *extra,
+        *[
+            "/I" + str(p)
+            for p in (
+                common / "trace-overlay",
+                overlay,
+                *includes,
+                include,
+                sundials / "src/sundials",
+                common,
+            )
+        ],
     ]
     # SUNDIALS C sources and the large C++ PCH are independent.
     groups = _sundials_sources(sundials)
     src = sundials / "src"
     objdir = common / "sundials-obj"
     objdir.mkdir(exist_ok=True)
+    if phases is not None:
+        phases["header_setup_seconds"] = time.perf_counter() - phase_started
+    phase_started = time.perf_counter()
     tasks = []
     objects = {}
     for source in sorted({p for values in groups.values() for p in values}):
@@ -336,14 +358,17 @@ def build(root, common, config, jobs, model=None):
         ]
         if family == "cl":
             cargs.insert(3, "/std:c11")
-        tasks.append(partial(_target, cargs, obj, env))
+        tasks.append(partial(target_task, cargs, obj, env))
     pch_objects = []
     pch_flags = []
     if use_pch:
         command, pch, pch_obj, pch_flags = _pch_command(cxx, args, common)
-        tasks.insert(0, partial(_target, command, pch, env, outputs=(pch_obj,)))
+        tasks.insert(0, partial(target_task, command, pch, env, outputs=(pch_obj,)))
         pch_objects.append(pch_obj)
     _execute(tasks, jobs)
+    if phases is not None:
+        phases["pch_and_sundials_wall_seconds"] = time.perf_counter() - phase_started
+    phase_started = time.perf_counter()
     tasks = []
     libraries = []
     for name, sources in groups.items():
@@ -351,7 +376,7 @@ def build(root, common, config, jobs, model=None):
         libraries.append(lib)
         tasks.append(
             partial(
-                _target,
+                target_task,
                 [
                     tc.tool("lib", env),
                     "/NOLOGO",
@@ -363,7 +388,7 @@ def build(root, common, config, jobs, model=None):
             )
         )
     service_objects = []
-    sources = [common / (name + ".cpp") for name in SERVICES]
+    sources = [common / (name + ".cpp") for name in _service_objects(variant)]
     if model is not None:
         sources.append(model / "model.cpp")
     for source in sources:
@@ -376,11 +401,14 @@ def build(root, common, config, jobs, model=None):
             compile_source = source.with_name(source.stem + "_pch.cpp")
             _write(compile_source, f'#include "model_pch.hpp"\n#include "{source.name}"\n'.encode())
         command = [cxx, *args, *pch_flags, "/c", str(compile_source), "/Fo" + str(obj)]
-        tasks.append(partial(_target, command, obj, env))
+        tasks.append(partial(target_task, command, obj, env))
     _execute(tasks, jobs)
+    if phases is not None:
+        phases["service_and_model_wall_seconds"] = time.perf_counter() - phase_started
+    phase_started = time.perf_counter()
     if model is None:
         return
-    target = model / "model.dll"
+    target = model / _library_name(variant)
     # Keep the dependent DLL beside the model (LoadLibraryExW searches this directory).
     _write(model / "tbb.dll", (common / "tbb.dll").read_bytes())
     clang_args = []
@@ -393,13 +421,14 @@ def build(root, common, config, jobs, model=None):
             builtins = resource / "clang_rt.builtins-x86_64.lib"
             if builtins.is_file():
                 clang_args.append(str(builtins))
-    _target(
+    target_task(
         [
-            tc.tool("link", env),
+            linker or tc.tool("link", env),
             "/NOLOGO",
             "/DLL",
             "/MACHINE:X64",
             "/INCREMENTAL:NO",
+            *link_flags,
             "/OUT:" + str(target),
             *(str(p) for p in (*service_objects, *pch_objects, *libraries)),
             str(common / "tbb.lib"),
@@ -409,3 +438,5 @@ def build(root, common, config, jobs, model=None):
         target,
         env,
     )
+    if phases is not None:
+        phases["link_and_dll_setup_seconds"] = time.perf_counter() - phase_started

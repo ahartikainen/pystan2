@@ -1,19 +1,36 @@
 // GPL-3.0-only. Reusable NUTS instantiations (independent of generated models).
 #include "service_common.hpp"
+#include "sampling_tuning.hpp"
 #include <stan/services/sample/hmc_nuts_diag_e_adapt.hpp>
 #include <stan/services/sample/hmc_nuts_diag_e.hpp>
 
 int ps::nuts(Model& model, Context& init, const ps_options& o, Interrupt& interrupt,
              Logger& logger, Writer& init_writer, Writer& writer, Writer& diagnostic_writer) {
+  auto metric = initial_metric(o, [&] { return stan::services::util::create_unit_e_diag_inv_metric(model.num_params_r()); });
+  MetricWriter metrics(o.tuning);
   if (o.adapt) {
-    return stan::services::sample::hmc_nuts_diag_e_adapt(model, init, o.seed,
+    return stan::services::sample::hmc_nuts_diag_e_adapt(model, init, *metric, o.seed,
         o.chain, o.init_radius, o.warmup, o.samples, o.thin,
         o.save_warmup != 0, 0, o.stepsize, o.jitter, o.max_depth,
         o.delta, o.gamma, o.kappa, o.t0, o.init_buffer, o.term_buffer,
-        o.window, interrupt, logger, init_writer, writer, diagnostic_writer);
+        o.window, interrupt, logger, init_writer, writer, diagnostic_writer, metrics);
   }
-  return stan::services::sample::hmc_nuts_diag_e(model, init, o.seed,
+  return stan::services::sample::hmc_nuts_diag_e(model, init, *metric, o.seed,
       o.chain, o.init_radius, o.warmup, o.samples, o.thin,
       o.save_warmup != 0, 0, o.stepsize, o.jitter, o.max_depth,
       interrupt, logger, init_writer, writer, diagnostic_writer);
+}
+
+#include "sampler_state.hpp"
+std::unique_ptr<ps::AlgorithmState> ps::make_sampler_diag(Model& model, const ps_options& o,
+    const double* x, size_t n, const uint8_t* bytes, size_t length) {
+  validate_sampler_state(o, n);
+  auto ctx = initial_metric(o, [&] { return stan::services::util::create_unit_e_diag_inv_metric(n); });
+  Logger logger;
+  auto metric = stan::services::util::read_diag_inv_metric(*ctx, n, logger);
+  stan::services::util::validate_diag_inv_metric(metric, logger);
+  if (o.adapt) return std::make_unique<SamplerState<stan::mcmc::adapt_diag_e_nuts<Model, stan::rng_t>, 0, true>>(
+      model, o, std::move(metric), x, n, bytes, length);
+  return std::make_unique<SamplerState<stan::mcmc::diag_e_nuts<Model, stan::rng_t>, 0, false>>(
+      model, o, std::move(metric), x, n, bytes, length);
 }

@@ -1,0 +1,190 @@
+name: PosteriorDB NUTS vs RMHMC
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Operating systems
+        type: choice
+        options: [both, linux, windows]
+        default: both
+      selection:
+        description: Pinned reference-backed case selection (3, 10, 50, or 58)
+        type: choice
+        options: [pilot, ten, reference50, all]
+        default: pilot
+      repetitions:
+        description: Paired repetitions on ONE runner per case and platform (10 or 100)
+        type: number
+        default: 10
+      warmup:
+        description: Warmup iterations per chain
+        type: number
+        default: 200
+      draws:
+        description: Retained draws per chain
+        type: number
+        default: 500
+      chains:
+        description: Independent chains per repetition (at least 2)
+        type: number
+        default: 4
+      parallel_chains:
+        description: 1 for serial or the full chain count for concurrent chains
+        type: number
+        default: 1
+      alphas:
+        description: SoftAbs alpha values (comma-separated, e.g. 0.1,1,10)
+        type: string
+        default: '1'
+      prefix_stride:
+        description: ESS recomputation interval in draws per chain (1 = every draw)
+        type: number
+        default: 1
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      revision: ${{ steps.revision.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - id: plan
+        env:
+          TARGET: ${{ inputs.target }}
+          SELECTION: ${{ inputs.selection }}
+          REPEATS: ${{ inputs.repetitions }}
+          WARMUP: ${{ inputs.warmup }}
+          DRAWS: ${{ inputs.draws }}
+          CHAINS: ${{ inputs.chains }}
+          PARALLEL_CHAINS: ${{ inputs.parallel_chains }}
+          ALPHAS: ${{ inputs.alphas }}
+          PREFIX_STRIDE: ${{ inputs.prefix_stride }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          from benchmarks.posteriordb_compare import alpha_values
+          alpha_values(os.environ['ALPHAS'])
+          chains = int(os.environ['CHAINS'])
+          assert chains >= 2 and int(os.environ['PARALLEL_CHAINS']) in (1, chains)
+          assert int(os.environ['WARMUP']) >= 1 and int(os.environ['DRAWS']) >= 4
+          assert int(os.environ['PREFIX_STRIDE']) >= 1
+          PY
+          python -m benchmarks.posteriordb_compare plan --target "$TARGET" --selection "$SELECTION" --repeats "$REPEATS" --output plan.json
+      - id: revision
+        shell: bash
+        run: python -c "import json,os; p=json.load(open('plan.json')); open(os.environ['GITHUB_OUTPUT'],'a',encoding='utf-8').write('revision='+p['revision']+'\n')"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pdb-plan
+          path: plan.json
+          overwrite: true
+
+  # Every case/platform job executes all repetitions of every method on the
+  # same allocated runner, sequentially in one Python process. Do not shard
+  # repetitions or methods across separate hosted machines.
+  benchmark:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    env:
+      PYTHONUTF8: '1'
+      PYSTAN_BUILD_JOBS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      VECLIB_MAXIMUM_THREADS: '1'
+      NUMEXPR_NUM_THREADS: '1'
+      MPLBACKEND: Agg
+      CASE: ${{ matrix.case }}
+      REPEAT_START: ${{ matrix.start }}
+      REPEATS: ${{ matrix.count }}
+      WARMUP: ${{ inputs.warmup }}
+      DRAWS: ${{ inputs.draws }}
+      CHAINS: ${{ inputs.chains }}
+      PARALLEL_CHAINS: ${{ inputs.parallel_chains }}
+      ALPHAS: ${{ inputs.alphas }}
+      PREFIX_STRIDE: ${{ inputs.prefix_stride }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: stan-dev/posteriordb
+          ref: ${{ needs.plan.outputs.revision }}
+          path: posterior-db
+          persist-credentials: false
+          sparse-checkout: |
+            posterior_database/models/stan
+            posterior_database/data/data
+            posterior_database/reference_posteriors/draws/draws
+          lfs: true
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          echo 'PYSTAN_CXX=clang++' >> "$GITHUB_ENV"
+          echo "PYSTAN_STAN_HOME=$RUNNER_TEMP/stan-pdb" >> "$GITHUB_ENV"
+          python -m pip install -e .
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-Content -Path $env:GITHUB_ENV -Value 'PYSTAN_STAN_HOME=C:\stan-pdb'
+          Add-Content -Path $env:GITHUB_ENV -Value 'PYSTAN_WINDOWS_PROFILE=official-clang-cl'
+          $env:PYSTAN_WINDOWS_PROFILE='official-clang-cl'
+          python -m pip install ninja
+          python pystan/_toolchain.py -- python -m pip install -e .
+      - run: python -m pip install 'arviz-stats==1.1.0' 'scipy>=1.15' 'matplotlib>=3.9' 'psutil>=6' 'pytest>=8'
+      - run: python -m pytest -q tests/test_posteriordb_compare.py
+      - run: python -c "import pystan; pystan.install_stan(prepare=False)"
+      - shell: bash
+        run: |
+          python -m benchmarks.posteriordb_compare run --database posterior-db --case "$CASE" --output reports --repeat-start "$REPEAT_START" --repeats "$REPEATS" --chains "$CHAINS" --parallel-chains "$PARALLEL_CHAINS" --warmup "$WARMUP" --draws "$DRAWS" --alphas "$ALPHAS" --prefix-stride "$PREFIX_STRIDE"
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pdb-${{ matrix.runner }}-${{ matrix.case }}-${{ matrix.start }}
+          path: reports/
+          overwrite: true
+          if-no-files-found: warn
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pdb-build-logs-${{ matrix.runner }}-${{ matrix.case }}-${{ matrix.start }}
+          path: ${{ env.PYSTAN_STAN_HOME }}/pystan-poc/**/*.log
+          if-no-files-found: ignore
+
+  report:
+    if: always() && needs.plan.result == 'success'
+    needs: [plan, benchmark]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'numpy>=2' 'matplotlib>=3.9'
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: pdb-*
+          path: artifacts
+      - run: python -m benchmarks.posteriordb_compare report --input artifacts --output comparison
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: posteriordb-rmhmc-comparison
+          path: comparison/
+          overwrite: true
+          if-no-files-found: warn
