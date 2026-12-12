@@ -5,6 +5,8 @@ from copy import deepcopy
 
 import numpy as np
 
+from ._functions import FunctionBatchChunk
+from ._modern_execution import InferenceRun, checkpoint_run, resume_run, start_service
 from ._modern_results import InferenceResult, OptimizeResult, _wrap_result
 from .model import StanModel as _StanModel
 from .model import _int, _json_mapping
@@ -246,14 +248,26 @@ class BoundModel:
             theta, include_transformed=transformed, include_generated=generated, seed=seed
         )
 
-    def _infer(self, method, options):
+    def _infer(self, method, options, *, background=False):
         # Legacy argument spellings are not aliases here. Backend-specific
         # advanced options still pass through unchanged, except for duplicate
         # binding labels or positional data overrides.
-        fit = getattr(self._model.native_model, method)(
-            self.data, dims=self.dims, coords=self.coords, **options
-        )
-        return _wrap_result(fit)
+        if type(background) is not bool:
+            raise TypeError("background must be a bool")
+        data, dims, coords = self.data, self.dims, self.coords
+
+        def call(opts):
+            return _wrap_result(
+                getattr(self._model.native_model, method)(data, dims=dims, coords=coords, **opts)
+            )
+
+        if background:
+            # Snapshot mutable inputs (including initial values and controls),
+            # but keep callback identities, cancellation tokens and live modes.
+            shared = {"progress", "cancel_token", "on_draws", "on_history", "on_trace", "mode"}
+            options = {k: v if k in shared else deepcopy(v) for k, v in options.items()}
+            return start_service(method, call, options)
+        return call(options)
 
     def sample(
         self,
@@ -268,6 +282,8 @@ class BoundModel:
         parallel_chains=None,
         threads=1,
         progress=False,
+        background=False,
+        save_history=False,
         **options,
     ):
         """Sample retained draws per chain; warmup counts actual transitions.
@@ -279,6 +295,12 @@ class BoundModel:
         thin = _int(thin, "thin", 1)
         if warmup is None:
             warmup = 0 if str(algorithm).lower() == "fixed_param" else 1000
+        if type(save_history) is not bool:
+            raise TypeError("save_history must be a bool")
+        # Sampling diagnostics are already retained in every completed fit.
+        # Only live sampling history needs an explicit extra publication path.
+        if background and save_history:
+            options["_live_sample_history"] = True
         return self._infer(
             "sample",
             dict(
@@ -294,6 +316,7 @@ class BoundModel:
                 progress=progress,
                 **options,
             ),
+            background=background,
         )
 
     def optimize(
@@ -305,6 +328,7 @@ class BoundModel:
         init="random",
         threads=1,
         progress=False,
+        background=False,
         **options,
     ):
         """Return a point estimate, not a posterior draw."""
@@ -319,6 +343,7 @@ class BoundModel:
                 progress=progress,
                 **options,
             ),
+            background=background,
         )
 
     def variational(
@@ -331,6 +356,7 @@ class BoundModel:
         init="random",
         threads=1,
         progress=False,
+        background=False,
         **options,
     ):
         """Return independent approximate draws from ADVI."""
@@ -346,6 +372,7 @@ class BoundModel:
                 progress=progress,
                 **options,
             ),
+            background=background,
         )
 
     def pathfinder(
@@ -360,6 +387,7 @@ class BoundModel:
         init="random",
         threads=1,
         progress=False,
+        background=False,
         **options,
     ):
         """Return Pathfinder draws, with explicit per-path proposal budgets.
@@ -392,6 +420,7 @@ class BoundModel:
                 progress=progress,
                 **options,
             ),
+            background=background,
         )
 
     def laplace(
@@ -402,6 +431,7 @@ class BoundModel:
         seed=None,
         threads=1,
         progress=False,
+        background=False,
         init="random",
         **options,
     ):
@@ -421,17 +451,81 @@ class BoundModel:
         return self._infer(
             "laplace_sample",
             dict(mode=mode, draws=draws, seed=seed, threads=threads, progress=progress, **options),
+            background=background,
         )
 
-    def generate_quantities(self, result, *, seed=None):
-        """Evaluate transformed parameters and generated quantities on existing draws."""
+    def generate_quantities(self, result, *, seed=None, background=False, progress=False):
+        """Evaluate transformed parameters and generated quantities on existing draws.
+
+        Cancellation is cooperative at the boundaries of the native batch,
+        which does not currently have a per-row interrupt callback.
+        """
+        from ._progress import ProgressEvent, ProgressReporter
+
         if not isinstance(result, InferenceResult):
             raise TypeError("Expected an inference result")
-        fit = self._model.native_model.generate_quantities(
-            self.data, previous_fit=result.native_fit, seed=seed
+        if type(background) is not bool:
+            raise TypeError("background must be a bool")
+        data, dims, coords = self.data, self.dims, self.coords
+
+        def operation(run):
+            reporter = ProgressReporter(progress, (1,), None, method="generate_quantities")
+            try:
+
+                def publish(phase, completed):
+                    event = ProgressEvent(
+                        1, phase, completed, None, completed, method="generate_quantities"
+                    )
+                    if run is not None:
+                        run._observe(event)
+                    reporter.update(event)
+
+                publish("running", 0)
+                if run is not None:
+                    run._token.check()
+                fit = self._model.native_model.generate_quantities(
+                    data, previous_fit=result.native_fit, seed=seed
+                )
+                if run is not None:
+                    run._token.check()
+                fit.set_labels(dims=dims, coords=coords)
+                publish("done", fit.num_draws_sampling * fit.chains)
+                return _wrap_result(fit)
+            finally:
+                reporter.close()
+
+        return InferenceRun("generate_quantities", operation) if background else operation(None)
+
+    def checkpoint_run(
+        self,
+        directory,
+        *,
+        method="sample",
+        init=None,
+        seed=None,
+        threads=1,
+        progress=False,
+        **options,
+    ):
+        """Create a durable run with an explicit native stateful engine.
+
+        Unlike ordinary inference, init=None means zero unconstrained coordinates.
+        Advance in blocks with run.warmup(), run.adapt() or run.advance().
+        """
+        return checkpoint_run(
+            self,
+            directory,
+            method=method,
+            init=init,
+            seed=seed,
+            threads=threads,
+            progress=progress,
+            options=options,
         )
-        fit.set_labels(dims=self.dims, coords=self.coords)
-        return _wrap_result(fit)
+
+    def resume(self, directory, *, progress=False):
+        """Reopen the latest committed state and history of a durable run."""
+        return resume_run(self, directory, progress=progress)
 
     def close(self):
         """Release persistent density worker threads (recreated on next use)."""
@@ -442,6 +536,26 @@ class BoundModel:
 
     def __exit__(self, *exc):
         self.close()
+
+
+def _numerical_input(value, copy):
+    if type(copy) is not bool:
+        raise TypeError("copy must be a bool")
+    value = np.asarray(value)
+    if value.dtype.kind not in "biuf":
+        raise TypeError("Density inputs must contain real numbers")
+    if copy:
+        return np.array(value, dtype=np.float64, order="C", copy=True)
+    return np.require(value, dtype=np.float64, requirements=["C", "A"])
+
+
+def _readonly_result(result):
+    if isinstance(result, tuple):
+        return tuple(_readonly_result(part) for part in result)
+    if isinstance(result, np.ndarray):
+        result = result.view()
+        result.setflags(write=False)
+    return result
 
 
 class LogDensity:
@@ -455,42 +569,53 @@ class LogDensity:
     def derivative_order(self):
         return self._bound.derivative_order
 
-    def __call__(self, theta):
-        return self._bound.log_prob(theta, **self._options)
+    def __call__(self, theta, *, copy=True):
+        return self._bound.log_prob(_numerical_input(theta, copy), **self._options)
 
-    def gradient(self, theta):
-        return self._bound.log_density_gradient(theta, **self._options)
+    def gradient(self, theta, *, copy=True):
+        result = self._bound.log_density_gradient(_numerical_input(theta, copy), **self._options)
+        return result if copy else _readonly_result(result)
 
-    def jacobian(self, theta):
-        value, gradient = self.gradient(theta)
+    def jacobian(self, theta, *, copy=True):
+        value, gradient = self.gradient(theta, copy=copy)
         return value, gradient[None, :]
 
-    def hessian(self, theta, *, method="autodiff"):
+    def hessian(self, theta, *, method="autodiff", copy=True):
         """Exact by default; numerical curvature requires explicit opt-in."""
-        return self._bound.log_density_hessian(theta, method=method, **self._options)
-
-    def hvp(self, theta, *, direction, method="autodiff"):
-        """Value, gradient and matrix-free Hessian-vector product."""
-        value, gradient = self.gradient(theta)
-        _, product = self._bound.hessian_vector_product(
-            theta, direction, method=method, **self._options
+        result = self._bound.log_density_hessian(
+            _numerical_input(theta, copy), method=method, **self._options
         )
-        return value, gradient, product
+        return result if copy else _readonly_result(result)
 
-    def jvp(self, theta, *, direction):
-        direction = self._direction(direction)
-        value, gradient = self.gradient(theta)
-        return value, np.asarray([gradient @ direction])
+    def hvp(self, theta, *, direction, method="autodiff", copy=True):
+        """Value, gradient and matrix-free Hessian-vector product."""
+        theta = _numerical_input(theta, copy)
+        value, gradient = self._bound.log_density_gradient(theta, **self._options)
+        _, product = self._bound.hessian_vector_product(
+            theta, _numerical_input(direction, copy), method=method, **self._options
+        )
+        return (value, gradient, product) if copy else _readonly_result((value, gradient, product))
 
-    def vjp(self, theta, *, cotangent):
-        cotangent = np.asarray(cotangent, dtype=float)
+    def jvp(self, theta, *, direction, copy=True):
+        direction = self._direction(_numerical_input(direction, copy))
+        value, gradient = self.gradient(theta, copy=copy)
+        result = value, np.asarray([gradient @ direction])
+        return result if copy else _readonly_result(result)
+
+    def vjp(self, theta, *, cotangent, copy=True):
+        cotangent = _numerical_input(cotangent, copy)
         if cotangent.shape != (1,):
             raise ValueError("Scalar density requires a cotangent of shape (1,)")
-        value, gradient = self.gradient(theta)
-        return value, gradient * cotangent[0]
+        value, gradient = self.gradient(theta, copy=copy)
+        result = value, gradient * cotangent[0]
+        return result if copy else _readonly_result(result)
 
-    def third_product(self, theta, *, direction, second_direction=None):
-        return self._bound.third_product(theta, direction, second_direction, **self._options)
+    def third_product(self, theta, *, direction, second_direction=None, copy=True):
+        x = _numerical_input(theta, copy)
+        u = _numerical_input(direction, copy)
+        v = u if second_direction is None else _numerical_input(second_direction, copy)
+        result = self._bound.third_product(x, u, v, **self._options)
+        return result if copy else _readonly_result(result)
 
     def _direction(self, direction):
         direction = np.asarray(direction, dtype=np.float64)
@@ -498,22 +623,8 @@ class LogDensity:
             raise ValueError("Direction must have the unconstrained parameter shape")
         return direction
 
-    def batch(
-        self,
-        theta,
-        *,
-        method="value",
-        direction=None,
-        second_direction=None,
-        cotangent=None,
-        curvature="autodiff",
-    ):
-        """Native batch evaluation with the same result tuples as single calls.
-
-        Batch worker count is chosen at model.bind(). Chunked streaming and
-        borrowed transport for model densities are not yet part of this facade.
-        """
-        rows = np.asarray(theta, dtype=np.float64)
+    def _batch_inputs(self, theta, method, direction, second_direction, cotangent, curvature):
+        rows = np.asarray(theta)
         n = self._bound.num_params
         if rows.ndim != 2 or rows.shape[1] != n:
             raise ValueError("Expected (batch, unconstrained_parameters)")
@@ -535,13 +646,161 @@ class LogDensity:
         if second_direction is not None and method != "third_product":
             raise ValueError("second_direction is only valid for third_product")
         if direction is not None:
-            direction = np.asarray(direction, dtype=np.float64)
+            direction = np.asarray(direction)
             if direction.shape not in {(n,), rows.shape}:
                 raise ValueError("Expected shared or per-row direction")
         if second_direction is not None:
-            second_direction = np.asarray(second_direction, dtype=np.float64)
+            second_direction = np.asarray(second_direction)
             if second_direction.shape not in {(n,), rows.shape}:
                 raise ValueError("Expected shared or per-row second_direction")
+        if cotangent is not None:
+            cotangent = np.asarray(cotangent)
+            if cotangent.shape not in {(1,), (len(rows), 1)}:
+                raise ValueError("Expected shared (1,) or per-row (batch, 1) cotangent")
+        if curvature not in {"autodiff", "numerical"}:
+            raise ValueError("curvature must be autodiff or numerical")
+        if method in {"hessian", "hvp"}:
+            self._bound._method(curvature)
+        if method == "third_product":
+            self._bound._require_third()
+        for array in (rows, direction, second_direction, cotangent):
+            if array is not None and array.dtype.kind not in "biuf":
+                raise TypeError("Density inputs must contain real numbers")
+        return rows, direction, second_direction, cotangent
+
+    def iter_batch(
+        self,
+        theta,
+        *,
+        method="value",
+        direction=None,
+        second_direction=None,
+        cotangent=None,
+        curvature="autodiff",
+        chunk_rows=4096,
+        chunk_bytes=64 * 1024**2,
+        copy=True,
+    ):
+        """Stream contiguous native blocks in row order; zero rows yield no chunks.
+
+        Compatible aligned float64 C-order inputs are borrowed with copy=False;
+        callers must not mutate inputs while a chunk is being evaluated. The
+        budget estimates numerical buffers, not Stan's internal AD allocations.
+        An indivisible row (or shared argument) can exceed the target budget.
+        """
+        rows, direction, second_direction, cotangent = self._batch_inputs(
+            theta, method, direction, second_direction, cotangent, curvature
+        )
+        chunk_rows = _int(chunk_rows, "chunk_rows", 1)
+        chunk_bytes = _int(chunk_bytes, "chunk_bytes", 1, 2**63 - 1)
+        if type(copy) is not bool:
+            raise TypeError("copy must be a bool")
+        n = self._bound.num_params
+        # Include the returned arrays, work gradients and temporary native
+        # parallel concatenation. This is intentionally a conservative estimate.
+        output = {
+            "value": 1,
+            "gradient": 1 + n,
+            "jacobian": 1 + n,
+            "hessian": 1 + n + n * n,
+            "hvp": 2 + 3 * n,
+            "jvp": 2 + n,
+            "vjp": 1 + 2 * n,
+            "third_product": 1 + 2 * n,
+        }[method]
+        per_row = 8 * (n + output * (2 if self._bound.batch_workers > 1 else 1))
+        shared_bytes = 0
+        for array in (direction, second_direction, cotangent):
+            if array is not None:
+                if array.ndim == 1:
+                    shared_bytes += 8 * array.size
+                else:
+                    per_row += 8 * array.shape[1]
+        limit = min(chunk_rows, max(1, (chunk_bytes - shared_bytes) // max(1, per_row)))
+
+        def prepare(array, start, stop):
+            if array is None:
+                return None
+            part = array[start:stop] if array.ndim == 2 else array
+            # np.require also checks alignment, which C-contiguity alone does not.
+            if copy:
+                return np.array(part, dtype=np.float64, order="C", copy=True)
+            return np.require(part, dtype=np.float64, requirements=["C", "A"])
+
+        # Prepare shared directions once; a per-row matrix is converted only
+        # for the current chunk, not across the entire streamed input.
+        shared = tuple(
+            prepare(a, 0, 0) if a is not None and a.ndim == 1 else a
+            for a in (direction, second_direction, cotangent)
+        )
+        for start in range(0, len(rows), limit):
+            stop = min(start + limit, len(rows))
+            args = [prepare(a, start, stop) if a is not None and a.ndim == 2 else a for a in shared]
+            result = self._batch_block(prepare(rows, start, stop), method, *args, curvature)
+            if not copy:
+                result = _readonly_result(result)
+            yield FunctionBatchChunk(start, stop, result)
+
+    def batch(
+        self,
+        theta,
+        *,
+        method="value",
+        direction=None,
+        second_direction=None,
+        cotangent=None,
+        curvature="autodiff",
+        chunk_rows=4096,
+        chunk_bytes=64 * 1024**2,
+        copy=True,
+        stream=False,
+    ):
+        """Materialize native batch results or return a chunk iterator."""
+        if type(stream) is not bool:
+            raise TypeError("stream must be a bool")
+        rows = np.asarray(theta)
+        result = None
+        chunks = self.iter_batch(
+            rows,
+            method=method,
+            direction=direction,
+            second_direction=second_direction,
+            cotangent=cotangent,
+            curvature=curvature,
+            chunk_rows=chunk_rows,
+            chunk_bytes=chunk_bytes,
+            copy=copy,
+        )
+        if stream:
+            return chunks
+        for chunk in chunks:
+            if chunk.start == 0 and chunk.stop == len(rows):
+                return chunk.result
+            parts = chunk.result if isinstance(chunk.result, tuple) else (chunk.result,)
+            if result is None:
+                result = tuple(np.empty((len(rows), *a.shape[1:]), dtype=a.dtype) for a in parts)
+            for dest, src in zip(result, parts, strict=True):
+                dest[chunk.start : chunk.stop] = src
+        if result is None:
+            # iter_batch validated the signature, including derivative capability.
+            # The scalar density's output shape is known without evaluating a row.
+            n = self._bound.num_params
+            value = np.empty((0,), dtype=np.float64)
+            gradient = np.empty((0, n), dtype=np.float64)
+            result = {
+                "value": (value,),
+                "gradient": (value, gradient),
+                "jacobian": (value, gradient[:, None, :]),
+                "hessian": (value, gradient, np.empty((0, n, n))),
+                "hvp": (value, gradient, np.empty((0, n))),
+                "jvp": (value, np.empty((0, 1))),
+                "vjp": (value, gradient),
+                "third_product": (value, gradient, np.empty((0, n))),
+            }[method]
+        result = result if method != "value" else result[0]
+        return result if copy else _readonly_result(result)
+
+    def _batch_block(self, rows, method, direction, second_direction, cotangent, curvature):
         if method == "value":
             return self._bound.log_prob_batch(rows, **self._options)
         if method == "hessian":

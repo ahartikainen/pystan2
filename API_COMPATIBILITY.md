@@ -14,6 +14,15 @@ See the [user guide](docs/index.md) and [result format guide](docs/results.md)
 for runnable examples, axes and persistence. Linux and Windows CI are active;
 macOS build and benchmark jobs are temporarily disabled.
 
+The modern API uses `InferenceRun` for ordinary background inference and
+`ResumableRun` for explicit transactional sessions. Ordinary services cannot
+be checkpointed retroactively. The modern `load_result` understands
+checksummed NumPy-only result ZIPs as well as native NetCDF/Zarr archives;
+these are distinct from checkpoints. The pre-redesign loaders and existing
+native journal schemas are unchanged. `posterior.log_density` supports
+chunked streaming and compatible borrowed buffers, and `fit.to_unconstrained`
+reconstructs coordinates rather than recovering exact integrator states.
+
 | Capability | `pystan.compatibility` | `pystan2api` adapter | `pystan3api` adapter |
 | --- | --- | --- | --- |
 | Compile model | `StanModel` | `StanModel`, `stan`, `stanc` | `build` |

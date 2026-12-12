@@ -1,4 +1,4 @@
-# Modern Python API — first redesign stage
+# Modern Python API
 
 The new public API is an incremental facade over the existing Stan runtime.
 It does not replace the compiled kernels, alter the native ABI or change
@@ -63,7 +63,7 @@ pass `dims={"beta": ["coefficient"]}` and `coords={"coefficient": [...]}`
 to `bind` (omitted coordinates get positional labels). Reserved sample axes
 include `chain`, `draw`, `sample`, `proposal` and `pred_id`. Only dimension
 coordinates are propagated; auxiliary multidimensional coordinates and attrs
-are not part of this first-stage contract. Stan data is still JSON-backed.
+are not part of this contract. Stan data is still JSON-backed.
 An empty outer JSON array alone cannot encode subsequent axis sizes; supply
 an explicitly shaped NumPy/DataArray value or complete dimension labels.
 
@@ -115,8 +115,9 @@ instead exposes `parameters`, `objective`, `converged` and `diagnostics`.
 ```python
 posterior_ds = fit.to_xarray()
 all_groups = fit.to_datatree()
-fit.to_netcdf("result.nc")
-restored = pystan.load_result("result.nc")
+fit.save("result.zip")  # NumPy-only, lossless result archive
+restored = pystan.load_result("result.zip")
+fit.to_netcdf("result.nc")  # optional xarray storage
 ```
 
 The grouped DataTree includes available diagnostics, histories, tuning and
@@ -127,9 +128,14 @@ adapter, whose independent sample dimension may be `sample` (ArviZ 1.x) or a
 storage-only chain (ArviZ 0.x). These are interop conventions, not extra chains.
 Modern NetCDF/Zarr archives retain the public dimension names and the existing
 lossless native archive group, readable through both modern and compatibility
-loaders. `fit.save("result.nc")` and `fit.save("result.zarr")` are the current
-supported result formats. Result ZIP storage is not introduced in this stage.
-Result archives are not inference checkpoints. Use the `xarray`, `arviz`,
+loaders. The modern `fit.save("result.zip")` stores JSON metadata and checksummed NPY
+arrays, including native histories and evaluation traces, without importing
+xarray or pickle. It writes atomically and refuses to replace an existing file
+unless `overwrite=True`. The reader verifies checksums and array headers;
+archives are not authenticated, and large results still require memory when
+loaded eagerly. Modern ZIP bundles use `pystan.load_result`, while the legacy
+loader continues to read the existing NetCDF/Zarr formats. Results do not
+include compiled model binaries or resumable integrator state. Use the `xarray`, `arviz`,
 `storage` or `all` installation extras as needed; core numerical calls do not
 import xarray, pandas or ArviZ.
 
@@ -158,12 +164,135 @@ The facade's model HVP currently also evaluates the gradient separately to
 match the standalone three-value result. Scalar model JVP and VJP use the
 native gradient; the returned Jacobian/JVP retains its size-one output axis.
 Batch workers are configured at binding with `batch_workers`, and at call
-time for standalone functions. Model batches presently use the existing
-native materializing batch calls; standalone streaming, borrowing and
-RNG operations are unchanged. `posterior.close()` releases persistent worker
-threads, not the compiled model. The context manager does the same.
+time for standalone functions. Both support chunked streaming:
 
-## Migration and remaining work
+```python
+import numpy as np
+
+positions = np.linspace(-2, 2, 1000).reshape(-1, 1)
+for chunk in f.iter_batch(positions, method="gradient", chunk_rows=128, copy=False):
+    values, gradients = chunk.result
+    print(chunk.start, chunk.stop, gradients.shape)
+```
+
+`batch(..., stream=True)` is equivalent to `iter_batch`. Zero rows yield no
+chunks; materialized empty batches have the correct known output shape.
+`chunk_bytes` defaults to 64 MiB and estimates temporary numerical buffers.
+It is not a bound on total memory: one row, shared arguments, Stan AD
+workspaces and final materialized results can exceed it. Compatible aligned
+C-contiguous float64 input arrays can be borrowed with `copy=False`; callers
+must not mutate them while native code reads them. Other layouts or dtypes
+require conversion. Outputs are read-only views when borrowing is requested.
+The model path uses existing native arrays, not the standalone function wire
+protocol. Both still allocate Stan's internal numerical workspaces.
+
+To export coordinates for external numerical methods:
+
+```python
+q = fit.to_unconstrained(posterior, chunk_rows=256)
+q_labeled = fit.to_unconstrained(posterior, labeled=True)
+```
+
+A live result with its native model can omit `posterior`. A detached result
+requires a matching compiled model and bound data. This reconstructs
+unconstrained coordinates from the retained constrained values, and does not
+recover the exact original floating-point integrator states. Boundary values
+may not have a finite inverse. `include_warmup=True` concatenates retained
+warmup and posterior rows with a positional draw index. In ordinary labeled
+exports, draw coordinates follow the primary result. `posterior.close()`
+releases persistent worker threads, not the compiled model; the context
+manager does the same. Standalone RNG, complex and tuple support is unchanged.
+
+## Background execution and live observations
+
+All ordinary inference methods, including generated quantities, accept
+`background=True` and return an `InferenceRun`. Without it, they return the
+usual method-specific result. The seed and numerical algorithm are unchanged.
+
+```python
+with posterior.sample(
+    chains=2, warmup=100, draws=200, seed=42, background=True, save_history=True
+) as run:
+    print(run.status, run.progress)
+    fit = run.result()
+```
+
+In an async environment use `fit = await run`. `run.wait()` waits and returns
+the handle; `run.result(timeout=...)` returns the result or re-raises the
+original error. Status is `pending`, `running`, `cancelling`, `completed`,
+`failed` or `cancelled`. `run.cancel()` requests cooperative cancellation;
+compilation and generated-quantity batches are not forcibly interrupted.
+Cancelling an async waiter does not cancel the underlying work. Closing the
+handle requests cancellation and joins its worker. Do not wait, close or
+submit another operation from a progress callback.
+
+`progress=True` uses existing progress reporting; a callable receives
+`ProgressEvent` objects. `run.progress` returns the latest event for each
+observed task. `run.history` returns recent `RunHistoryBatch` objects, with
+read-only numerical values, column names, task IDs and record offsets or
+checkpoint generation/phase. Use `batch.to_xarray()` for a labeled view.
+Live history is a bounded observation cache, not the full saved history.
+`save_history=True` enables optional algorithm history capture where the
+backend supports it, including live sampling diagnostics for background
+sampling. Final sampling diagnostics are always in `fit.sample_stats`;
+other completed histories are available through `fit.history`,
+`fit.history_array` and the corresponding DataTree groups. Some services
+publish history only at completion. Existing backend-specific evaluation
+traces remain optional. Live sampling diagnostic history is not a sequence of
+all intermediate leapfrog states.
+
+## Durable execution and continuation
+
+Exact continuation must use the explicit native stateful engine **from the
+start**. Ordinary service calls (including background ones) cannot be
+converted into checkpointable runs afterward. The separate entry point is
+intentional: it does not silently substitute an algorithm.
+
+```python
+with posterior.checkpoint_run(
+    "run-directory", method="sample", chains=2, warmup=100, seed=42
+) as run:
+    run.warmup()
+    run.advance(50, block_size=10)
+    directory = run.checkpoint()
+
+with posterior.resume(directory) as run:
+    run.advance(150, block_size=10, background=True)
+    fit = run.result()
+    print(run.verify())
+    for batch in run.iter_history():
+        print(batch.generation, batch.phase, batch.values.shape)
+```
+
+`ResumableRun` supports sample (explicit HMC/NUTS state), optimize (explicit
+optimizer), variational (explicit ADVI state) and single/multi-path Pathfinder,
+subject to the existing stateful-engine capabilities. Laplace, fixed-parameter
+simulation and generated quantities use ordinary service calls. Experimental
+RMHMC keeps its own continuation API. `init=None` means zero unconstrained
+coordinates for explicit sessions, unlike ordinary inference's random default.
+Use `warmup` for sampling adaptation and `adapt` where the engine supports a
+separate adaptation phase. `advance(count)` advances retained sampling draws
+or algorithm updates according to the native session; converged engines may
+finish before the requested count. ADVI/Pathfinder `result(draws=..., seed=...)`
+constructs an approximation from committed state. Multi-path Pathfinder also
+accepts `proposals_per_path` and `psis_resample`, with the same raw-proposal
+conventions as ordinary Pathfinder.
+
+Every advance commits complete blocks to the existing transactional journal.
+`run.cancel()` (or `pause()`) requests a pause at a committed boundary;
+`run.wait()` waits for the current job, and `await run` waits without
+cancelling it. `run.result()` collects committed output after that job.
+`run.state` and `run.committed` expose the existing state/status information;
+`run.iter_history()` and `run.iter_evaluations()` stream the recorded blocks.
+A single writer holds the journal until `close()`. After an error,
+`run.recover()` uses the existing recovery checks. `run.checkpoint()` returns
+the journal directory; `run.checkpoint(path)` exports only the latest native
+state, not its complete draw history. Modern `resume()` accepts the journal
+directory and checks its model and data binding. Exported native checkpoints
+remain usable through the legacy state-loading API. They require a compatible
+native build; cross-platform bitwise reproducibility is not promised.
+
+## Compatibility and advanced operations
 
 ```python
 # Existing pre-redesign programs keep their original result shapes and names.
@@ -171,11 +300,8 @@ import pystan.compatibility as pystan
 ```
 
 Use `model.native_model`, `posterior.native_bound` and `fit.native_fit` as
-explicit escape hatches for functionality not yet migrated. The first stage
-is synchronous. A common asynchronous run object, unified session and
-checkpoint dispatch, native model streaming/borrowed transport, modern
-unconstrained draw exports, result ZIP persistence and further package
-reorganization are later stages. Keep the existing advanced examples and
-regressions under the compatibility namespace until their modern counterparts
-have equivalent coverage. No algorithm or storage format is deprecated merely
-because its modern facade is not yet implemented.
+explicit escape hatches for backend-specific operations. The older tutorials
+retain their explicit compatibility imports and documented semantics; the
+examples on this page demonstrate the modern interface. No native algorithm,
+checkpoint format or archive format is deprecated by the facade. Further
+internal package reorganization is separate from the public API contract.

@@ -326,11 +326,31 @@ def test_native_modern_facade(tmp_path):
         )
         np.testing.assert_array_equal(fit["mu"], old.variable("mu").T)
         assert fit["empty"].shape == (2, 6, 0)
+        with posterior.sample(
+            chains=2,
+            parallel_chains=1,
+            warmup=10,
+            draws=6,
+            thin=2,
+            seed=42,
+            background=True,
+            save_history=True,
+        ) as run:
+            async_fit = run.result(60)
+            assert run.history and run.status == "completed"
+            np.testing.assert_array_equal(async_fit["mu"], fit["mu"])
+        np.testing.assert_array_equal(fit.to_unconstrained()[..., 0], fit["mu"])
+        np.testing.assert_array_equal(fit.to_unconstrained(labeled=True).draw, fit.to_xarray().draw)
+        fit.save(tmp_path / "fit.zip")
+        np.testing.assert_array_equal(pystan.load_result(tmp_path / "fit.zip")["mu"], fit["mu"])
         assert fit.to_xarray("observed_data", observed_data="y").obs.values.tolist() == ["a", "b"]
         optimum = posterior.optimize(seed=42, jacobian=True)
         assert optimum["mu"] == pytest.approx(1 / 6, abs=1e-4)
         gq = posterior.generate_quantities(optimum, seed=42)
         assert gq["sim"].shape == ()
+        with posterior.generate_quantities(optimum, seed=42, background=True) as run:
+            np.testing.assert_array_equal(run.result(60)["sim"], gq["sim"])
+            assert run.progress[-1].phase == "done"
         model.save(tmp_path / "model.zip")
         loaded = pystan.load_model(tmp_path / "model.zip", build_jobs=1)
         assert isinstance(loaded, pystan.CompiledModel)
@@ -355,3 +375,32 @@ def test_native_modern_facade(tmp_path):
         assert isinstance(fixed, pystan.FixedParamResult)
         assert fixed["mu"].shape == (1, 4)
         assert fixed.chains == 1 and fixed.num_draws == 4
+
+        # The durable interface must reproduce the real Stan stateful engine,
+        # not just the bridge fixture or an ordinary service's final result.
+        options = dict(
+            method="sample",
+            chains=2,
+            parallel_chains=1,
+            warmup=10,
+            init=[0.1],
+            seed=31,
+            step_size=0.1,
+        )
+        with posterior.checkpoint_run(tmp_path / "whole", **options) as run:
+            run.warmup()
+            run.advance(8)
+            whole = run.result()
+        with posterior.checkpoint_run(tmp_path / "split", **options) as run:
+            run.warmup(4, block_size=2)
+        with posterior.resume(tmp_path / "split") as run:
+            run.warmup()
+            run.advance(3)
+        with posterior.resume(tmp_path / "split") as run:
+            run.advance(5, background=True, block_size=2)
+            resumed = run.result(timeout=60)
+            assert run.verify() >= 2
+            assert tuple(run.iter_history())
+        np.testing.assert_array_equal(
+            resumed.native_fit.draws(inc_warmup=True), whole.native_fit.draws(inc_warmup=True)
+        )

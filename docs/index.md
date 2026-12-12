@@ -58,8 +58,9 @@ print(fit["x"].shape)  # (4, 1000)
 
 See the [modern API contract](modern-api.md) for all inference methods,
 xarray inputs, result dimensions and storage. The existing tutorials below
-use the pre-redesign API explicitly via `pystan.compatibility`, including
-advanced capabilities that have not yet been migrated.
+use the pre-redesign API explicitly via `pystan.compatibility`. The modern
+contract also covers background runs, durable checkpoints, streamed numerical
+operations and NumPy-only result bundles.
 
 ## Learn by example
 
@@ -86,17 +87,17 @@ quick runs use two. The examples generate figures from real inference, not
 precomputed or fabricated draws. CI runs the quick examples on Linux and
 uploads their tables and plots on successful execution.
 
-## Choosing an inference method in the compatibility API
+## Choosing an inference method
 
 | Goal | API | Output |
 | --- | --- | --- |
-| Full posterior uncertainty | `sample` / `mcmc` | `StanMCMC` |
-| A single optimized point | `optimize` | `StanOptimization` |
-| Fast variational approximation | `vi` / `variational` | `StanVariational` |
-| Single or multi-path quasi-Newton approximation | `pathfinder` | `StanPathfinder` |
-| Local Gaussian approximation | `laplace_sample` | `StanLaplace` |
-| Forward/prior simulations | `sample(fixed_param=True)` | `StanFixedParam` |
-| Recompute predictions at retained draws | `generate_quantities` | `StanGeneratedQuantities` |
+| Full posterior uncertainty | `posterior.sample()` | `SampleResult` |
+| A single optimized point | `posterior.optimize()` | `OptimizeResult` |
+| Fast variational approximation | `posterior.variational()` | `VariationalResult` |
+| Single or multi-path quasi-Newton approximation | `posterior.pathfinder()` | `PathfinderResult` |
+| Local Gaussian approximation | `posterior.laplace()` | `LaplaceResult` |
+| Forward/prior simulations | `posterior.sample(algorithm="fixed_param")` | `FixedParamResult` |
+| Recompute predictions at retained draws | `posterior.generate_quantities()` | `GeneratedQuantitiesResult` |
 
 The approximations are not MCMC convergence chains. Optimize does not produce
 posterior uncertainty; use Laplace or posterior draws for that. Check the

@@ -1,6 +1,7 @@
 """Chain-first result views over the existing lossless native result classes."""
 
 from collections.abc import Mapping
+from pathlib import Path
 
 import numpy as np
 
@@ -103,6 +104,87 @@ class InferenceResult(Mapping):
         """Primary Dataset or one explicitly requested group."""
         return self.to_datatree(**kwargs)[group or self._fit._primary_group].to_dataset()
 
+    def to_unconstrained(
+        self, posterior=None, *, include_warmup=False, labeled=False, chunk_rows=1024
+    ):
+        """Reconstruct unconstrained coordinates with a compatible native model.
+
+        Stored posterior draws are constrained. This is a transform, not an
+        exact recovery of the original floating-point integrator states.
+        Detached results require the originating bound model explicitly.
+        """
+        from ._checkpoint import canonical_json
+        from ._modern import BoundModel
+        from .model import _int
+
+        chunk_rows = _int(chunk_rows, "chunk_rows", 1)
+        if posterior is None:
+            bound = self._fit.bound_model
+        else:
+            if not isinstance(posterior, BoundModel):
+                raise TypeError("posterior must be a BoundModel")
+            if self.metadata.get(
+                "model_fingerprint"
+            ) != posterior.model.fingerprint or canonical_json(self._fit.data) != canonical_json(
+                posterior.data
+            ):
+                raise ValueError("Result and bound model/data fingerprints do not match")
+            bound = posterior.native_bound
+        point = isinstance(self._fit, StanOptimization) or (
+            isinstance(self, GeneratedQuantitiesResult) and self._point
+        )
+        if include_warmup and not isinstance(self, SampleResult):
+            raise ValueError("Warmup is available only for MCMC results")
+        raw = (
+            self._fit._output
+            if isinstance(self._fit, StanOptimization)
+            else self._fit.draws(inc_warmup=include_warmup)
+        )
+        names = bound.constrained_param_names
+        if not set(names) <= self._fit._layout.lookup.keys():
+            raise ValueError("Result omitted required constrained parameters")
+        indices = [self._fit._layout.lookup[name] for name in names]
+        draws, chains = raw.shape[:2]
+        values = np.empty((chains, draws, bound.num_params), dtype=np.float64)
+        for c in range(chains):
+            for start in range(0, draws, chunk_rows):
+                stop = min(start + chunk_rows, draws)
+                points = np.ascontiguousarray(raw[start:stop, c, :][:, indices])
+                if hasattr(bound._native, "unconstrain_batch"):
+                    values[c, start:stop] = bound._native.unconstrain_batch(points)
+                else:
+                    for i, row in enumerate(points, start):
+                        values[c, i] = bound.unconstrain_array(row)
+        if point:
+            values = values[0, 0]
+            axes = ()
+        elif self._independent:
+            values = values.reshape((chains * draws, bound.num_params))
+            axes = ("proposal",) if getattr(self._fit, "is_raw_proposals", False) else ("draw",)
+        else:
+            axes = ("chain", "draw")
+        values.setflags(write=False)
+        if not labeled:
+            return values
+        import xarray as xr
+
+        coords = {"unconstrained_parameter": list(bound.unconstrained_param_names)}
+        if "chain" in axes:
+            coords["chain"] = list(self._fit.chain_ids)
+        if "draw" in axes:
+            if include_warmup:
+                # A combined array indexes retained rows; unlike separate
+                # posterior/warmup groups it has no common iteration origin.
+                coords["draw"] = np.arange(values.shape[axes.index("draw")])
+            else:
+                primary = self.to_xarray()
+                coords["draw"] = primary.coords["draw"].values
+        if "proposal" in axes:
+            coords["proposal"] = np.arange(values.shape[0])
+        return xr.DataArray(
+            values, dims=(*axes, "unconstrained_parameter"), coords=coords, name="unconstrained"
+        )
+
     def set_groups(self, **groups):
         """Explicitly classify predictive, likelihood and observed-data variables."""
         self._fit.set_groups(**groups)
@@ -118,7 +200,14 @@ class InferenceResult(Mapping):
         return self._fit.to_arviz(**kwargs)
 
     def save(self, path, **kwargs):
-        """Write the existing versioned .nc or .zarr result archive."""
+        """Write a .zip, .nc or .zarr result archive (not a checkpoint)."""
+        if kwargs.get("format") == "zip" or (
+            kwargs.get("format") is None and Path(path).suffix.lower() == ".zip"
+        ):
+            from ._result_zip import save_zip
+
+            kwargs.pop("format", None)
+            return save_zip(self._fit, path, **kwargs)
         from ._result_io import save_result
 
         return save_result(self, path, **kwargs)
@@ -348,7 +437,14 @@ def _wrap_result(fit):
 
 
 def load_result(path, **kwargs):
-    """Read an existing versioned NetCDF or Zarr archive as a modern result."""
+    """Read a versioned ZIP, NetCDF or Zarr archive as a modern result."""
+    if kwargs.get("format") == "zip" or (
+        kwargs.get("format") is None and Path(path).suffix.lower() == ".zip"
+    ):
+        from ._result_zip import load_zip
+
+        kwargs.pop("format", None)
+        return _wrap_result(load_zip(path, **kwargs))
     from ._result_io import load_fit
 
     return _wrap_result(load_fit(path, **kwargs))

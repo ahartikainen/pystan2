@@ -86,8 +86,10 @@ The examples do not download data or require a hosted inference service.
 
 - The new [public API contract](docs/modern-api.md) uses `compile_model`,
   `bind`, `sample`, `optimize`, `variational`, `pathfinder` and `laplace`.
-  The existing tutorials and advanced checkpoint/async examples use
-  `pystan.compatibility`; change old `import pystan` statements to
+  The modern contract also covers background execution, durable explicit
+  checkpoint runs, streamed density derivatives and NumPy-only result ZIPs.
+  The historical tutorials continue to use `pystan.compatibility`; change
+  old `import pystan` statements to
   `import pystan.compatibility as pystan` to preserve their behavior.
 - Results are method-specific, NumPy-first, and xarray-compatible. MCMC
   arrays are chain-first; independent approximations use one `draw` axis.

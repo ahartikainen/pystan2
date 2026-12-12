@@ -9,8 +9,10 @@ from ._functions import FunctionBatchChunk, compile_functions, load_functions
 from ._functions import StanFunction as CompiledFunction
 from ._functions import StanFunctions as CompiledFunctions
 from ._modern import BoundModel, CompiledModel, LogDensity, compile_model, load_model
+from ._modern_execution import InferenceRun, ResumableRun, RunHistoryBatch
 from ._modern_results import load_result
 from ._opencl import OpenCLDevice, opencl_devices
+from ._progress import ProgressEvent
 from .results import (
     FixedParamResult,
     GeneratedQuantitiesResult,
@@ -34,6 +36,10 @@ __all__ = [
     "load_functions",
     "FunctionBatchChunk",
     "InferenceResult",
+    "InferenceRun",
+    "ResumableRun",
+    "RunHistoryBatch",
+    "ProgressEvent",
     "SampleResult",
     "FixedParamResult",
     "OptimizeResult",

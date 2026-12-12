@@ -2308,3 +2308,45 @@ h5netcdf 1.8.3, Zarr 3.4.2, Ruff 0.17.6.
   embedded imports to the explicit compatibility namespace. The last minor
   result-wrapper refinements were also checked by rerunning the nine focused
   tests and the real-Stan facade integration test.
+
+## Modern public API, execution and persistence
+
+The second redesign stage completes the planned facade layers over the
+existing native services and transactional sessions. Ordinary background
+runs use the original algorithms and are not retroactively checkpointable;
+durable runs explicitly select a stateful engine before the first update.
+The existing native state schema is unchanged. The pybind11 bridge adds a
+batched unconstrain entry point using the existing model ABI callback.
+
+Local validation: Linux, Python 3.13.5, NumPy 2.3.5, xarray 2026.4.0,
+pybind11 3.1.0, Clang 17, Stan 2.40.0 / Stan Math 5.4.0, Ruff 0.17.6.
+
+- Full non-native pytest selection: **756 passed, 8 skipped, 383 deselected**.
+- Final focused run (modern API and execution tests, including the native
+  facade integration): **36 passed**. The C++ bridge fixtures cover all five
+  ordinary background service families, exact journal continuation for
+  sampling, optimization, ADVI, single and multi-path Pathfinder, error
+  propagation, cancellation, awaitable execution, data mismatch rejection,
+  live history and normalized immutable records. The same run verifies
+  chunked density operations and empty batches, borrowed-buffer lifetimes,
+  NumPy-only result ZIP round trips and checksum failure, and reconstructed
+  unconstrained coordinates with labeled output.
+- Actual Stan integration: equivalent ordinary modern and compatibility
+  sampling, identical synchronous and background draws, exact split/resume
+  through warmup and posterior sampling, all existing native inference
+  services, asynchronous generated quantities, ZIP reload, and labeled
+  unconstrained output. All comparisons passed. The native integration test
+  was rerun after adding the real-model checkpoint comparison; the full
+  non-native suite did not include that native-only test.
+- The generated API index includes the modern execution and streaming APIs.
+  Ruff lint and formatting and Git whitespace checks passed.
+- Hosted Windows/macOS, the full native suite and clean wheels are pending.
+  Live history retains only a bounded recent tail; the existing journal
+  retains its committed history. Exact continuation uses the compatible
+  explicit native stateful engine, not ordinary service calls. Laplace,
+  fixed-parameter simulation and generated quantities are not checkpointable
+  through this facade. Experimental RMHMC retains its own API. Unconstrained
+  result exports reconstruct coordinates, not exact integrator states.
+  Model streaming bounds temporary numerical chunks, not total memory or
+  Stan AD allocations. Existing historical tutorials use explicit
+  compatibility imports; the modern guide covers the new interface.

@@ -15,6 +15,8 @@ MODULES = {
         "GeneratedQuantitiesResult",
         "load_result",
     ),
+    "pystan._modern_execution": ("InferenceRun", "ResumableRun", "RunHistoryBatch"),
+    "pystan._progress": ("ProgressEvent",),
     "pystan.model": ("StanModel", "stan"),
     "pystan.fit": (
         "StanFit",
@@ -77,7 +79,7 @@ def generate(root):
         "",
         "Generated directly from the selected public implementation. Signatures are not imported from the compiled extension. For behavior and examples, use the technical reference; inherited result methods are indexed under `Result` and `StanFit`.",
         "",
-        "The first two sections document the new root-level API. Subsequent implementation sections describe the pre-redesign compatibility and experimental APIs.",
+        "The first four sections document the new root-level API. Subsequent implementation sections describe the pre-redesign compatibility and experimental APIs.",
         "",
     ]
     for module, names in MODULES.items():
