@@ -13,7 +13,7 @@ import pytest
 
 from examples import eight_schools, normal, regression
 from examples._common import save_roundtrip, summary
-from pystan import SamplingTuning, StanMCMC, StanVariational
+from pystan.compatibility import SamplingTuning, StanMCMC, StanVariational
 from pystan.fit import NUTS_COLUMNS, VI_COLUMNS, _Layout
 
 ROOT = Path(__file__).resolve().parents[1]

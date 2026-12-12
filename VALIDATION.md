@@ -2269,3 +2269,42 @@ fully verified reference set. The earlier smoke plan also contains checksums
 but no data or reference draws. Obtain matching-revision models/data/draws
 for the later calibration campaign; no additional data was needed for these
 synthetic continuation tests.
+
+## Modern public API, stage 1
+
+The compile/bind facade and method-specific result wrappers use the original
+native inference implementation; no C++ source, algorithm or ABI has changed.
+Legacy root exports move to `pystan.compatibility`, including advanced sessions,
+while historical implementation module paths and native archive schemas remain.
+The migration includes imports in regression subprocesses, examples, benchmarks,
+notebooks, reference documentation and wheel smoke checks.
+
+Local validation environment: Linux, Python 3.13.5, NumPy 2.3.5, pybind11 3.1.0,
+Stan 2.40.0 / Stan Math 5.4.0, Clang 17, xarray 2026.4.0, ArviZ 1.1.0,
+h5netcdf 1.8.3, Zarr 3.4.2, Ruff 0.17.6.
+
+- Nine focused non-native API tests cover the root/compatibility distinction,
+  optional imports, argument dispatch, native-storage sharing, chain-first
+  sample arrays, independent approximation and point shapes, empty axes,
+  dimension order and coordinate conflicts, explicit inference groups, and
+  NetCDF/Zarr archive compatibility.
+- The real Stan facade integration test covers exact draw equality with the
+  pre-redesign sampler including thinning, gradient/Hessian/HVP and batched
+  derivative checks, model bundle reload, optimization, generated quantities,
+  ADVI, Pathfinder, Laplace and fixed-parameter simulation. It passed, including
+  a cold service compilation run and a warm rerun after final facade changes.
+- Ruff lint and formatting passed. The ordinary CI workflow discovers the
+  new tests through the existing native/non-native pytest selection.
+- No complete real-Stan regression campaign, hosted Windows/macOS matrix or
+  clean wheel installation was executed. Local ArviZ is older than the current
+  optional extra minimum. Synchronous modern inference is the scope of this
+  stage; advanced sessions and checkpointing remain in compatibility.
+  The existing native density batch transport is materializing, and the bound
+  density worker configuration is set at binding. Modern result archives use
+  NetCDF/Zarr, not a new ZIP format. See docs/modern-api.md for the contract.
+- Full non-native regression run after correcting all legacy imports in
+  subprocess tests: **730 passed, 8 skipped, 383 deselected**. An earlier run
+  identified 14 subprocess import failures; all were resolved by moving those
+  embedded imports to the explicit compatibility namespace. The last minor
+  result-wrapper refinements were also checked by rerunning the nine focused
+  tests and the real-Stan facade integration test.

@@ -9,8 +9,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from pystan import StanModel, load_checkpoint
 from pystan._checkpoint import canonical_json, digest, read_checkpoint, write_checkpoint
+from pystan.compatibility import StanModel, load_checkpoint
 from tests.test_bridge import fake_model  # noqa: F401
 
 
@@ -105,7 +105,8 @@ def test_new_process_checkpoint(fake_model, tmp_path):  # noqa: F811
         expected = session._native.checkpoint()
     script = """
 import sys
-from pystan import StanModel, _native
+from pystan.compatibility import StanModel
+from pystan import _native
 model = object.__new__(StanModel)
 model.model_code = model.model_name = 'fixture'
 model._library = _native.Library(sys.argv[1])

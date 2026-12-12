@@ -71,6 +71,7 @@ nav:
   - Home: README.md
   - Learn:
       - Getting started: docs/index.md
+      - Modern API: docs/modern-api.md
       - Normal mean: docs/normal.md
       - Eight Schools: docs/eight-schools.md
       - Linear regression: docs/regression.md

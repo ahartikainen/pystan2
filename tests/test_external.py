@@ -9,7 +9,8 @@ import sys
 import numpy as np
 import pytest
 
-from pystan import ExternalFunction, StanModel, _external
+from pystan import ExternalFunction, _external
+from pystan.compatibility import StanModel
 
 
 def compile_library(root, name, source):

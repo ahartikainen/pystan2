@@ -5,8 +5,8 @@ import os
 import numpy as np
 import pytest
 
-from pystan import StanModel
 from pystan._sampler_collection import _workers
+from pystan.compatibility import StanModel
 from tests.test_bridge import fake_model as fake_model
 
 

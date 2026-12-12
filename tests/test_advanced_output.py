@@ -5,9 +5,9 @@ import json
 import numpy as np
 import pytest
 
-from pystan import FitArchive, PartialInference, StanMCMC, open_fit, read_partial
 from pystan._progress import DrawBatch, HistoryBatch
 from pystan._result_io import archive_tree
+from pystan.compatibility import FitArchive, PartialInference, StanMCMC, open_fit, read_partial
 from pystan.fit import NUTS_COLUMNS, _Layout
 
 

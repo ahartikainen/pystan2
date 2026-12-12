@@ -72,7 +72,7 @@ def summarize(records, bins=10):
 def run(*, replications=100, draws=100, warmup=200, thin=5, seed=42, reference_only=False):
     if min(replications, warmup, thin) < 1 or draws < 2:
         raise ValueError("Invalid run sizes")
-    import pystan
+    import pystan.compatibility as pystan
 
     results = {}
     for kind, code in MODELS.items():

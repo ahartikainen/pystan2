@@ -16,7 +16,7 @@ small. It is not a guarantee of good sampling for every dataset.
 
 ```python
 import arviz as az
-import pystan
+import pystan.compatibility as pystan
 from examples.eight_schools import DATA, SCHOOLS
 
 print(DATA)

@@ -12,7 +12,7 @@ SCHOOLS = list("ABCDEFGH")
 def run(directory, *, quick=False, storage=True):
     import matplotlib.pyplot as plt
 
-    import pystan
+    import pystan.compatibility as pystan
 
     model = compile_model("eight_schools")
     fit = model.sample(

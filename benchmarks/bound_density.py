@@ -264,7 +264,7 @@ def run(
     cmdstan_exe=None,
     pystan3_python=None,
 ):
-    import pystan
+    import pystan.compatibility as pystan
 
     if min(repeats, workers) < 1:
         raise ValueError("repeats and workers must be positive")

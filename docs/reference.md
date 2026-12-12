@@ -222,7 +222,7 @@ Do not enable fast-math or unsafe floating-point flags for probabilistic inferen
 ## Minimal model interface
 
 ```python
-import pystan
+import pystan.compatibility as pystan
 
 code = """
 data { int<lower=1> N; vector[N] y; }
@@ -545,7 +545,7 @@ source snapshots and content-addressed native cache.
 
 ```python
 import numpy as np
-import pystan
+import pystan.compatibility as pystan
 
 functions = pystan.compile_functions("""
 functions {
@@ -917,7 +917,7 @@ functions only.
 
 ```python
 import numpy as np
-import pystan
+import pystan.compatibility as pystan
 
 model = pystan.StanModel(
     model_code="parameters { real x; } model { target += -0.5*square(x) - 0.1*square(square(x)); }",
@@ -1112,7 +1112,7 @@ must be native C ABI functions with the signature `double(double)`. For example:
 
 ```python
 from numba import cfunc
-from pystan import ExternalFunction, StanModel
+from pystan.compatibility import ExternalFunction, StanModel
 
 
 @cfunc("float64(float64)")
@@ -1449,7 +1449,7 @@ same seed because Stan can share RNG consumption across output and sampling.
 ### Choose and reuse a metric
 
 ```python
-from pystan import SamplingTuning
+from pystan.compatibility import SamplingTuning
 
 fit = model.sample(data, metric="dense_e", chains=4)
 print(fit.inverse_metric.shape, fit.step_size.shape)
@@ -1671,7 +1671,7 @@ python -m pip install -e ".[xarray,netcdf,zarr,pandas]"
 ```
 
 ```python
-import pystan
+import pystan.compatibility as pystan
 
 model.save("model.zip")  # trusted portable source bundle
 restored_model = pystan.load_model("model.zip")
@@ -1959,7 +1959,7 @@ provenance. Actual CmdStanPy NUTS interchange is covered by the opt-in independe
 ### Selected PyStan 3-style interface
 
 ```python
-from pystan import pystan3api as stan
+from pystan.compatibility import pystan3api as stan
 
 posterior = stan.build(model_code, data=data, random_seed=42)
 fit = posterior.sample(num_chains=4, num_samples=1000, num_warmup=500)
@@ -2040,7 +2040,7 @@ If JupyterLab itself is installed in a separate environment, install
 environment. Restart the kernel/server if the frontend widget manager changed.
 
 ```python
-import pystan
+import pystan.compatibility as pystan
 
 model = pystan.StanModel(
     model_code="""
@@ -2217,7 +2217,7 @@ consumption. Histories are separate DataTree groups and are restored by
 ### Async calls in the PyStan 3-style adapter
 
 ```python
-from pystan import pystan3api as stan
+from pystan.compatibility import pystan3api as stan
 
 model = await stan.build_async(model_code, data=data, random_seed=42)
 fit = await model.sample_async(num_chains=4, num_samples=1000)

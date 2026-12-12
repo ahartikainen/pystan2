@@ -10,9 +10,10 @@ from time import perf_counter
 
 import numpy as np
 
-from pystan import StanModel, _build
+from pystan import _build
 from pystan._checkpoint import digest
 from pystan._continuation import snapshot_cursor
+from pystan.compatibility import StanModel
 
 from .memory_stress import MODEL
 

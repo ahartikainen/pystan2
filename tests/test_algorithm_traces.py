@@ -6,10 +6,10 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pytest
 
-from pystan import open_history
 from pystan._build import BuildError
 from pystan._instrumentation import _PATCHES, instrument_headers
 from pystan._result_io import archive_tree, from_archive_tree
+from pystan.compatibility import open_history
 from tests.test_bridge import fake_model  # noqa: F401
 
 

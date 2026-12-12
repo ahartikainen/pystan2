@@ -5,7 +5,7 @@ import os
 import numpy as np
 import pytest
 
-from pystan import EvaluationKind, StanModel
+from pystan.compatibility import EvaluationKind, StanModel
 
 pytestmark = [
     pytest.mark.native,
@@ -119,9 +119,9 @@ def test_nuts_adaptation(model, tmp_path, metric):
 @pytest.mark.parametrize("algorithm", ["static", "nuts"])
 @pytest.mark.parametrize("warmup", [0, 12])
 def test_multichain_substeps(model, tmp_path, algorithm, warmup):
-    from pystan import CheckpointRetention
     from pystan._checkpoint import read_checkpoint
     from pystan._sampler_collection import _pack
+    from pystan.compatibility import CheckpointRetention
 
     data = {"bound": 10.0}
     options = dict(

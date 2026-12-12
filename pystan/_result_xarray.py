@@ -23,10 +23,17 @@ def _dataset(values, coords, dims, sample_coords=None, aliases=None):
     variables = {}
     for name, value in values.items():
         value = np.asarray(value)
-        ndim = value.ndim - len(sample_coords)
         named = dims.get(name, dims.get(aliases.get(name, "")))
         if isinstance(named, str):
             named = (named,)
+        # A JSON data snapshot cannot encode the axes following an empty
+        # outer array. Restore them only from complete explicit labels.
+        if not sample_coords and value.size == 0 and named is not None and len(named) > value.ndim:
+            if all(axis in coords for axis in named):
+                shape = tuple(len(coords[axis]) for axis in named)
+                if shape[: value.ndim] == value.shape:
+                    value = value.reshape(shape)
+        ndim = value.ndim - len(sample_coords)
         axes = tuple(named if named is not None else (f"{name}_dim_{i}" for i in range(ndim)))
         if (
             len(axes) != ndim

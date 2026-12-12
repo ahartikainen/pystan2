@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from pystan import StanFixedParam, StanMCMC, load_csv
+from pystan.compatibility import StanFixedParam, StanMCMC, load_csv
 from pystan.fit import FIXED_COLUMNS, NUTS_COLUMNS, _Layout
 
 

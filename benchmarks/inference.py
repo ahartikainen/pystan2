@@ -16,7 +16,8 @@ from pathlib import Path
 
 import numpy as np
 
-from pystan import StanModel, _build
+from pystan import _build
+from pystan.compatibility import StanModel
 
 MODEL = """
 data { int<lower=1> N; int<lower=1> K; matrix[N,K] X; vector[N] y; }

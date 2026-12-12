@@ -7,7 +7,7 @@
 Modern Stan 2.40.0 / Stan Math 5.4.0 inference in a local Python process, with
 native compilation caching, direct NumPy draw buffers and optional xarray and
 ArviZ integration. The project keeps PyStan 2 conventions available while
-providing a modern API and a selected PyStan 3-style data-bound interface.
+providing a new compile/bind API and compatibility adapters.
 See [the license](LICENSE) and [validation status](VALIDATION.md).
 
 ## Start here
@@ -32,21 +32,21 @@ trusted model code.
 ```python
 import pystan
 
-model = pystan.StanModel(
-    model_code="""
+model = pystan.compile_model(
+    """
     data { int<lower=1> N; vector[N] y; }
     parameters { real mu; }
     model { mu ~ normal(0, 1); y ~ normal(mu, 1); }
 """
 )
-fit = model.sample(
-    {"N": 4, "y": [0.2, 0.4, -0.3, 0.1]},
+posterior = model.bind({"N": 4, "y": [0.2, 0.4, -0.3, 0.1]})
+fit = posterior.sample(
     chains=4,
-    iter_warmup=500,
-    iter_sampling=1000,
+    warmup=500,
+    draws=1000,
     seed=42,
 )
-print(fit.variable("mu").shape)  # (1000, 4): draw, chain
+print(fit["mu"].shape)  # (4, 1000): chain, draw
 print(fit.to_xarray())  # labeled Dataset: chain, draw
 
 import arviz as az  # optional
@@ -84,14 +84,15 @@ The examples do not download data or require a hosted inference service.
 
 ## Interface and analysis
 
-- `pystan` is the modern API, `pystan.pystan2api` opts into legacy extraction,
-  and `pystan.pystan3api` uses a data-bound interface.
-- `sample`, `optimize`, `vi`, `pathfinder` (single or multi-path PSIS), `laplace_sample`,
-  fixed-parameter simulation and standalone generated quantities have distinct
-  native result classes.
-- `to_datatree()` requires xarray but not ArviZ; `to_arviz()` targets
-  ArviZ 1.x DataTree or ArviZ 0.x InferenceData. Point estimates have no
-  artificial draws, and approximations use `sample` rather than MCMC chains.
+- The new [public API contract](docs/modern-api.md) uses `compile_model`,
+  `bind`, `sample`, `optimize`, `variational`, `pathfinder` and `laplace`.
+  The existing tutorials and advanced checkpoint/async examples use
+  `pystan.compatibility`; change old `import pystan` statements to
+  `import pystan.compatibility as pystan` to preserve their behavior.
+- Results are method-specific, NumPy-first, and xarray-compatible. MCMC
+  arrays are chain-first; independent approximations use one `draw` axis.
+- `to_datatree()` requires xarray but not ArviZ; `to_arviz()` adapts to
+  ArviZ 1.x DataTree or ArviZ 0.x InferenceData without changing native draws.
 - Native fit archives preserve numerical output, labels, diagnostics and
   histories. CSV is a numerical exchange format, not a native checkpoint.
 - [Standalone Stan functions](docs/reference.md#standalone-stan-functions) can be

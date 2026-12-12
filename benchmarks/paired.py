@@ -18,7 +18,8 @@ from pathlib import Path
 
 import numpy as np
 
-from pystan import StanModel, _build
+from pystan import _build
+from pystan.compatibility import StanModel
 
 from .inference import cold_reasons, measure
 

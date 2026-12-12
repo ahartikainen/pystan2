@@ -8,7 +8,7 @@ import os
 import numpy as np
 import pytest
 
-from pystan import StanModel, load_csv
+from pystan.compatibility import StanModel, load_csv
 
 pytestmark = [
     pytest.mark.native,

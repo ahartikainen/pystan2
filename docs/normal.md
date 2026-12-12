@@ -11,7 +11,7 @@ These are analytic values, not reported runtime results.
 
 ```python
 import numpy as np
-import pystan
+import pystan.compatibility as pystan
 
 model = pystan.StanModel(file="examples/models/normal.stan", model_name="normal")
 data = {"N": 3, "y": [1.0, 1.0, 1.0]}

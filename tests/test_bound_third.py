@@ -6,8 +6,9 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pytest
 
-from pystan import SoftAbsMetric, StanModel, _build
+from pystan import _build
 from pystan._bundle import _snapshot, read_bundle, write_bundle
+from pystan.compatibility import SoftAbsMetric, StanModel
 
 NATIVE = pytest.mark.skipif(
     os.environ.get("PYSTAN_RUN_NATIVE") != "1", reason="Native Stan toolchain not enabled"

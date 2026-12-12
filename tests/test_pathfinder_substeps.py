@@ -5,7 +5,7 @@ import os
 import numpy as np
 import pytest
 
-from pystan import StanModel
+from pystan.compatibility import StanModel
 from tests.test_notebook import widget_stub as widget_stub
 
 pytestmark = [
@@ -76,8 +76,8 @@ def test_pathfinder_every_evaluation(model, tmp_path, dimension, bound):
 def test_pathfinder_proposal_journal_and_notebook(model, tmp_path, widget_stub):
     import asyncio
 
-    from pystan import CheckpointNotebookInference, CheckpointRetention
     from pystan._checkpoint import read_checkpoint
+    from pystan.compatibility import CheckpointNotebookInference, CheckpointRetention
 
     data = {"N": 2, "bound": 0.4}
     options = dict(initial=[-1.0] * 2, num_elbo_draws=7, seed=42, init_alpha=0.01)

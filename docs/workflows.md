@@ -151,7 +151,7 @@ published rows; iterate `read_batches()` for bounded-memory access.
 For historical PyStan 2 conventions (including permuted extraction by default):
 
 ```python
-from pystan import pystan2api as legacy
+from pystan.compatibility import pystan2api as legacy
 
 legacy_model = legacy.StanModel(file="examples/models/normal.stan")
 legacy_fit = legacy_model.sampling(data=data, chains=4, iter=2000, warmup=1000, seed=42)
@@ -162,7 +162,7 @@ legacy.check_hmc_diagnostics(legacy_fit)
 For a PyStan 3-style data-bound interface, including local async execution:
 
 ```python
-from pystan import pystan3api as stan
+from pystan.compatibility import pystan3api as stan
 from pathlib import Path
 
 code = Path("examples/models/normal.stan").read_text(encoding="utf-8")
@@ -847,7 +847,7 @@ Long runs can retain fewer native states without sacrificing any committed draws
 Select an opt-in rolling policy when creating a run:
 
 ```python
-from pystan import CheckpointRetention
+from pystan.compatibility import CheckpointRetention
 
 policy = CheckpointRetention(keep_last=2, keep_every=20, keep_initial=True)
 with model.checkpoint_run("rolling-run", data, chains=4, num_warmup=500, retention=policy) as run:
@@ -932,7 +932,7 @@ detached `CheckpointTrace` batches. No callback is sent for generation zero or
 an uncommitted block.
 
 ```python
-from pystan import CheckpointRetention
+from pystan.compatibility import CheckpointRetention
 
 
 def progress(event):
@@ -1325,7 +1325,7 @@ at most the uncommitted leapfrog block (or the final acceptance/output operation
 A state-only generation is never counted as a draw or included in a posterior fit.
 
 ```python
-from pystan import CheckpointRetention
+from pystan.compatibility import CheckpointRetention
 
 with model.checkpoint_run(
     "hmc-run",
@@ -1477,7 +1477,7 @@ update or completed-step diagnostic row. An entire update is committed separatel
 when finished. `block_size` is not used in this mode.
 
 ```python
-from pystan import CheckpointRetention
+from pystan.compatibility import CheckpointRetention
 
 with model.checkpoint_run(
     "vi-run",
@@ -1886,7 +1886,7 @@ only once per collection save. Standalone native archives remain self-contained.
 New sampling journals can opt into a shared draw manifest:
 
 ```python
-from pystan import CheckpointRetention
+from pystan.compatibility import CheckpointRetention
 
 with model.checkpoint_run(
     "efficient-run",
@@ -2140,7 +2140,7 @@ load an OpenCL driver or require a GPU package. No CmdStan installation is
 needed.
 
 ```python
-import pystan
+import pystan.compatibility as pystan
 
 for device in pystan.opencl_devices():
     print(device.ids, device.name, device.vendor, device.supported)

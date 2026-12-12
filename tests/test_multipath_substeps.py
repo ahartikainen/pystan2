@@ -6,9 +6,9 @@ import os
 import numpy as np
 import pytest
 
-from pystan import CheckpointRetention
 from pystan._checkpoint import canonical_json, digest, read_checkpoint
 from pystan._sampler_collection import _pack
+from pystan.compatibility import CheckpointRetention
 from tests.test_pathfinder_substeps import model as model
 
 pytestmark = [

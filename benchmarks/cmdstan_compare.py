@@ -59,7 +59,7 @@ def measured(function):
 def run(root, *, repeats=3, seed=42, draws=500, warmup=500, chains=2):
     import cmdstanpy
 
-    import pystan
+    import pystan.compatibility as pystan
 
     if min(repeats, draws, warmup, chains) < 1:
         raise ValueError("All sizes must be positive")

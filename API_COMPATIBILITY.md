@@ -1,14 +1,20 @@
 # Public interface compatibility
 
-This experimental release has one native compiler/runtime and three Python
-surfaces. Prefer the modern top-level `pystan` API for new code; use the two
-adapters only when their specific conventions are desirable. Neither adapter
-pretends to be a complete drop-in replacement for a historical binary package.
+The redesign introduces a new root-level API (`compile_model`, `bind`, and
+method-specific result views). See the [modern API contract](docs/modern-api.md).
+The pre-redesign root-level interface is available unchanged from
+`pystan.compatibility`. Existing code can migrate by changing its import to
+`import pystan.compatibility as pystan`. The stricter historical PyStan 2 and
+PyStan 3 adapters are available as `from pystan.compatibility import pystan2api`
+or `pystan3api`. Original implementation module paths remain importable for
+archive/pickle compatibility. Neither adapter is a complete drop-in replacement
+for a historical binary package. The table below describes the **compatibility
+surfaces**, not the new root-level API.
 See the [user guide](docs/index.md) and [result format guide](docs/results.md)
 for runnable examples, axes and persistence. Linux and Windows CI are active;
 macOS build and benchmark jobs are temporarily disabled.
 
-| Capability | Modern `pystan` | `pystan.pystan2api` | `pystan.pystan3api` |
+| Capability | `pystan.compatibility` | `pystan2api` adapter | `pystan3api` adapter |
 | --- | --- | --- | --- |
 | Compile model | `StanModel` | `StanModel`, `stan`, `stanc` | `build` |
 | NUTS / static HMC / fixed parameter | `sample`, `sampling` | `sampling` | `sample`, `fixed_param`, `hmc_nuts_diag_e_adapt` |

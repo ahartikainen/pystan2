@@ -5,7 +5,8 @@ import os
 import numpy as np
 import pytest
 
-from pystan import StanModel, StanOptimization, StanVariational, _build, load_fit
+from pystan import _build
+from pystan.compatibility import StanModel, StanOptimization, StanVariational, load_fit
 
 pytestmark = [
     pytest.mark.native,
@@ -918,7 +919,7 @@ def test_multichain_session_equivalence(models):
 
 
 def test_native_disk_histories_and_approximation_batches(models, tmp_path):
-    from pystan import PartialInference, open_history
+    from pystan.compatibility import PartialInference, open_history
 
     model, _ = models
     data = {"N": 3, "y": [1.0, 1.0, 1.0]}
@@ -956,7 +957,7 @@ def test_native_disk_histories_and_approximation_batches(models, tmp_path):
 
 
 def test_native_partial_session_cancel(models, tmp_path):
-    from pystan import read_partial
+    from pystan.compatibility import read_partial
 
     model, _ = models
     data = {"N": 3, "y": [1.0, 1.0, 1.0]}
@@ -1013,7 +1014,7 @@ def test_native_multipath_histories_and_proposals(models, tmp_path, resample):
         np.testing.assert_array_equal(np.unique(fit.draw_path_ids, return_counts=True)[1], [80] * 3)
         assert np.isfinite(fit.log_importance_ratio).all()
         assert "posterior" not in fit.to_datatree().children
-    from pystan import open_history
+    from pystan.compatibility import open_history
 
     np.testing.assert_array_equal(open_history(tmp_path / "history.npy").values, fit.history_array)
 
@@ -1358,7 +1359,7 @@ def test_native_adaptive_nuts_checkpoint(tmp_path, metric, warmup):
         output = tmp_path / "cross-process.zip"
         script = """
 import sys
-from pystan import StanModel
+from pystan.compatibility import StanModel
 model = StanModel(model_code=sys.argv[1], build_jobs=2, services='all')
 with model.load_checkpoint(sys.argv[2]) as session:
     session.warmup()
@@ -1600,8 +1601,8 @@ def test_native_explicit_pathfinder_collection(models, tmp_path):
 @pytest.mark.parametrize("native_trace_limit", [None, 100000])
 def test_native_checkpoint_run_sampling(models, tmp_path, algorithm, rolling, native_trace_limit):
     """The transaction layer must not alter real Stan transitions or output."""
-    from pystan import CheckpointRetention, EvaluationKind
     from pystan._checkpoint import read_checkpoint
+    from pystan.compatibility import CheckpointRetention, EvaluationKind
 
     model = models[0]
     data = {"N": 3, "y": [0.2, 0.4, -0.3]}
@@ -1674,8 +1675,8 @@ def test_native_checkpoint_run_sampling(models, tmp_path, algorithm, rolling, na
 @pytest.mark.parametrize("trace_mode", ["block", "step", "native"])
 def test_native_checkpoint_run_other_methods(models, tmp_path, method, rolling, trace_mode):
     """Compare checkpointed blocks against an uninterrupted explicit algorithm."""
-    from pystan import CheckpointRetention, EvaluationKind
     from pystan._checkpoint import read_checkpoint
+    from pystan.compatibility import CheckpointRetention, EvaluationKind
 
     model = models[0]
     data = {"N": 3, "y": [0.2, 0.4, -0.3]}
@@ -1770,8 +1771,8 @@ def test_native_checkpoint_notebook(models, tmp_path):
     """The notebook must preserve real Stan's chain state across reopen/more draws."""
     import asyncio
 
-    from pystan import CheckpointNotebookInference
     from pystan._checkpoint import read_checkpoint
+    from pystan.compatibility import CheckpointNotebookInference
 
     pytest.importorskip("ipywidgets")
     model = models[0]
@@ -1897,8 +1898,8 @@ def test_native_static_leapfrog_journal_new_process(tmp_path):
     import subprocess
     import sys
 
-    from pystan import CheckpointRetention
     from pystan._checkpoint import read_checkpoint
+    from pystan.compatibility import CheckpointRetention
 
     code = """parameters { vector[2] x; }
     model { x[1] ~ normal(0, 0.5); x[2] ~ normal(0.7*x[1], 2); }
@@ -1926,7 +1927,7 @@ def test_native_static_leapfrog_journal_new_process(tmp_path):
         assert run.fit().num_draws_sampling == 1
     script = """
 import sys
-from pystan import StanModel
+from pystan.compatibility import StanModel
 model = StanModel(model_code=sys.argv[1], build_jobs=2, services='all')
 with model.resume_run(sys.argv[2]) as run:
     assert run.state.leapfrogs_completed == 2

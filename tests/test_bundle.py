@@ -6,8 +6,9 @@ import zipfile
 
 import pytest
 
-from pystan import StanModel, _build
+from pystan import _build
 from pystan._bundle import _snapshot, read_bundle, write_bundle
+from pystan.compatibility import StanModel
 
 
 def test_portable_bundle(tmp_path):

@@ -5,7 +5,7 @@ import os
 import numpy as np
 import pytest
 
-from pystan import StanModel
+from pystan.compatibility import StanModel
 
 pytestmark = [
     pytest.mark.native,
@@ -66,8 +66,8 @@ def test_wolfe_journal_recovery(model, tmp_path):
     import subprocess
     import sys
 
-    from pystan import CheckpointRetention
     from pystan._checkpoint import canonical_json, digest, read_checkpoint
+    from pystan.compatibility import CheckpointRetention
 
     options = dict(initial=[-1.2, 1.0], algorithm="LBFGS", init_alpha=10.0, seed=7)
     with model.optimizer(**options) as ordinary:
@@ -86,7 +86,8 @@ def test_wolfe_journal_recovery(model, tmp_path):
         assert run.diagnostics_at(1) == ()
     script = """
 import os, sys
-from pystan import StanModel, _checkpoint_run
+from pystan.compatibility import StanModel
+from pystan import _checkpoint_run
 model = StanModel(model_code=sys.argv[1], build_jobs=1, services="optimize")
 with model.resume_run(sys.argv[2]) as run:
     write = _checkpoint_run._write_file

@@ -24,7 +24,7 @@ def arguments(description):
 
 
 def compile_model(name):
-    import pystan
+    import pystan.compatibility as pystan
 
     return pystan.StanModel(file=MODELS / f"{name}.stan", model_name=name, build_jobs=2)
 
@@ -53,7 +53,7 @@ def summary(fit, names, *, independent=False):
 
 def save_roundtrip(fit, directory):
     """Demonstrate lossless native archives and numerical CSV exchange."""
-    import pystan
+    import pystan.compatibility as pystan
 
     for path, options in (
         (directory / "fit.nc", {}),

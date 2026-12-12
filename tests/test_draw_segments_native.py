@@ -5,8 +5,8 @@ import os
 import numpy as np
 import pytest
 
-from pystan import CheckpointRetention
 from pystan._checkpoint import read_checkpoint
+from pystan.compatibility import CheckpointRetention
 from tests.test_nuts_substeps import model as model
 
 pytestmark = [

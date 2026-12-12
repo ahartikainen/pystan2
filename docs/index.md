@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [Compatibility contract](../API_COMPATIBILITY.md) · [Validation record](../VALIDATION.md)
 
-PyStan is a local native interface to Stan. A compiled `StanModel` is reusable
+PyStan is a local native interface to Stan. A `CompiledModel` is reusable
 across datasets and inference methods. Nothing in the normal inference path
 requires an HTTP service. ArviZ is optional, and the core output is NumPy;
 xarray adds labeled, method-specific results and portable fit storage.
@@ -33,7 +33,9 @@ The native library executes trusted model C++ in process, not in a sandbox.
 | `pandas` | DataFrame output |
 | `analysis` | xarray, pandas, h5netcdf |
 | `zarr` | Zarr v2/v3 fit archives using Zarr 3 |
-| `interop` | Current ArviZ and its base library |
+| `arviz` / `interop` | Current ArviZ and its base library |
+| `storage` | NetCDF and Zarr |
+| `all` | Core analysis, storage and interactive dependencies |
 | `legacy-analysis` | ArviZ 0.x, for a separate compatibility environment |
 | `notebook` | Rich/progress/ipywidgets |
 | `docs` | All example requirements: analysis, Zarr, ArviZ, Matplotlib |
@@ -42,6 +44,22 @@ For running the tutorials, `python -m pip install -e ".[docs]"` suffices
 in addition to the prepared native toolchain. The plotting examples work
 headlessly and save figures rather than opening a GUI. Install the optional
 notebook extra when you want the interactive dashboard.
+
+## New public API
+
+```python
+import pystan
+
+model = pystan.compile_model("parameters { real x; } model { x ~ normal(0, 1); }")
+posterior = model.bind()
+fit = posterior.sample(chains=4, warmup=500, draws=1000, seed=42)
+print(fit["x"].shape)  # (4, 1000)
+```
+
+See the [modern API contract](modern-api.md) for all inference methods,
+xarray inputs, result dimensions and storage. The existing tutorials below
+use the pre-redesign API explicitly via `pystan.compatibility`, including
+advanced capabilities that have not yet been migrated.
 
 ## Learn by example
 
@@ -68,7 +86,7 @@ quick runs use two. The examples generate figures from real inference, not
 precomputed or fabricated draws. CI runs the quick examples on Linux and
 uploads their tables and plots on successful execution.
 
-## Choosing an inference method
+## Choosing an inference method in the compatibility API
 
 | Goal | API | Output |
 | --- | --- | --- |
@@ -94,8 +112,8 @@ of the native inference examples.
 
 ## Release checklist
 
-This branch is experimental. The most useful remaining work before a stable
-release is validation rather than another public API redesign.
+This branch is experimental. The new interface is being developed incrementally.
+Validation of the underlying backend remains a release requirement.
 
 - Review the complete latest Linux/Windows CI logs, including wheel builds,
   native inference and tests skipped due to optional packages. Re-enable macOS

@@ -18,7 +18,7 @@ Generated quantities produce four vectors:
 ```python
 import arviz as az
 import numpy as np
-import pystan
+import pystan.compatibility as pystan
 from examples.regression import make_data
 
 data = make_data()

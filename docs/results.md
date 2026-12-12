@@ -134,7 +134,7 @@ The model source bundle and fit archive are different objects. Both can be
 saved without pickling arbitrary Python objects. Trust the sources you compile.
 
 ```python
-import pystan
+import pystan.compatibility as pystan
 
 model.save("model.zip")  # portable source and build metadata
 fit.to_netcdf("fit.nc")  # NetCDF4 groups, requires netcdf extra

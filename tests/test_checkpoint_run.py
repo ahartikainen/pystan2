@@ -10,8 +10,9 @@ import numpy as np
 import pytest
 from filelock import Timeout
 
-from pystan import StanMCMC, _checkpoint_run
+from pystan import _checkpoint_run
 from pystan._checkpoint import read_checkpoint
+from pystan.compatibility import StanMCMC
 from tests.test_bridge import fake_model  # noqa: F401
 
 
@@ -196,7 +197,8 @@ def test_process_crash_during_output_commit(fake_model, tmp_path):  # noqa: F811
     path = tmp_path / "run"
     code = """
 import os, sys
-from pystan import StanModel, _native, _checkpoint_run
+from pystan.compatibility import StanModel
+from pystan import _native, _checkpoint_run
 model = object.__new__(StanModel)
 model.model_code = model.model_name = 'fixture'
 model._library = _native.Library(sys.argv[1])
@@ -279,7 +281,7 @@ def test_posterior_tail_and_export(fake_model, tmp_path, monkeypatch):  # noqa: 
     "method", ["sampler", "sample", "optimizer", "vi", "pathfinder", "pathfinders"]
 )
 def test_retention_exact_continuation(fake_model, tmp_path, method):  # noqa: F811
-    from pystan import CheckpointRetention
+    from pystan.compatibility import CheckpointRetention
 
     sampler = method in {"sampler", "sample"}
     options = {"seed": 31}
@@ -322,7 +324,7 @@ def test_retention_exact_continuation(fake_model, tmp_path, method):  # noqa: F8
 
 @pytest.mark.bridge
 def test_manual_compaction_and_policy_changes(fake_model, tmp_path):  # noqa: F811
-    from pystan import CheckpointRetention
+    from pystan.compatibility import CheckpointRetention
 
     directory = tmp_path / "run"
     with fake_model.checkpoint_run(directory, seed=3, chains=2) as run:
@@ -357,8 +359,8 @@ def test_manual_compaction_and_policy_changes(fake_model, tmp_path):  # noqa: F8
 @pytest.mark.bridge
 @pytest.mark.parametrize("damage", ["missing", "marker", "latest", "policy", "draws"])
 def test_retention_corruption_detection(fake_model, tmp_path, damage):  # noqa: F811
-    from pystan import CheckpointRetention
     from pystan._checkpoint_retention import _mark_retired
+    from pystan.compatibility import CheckpointRetention
 
     directory = tmp_path / "run"
     with fake_model.checkpoint_run(
@@ -392,7 +394,7 @@ def test_retention_corruption_detection(fake_model, tmp_path, damage):  # noqa: 
 
 @pytest.mark.bridge
 def test_retention_failure_after_commit(fake_model, tmp_path, monkeypatch):  # noqa: F811
-    from pystan import CheckpointRetention
+    from pystan.compatibility import CheckpointRetention
 
     with fake_model.sampler(seed=7) as baseline:
         expected = baseline.advance(6).draws()
@@ -431,7 +433,8 @@ def test_process_crash_during_retirement(fake_model, tmp_path):  # noqa: F811
     directory = tmp_path / "run"
     code = """
 import os, sys
-from pystan import StanModel, CheckpointRetention, _native, _checkpoint_run
+from pystan.compatibility import StanModel, CheckpointRetention
+from pystan import _native, _checkpoint_run
 model = object.__new__(StanModel)
 model.model_code = model.model_name = 'fixture'
 model._library = _native.Library(sys.argv[1])
@@ -462,7 +465,7 @@ run.advance(3, block_size=1)
 
 
 def test_retention_validation():
-    from pystan import CheckpointRetention
+    from pystan.compatibility import CheckpointRetention
 
     for kwargs in [{"keep_last": 0}, {"keep_last": True}, {"keep_every": -1}, {"keep_initial": 1}]:
         with pytest.raises(ValueError):
@@ -498,7 +501,7 @@ def test_checkpoint_benchmark(fake_model, tmp_path):  # noqa: F811
 
 @pytest.mark.bridge
 def test_compaction_rejects_damaged_latest(fake_model, tmp_path):  # noqa: F811
-    from pystan import CheckpointRetention
+    from pystan.compatibility import CheckpointRetention
 
     with fake_model.checkpoint_run(tmp_path / "run", seed=42) as run:
         run.advance(4, block_size=1)

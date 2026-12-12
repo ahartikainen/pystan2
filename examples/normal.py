@@ -13,7 +13,7 @@ def run(directory, *, quick=False, storage=True):
     import matplotlib.pyplot as plt
     import pandas as pd
 
-    import pystan
+    import pystan.compatibility as pystan
 
     model = compile_model("normal")
     labels = dict(

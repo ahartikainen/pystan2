@@ -9,7 +9,8 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from pystan import OpenCLDevice, StanModel, _build, _opencl, opencl_devices
+from pystan import OpenCLDevice, _build, _opencl, opencl_devices
+from pystan.compatibility import StanModel
 
 DEVICE = OpenCLDevice(
     0, 1, "Test platform", "FP64 device", "test", "OpenCL 3.0 test", "1.0", 4, True, True, True, 3

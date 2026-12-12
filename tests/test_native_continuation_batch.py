@@ -6,9 +6,9 @@ from threading import Event, Thread
 import numpy as np
 import pytest
 
-from pystan import ContinuationCursor
 from pystan._checkpoint import read_checkpoint
 from pystan._continuation import snapshot_cursor, supports_batch
+from pystan.compatibility import ContinuationCursor
 from tests import (
     test_advi_mc_substeps,
     test_multipath_substeps,

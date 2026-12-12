@@ -36,17 +36,17 @@ A first posterior analysis (from the checkout)
 ```python
 import pystan
 
-model = pystan.StanModel(file="examples/models/normal.stan")
-fit = model.sample(
-    {"N": 3, "y": [1.0, 1.0, 1.0]},
+model = pystan.compile_model(file="examples/models/normal.stan")
+posterior = model.bind({"N": 3, "y": [1.0, 1.0, 1.0]})
+fit = posterior.sample(
     chains=4,
-    iter_warmup=500,
-    iter_sampling=1000,
+    warmup=500,
+    draws=1000,
     seed=42,
 )
 
-print(fit.variable("mu").shape)
-# (1000, 4): draw, chain
+print(fit["mu"].shape)
+# (4, 1000): chain, draw
 
 import arviz as az  # optional
 

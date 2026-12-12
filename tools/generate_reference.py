@@ -3,6 +3,18 @@
 import ast
 
 MODULES = {
+    "pystan._modern": ("compile_model", "load_model", "CompiledModel", "BoundModel", "LogDensity"),
+    "pystan._modern_results": (
+        "InferenceResult",
+        "SampleResult",
+        "OptimizeResult",
+        "VariationalResult",
+        "PathfinderResult",
+        "LaplaceResult",
+        "FixedParamResult",
+        "GeneratedQuantitiesResult",
+        "load_result",
+    ),
     "pystan.model": ("StanModel", "stan"),
     "pystan.fit": (
         "StanFit",
@@ -65,7 +77,7 @@ def generate(root):
         "",
         "Generated directly from the selected public implementation. Signatures are not imported from the compiled extension. For behavior and examples, use the technical reference; inherited result methods are indexed under `Result` and `StanFit`.",
         "",
-        "The private module names below identify implementations; import public objects from `pystan` or the explicit compatibility namespace.",
+        "The first two sections document the new root-level API. Subsequent implementation sections describe the pre-redesign compatibility and experimental APIs.",
         "",
     ]
     for module, names in MODULES.items():

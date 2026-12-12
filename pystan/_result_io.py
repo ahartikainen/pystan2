@@ -170,6 +170,7 @@ def archive_tree(fit):
     """Return a complete result tree with lossless native storage metadata."""
     import xarray as xr
 
+    from ._modern_results import InferenceResult
     from ._restarts import InferenceRuns
 
     if isinstance(fit, InferenceRuns):
@@ -186,9 +187,11 @@ def archive_tree(fit):
             tree[f"run_{i}"] = archive_tree(run)
         return tree
 
-    manifest, raw = _result_manifest(fit)
+    native = fit.native_fit if isinstance(fit, InferenceResult) else fit
+    manifest, raw = _result_manifest(native)
     payload = json.dumps(_encode(manifest), ensure_ascii=False, allow_nan=False).encode("utf-8")
     tree = fit.to_datatree()
+    fit = native
     tree[_ARCHIVE] = xr.DataTree(
         xr.Dataset(
             {

@@ -12,7 +12,7 @@ seeded RNG functions (value-only).
 
 ```python
 import numpy as np
-import pystan
+import pystan.compatibility as pystan
 
 functions = pystan.compile_functions("""
 functions {
