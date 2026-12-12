@@ -7,6 +7,7 @@ we reject failed solves and proposals that fail an explicit reverse check.
 
 import math
 import operator
+import time
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ import numpy as np
 from filelock import FileLock
 
 from ._cancel import InferenceCancelled, check_cancel
+from ._draw_timing import DrawTiming
 from ._softabs import _alpha
 
 
@@ -182,6 +184,7 @@ class _SoftAbsSystem:
     """One-chain cache for the repeated evaluations at the same position."""
 
     def __init__(self, bound, alpha):
+        self.counts = None
         self.bound = bound
         self.alpha = alpha
         self.q = None
@@ -197,6 +200,8 @@ class _SoftAbsSystem:
 
     def at(self, q):
         if self.q is None or not np.array_equal(q, self.q):
+            if self.counts is not None:
+                self.counts["hessian_requests"] += 1
             lp, grad, metric = self._call(self.bound.softabs_metric, q, alpha=self.alpha)
             if not np.isfinite(lp):
                 raise IntegrationError("nonfinite", "Nonfinite log density")
@@ -221,7 +226,11 @@ class _SoftAbsSystem:
         energy = -lp + 0.5 * (metric.logdet + p @ v)
         if not np.isfinite(energy):
             raise IntegrationError("nonfinite", "Nonfinite Hamiltonian")
-        dq = self._call(self.bound._softabs_force, q, grad, metric, v)
+        if self.counts is not None:
+            self.counts["force_requests"] += 1
+            dq = self._call(self.bound._softabs_force, q, grad, metric, v, counts=self.counts)
+        else:
+            dq = self._call(self.bound._softabs_force, q, grad, metric, v)
         return energy, dq, v
 
 
@@ -339,12 +348,14 @@ def _transition(
     return q, stats
 
 
-def _constrain(bound, draws, cancel_token):
+def _constrain(bound, draws, cancel_token, include_transformed=False):
     result = {}
     for c, chain in enumerate(draws):
         for i, q in enumerate(chain):
             check_cancel(cancel_token)
-            values = bound.constrain_params(q, seed=1, include_generated=False)
+            values = bound.constrain_params(
+                q, seed=1, include_generated=False, include_transformed=include_transformed
+            )
             for name, value in values.items():
                 value = np.asarray(value)
                 if name not in result:
@@ -375,6 +386,8 @@ class RMHMCResult:
     planned_transitions: int = 0
     initial_step_sizes: np.ndarray | None = None
     step_search_evaluations: np.ndarray | None = None
+    draw_timing: DrawTiming | None = None
+    evaluation_counts: dict | None = None
 
     @property
     def completed(self):
@@ -529,6 +542,8 @@ def sample_rmhmc(
     max_energy_error=1000.0,
     save_warmup=False,
     constrain=True,
+    include_transformed=False,
+    draw_timing=False,
     cancel_token=None,
     parallel_chains=1,
     step_search_iterations=32,
@@ -551,6 +566,10 @@ def sample_rmhmc(
     :func:`resume_rmhmc` to restore settings, RNG state and the complete prefix.
     Failed or non-reversible trajectories leave the position unchanged and are
     recorded as divergences. Finite-tolerance implicit solves remain experimental.
+    ``draw_timing=True`` records per-draw completion including constrained
+    posterior output (if requested). Timing is not available for checkpoint runs.
+    ``include_transformed=True`` includes deterministic transformed parameters.
+    Generated quantities are not evaluated.
     """
     check_cancel(cancel_token)
     bound._require_third()
@@ -583,6 +602,8 @@ def sample_rmhmc(
     checkpoint_every = _integer(checkpoint_every, "checkpoint_every", 1)
     if max_transitions is not None:
         max_transitions = _integer(max_transitions, "max_transitions", 0)
+    if draw_timing and checkpoint_path is not None:
+        raise ValueError("draw_timing is not supported with RMHMC checkpoints")
     if checkpoint_path is None and (resume or max_transitions is not None):
         raise ValueError("resume and max_transitions require checkpoint_path")
     target_accept = float(target_accept)
@@ -646,6 +667,8 @@ def sample_rmhmc(
             max_transitions,
             resume,
             constrain,
+            include_transformed,
+            draw_timing,
         )
 
 
@@ -661,6 +684,8 @@ def _run_chains(
     max_transitions,
     resume,
     constrain,
+    include_transformed,
+    draw_timing,
 ):
     from . import _rmhmc_checkpoint as checkpoint
     from ._sampler_collection import _TaskPool
@@ -678,6 +703,18 @@ def _run_chains(
     if path is not None and path.exists() and not resume:
         raise FileExistsError(path)
     states = []
+    first_transition = np.empty(chains) if draw_timing else None
+    sampling_start = np.empty(chains) if draw_timing else None
+    draw_completed = np.empty((chains, ns)) if draw_timing else None
+    timed_outputs = [{} for _ in range(chains)] if draw_timing and constrain else None
+    evaluation_counts = (
+        {
+            k: np.zeros((chains, ns), dtype=np.int64)
+            for k in ("hessian_requests", "force_requests", "third_product_requests")
+        }
+        if draw_timing
+        else None
+    )
     completed = 0
     saved = False
 
@@ -855,6 +892,15 @@ def _run_chains(
                     state, system = states[c], systems[c]
                     for i in range(begin, end):
                         check_cancel(token)
+                        if draw_timing:
+                            if i == 0:
+                                first_transition[c] = time.perf_counter()
+                            if i == nw:
+                                sampling_start[c] = (
+                                    first_transition[c] if nw == 0 else time.perf_counter()
+                                )
+                        if draw_timing and i >= nw:
+                            system.counts = dict.fromkeys(evaluation_counts, 0)
                         steps = lo if lo == hi else int(state.rng.integers(lo, hi + 1))
                         state.q, diagnostic = _transition(
                             system, state.q, state.rng, state.step, steps, options, *reverse
@@ -872,6 +918,27 @@ def _run_chains(
                             draws[c, i - nw] = state.q
                             for name, value in diagnostic.items():
                                 stats[name][c, i - nw] = value
+                            if timed_outputs is not None:
+                                # Include the deterministic output work before publication.
+                                output = timed_outputs[c]
+                                values = system.bound.constrain_params(
+                                    state.q,
+                                    seed=1,
+                                    include_generated=False,
+                                    include_transformed=include_transformed,
+                                )
+                                for name, value in values.items():
+                                    value = np.asarray(value)
+                                    if name not in output:
+                                        output[name] = np.empty(
+                                            (ns, *value.shape), dtype=value.dtype
+                                        )
+                                    output[name][i - nw] = value
+                            if draw_timing:
+                                for name, value in system.counts.items():
+                                    evaluation_counts[name][c, i - nw] = value
+                                system.counts = None
+                                draw_completed[c, i - nw] = time.perf_counter()
 
             tasks.map(advance, groups)
             # The worker join barrier is the only commit point. Failure or
@@ -894,13 +961,20 @@ def _run_chains(
     draws, warmup = prefix(draws, ns_done), prefix(warmup, nw_done)
     stats = {k: prefix(a, ns_done) for k, a in stats.items()}
     wstats = {k: prefix(a, nw_done) for k, a in wstats.items()}
+    posterior = (
+        {name: np.stack([chain[name] for chain in timed_outputs]) for name in timed_outputs[0]}
+        if timed_outputs is not None
+        else _constrain(bound, draws, token, include_transformed)
+        if constrain
+        else {}
+    )
     return RMHMCResult(
         draws,
         stats,
         warmup,
         wstats,
-        _constrain(bound, draws, token) if constrain else {},
-        _constrain(bound, warmup, token) if constrain else {},
+        posterior,
+        _constrain(bound, warmup, token, include_transformed) if constrain else {},
         np.array([s.step for s in states]),
         bound.unconstrained_param_names,
         config["seed"],
@@ -932,6 +1006,8 @@ def _run_chains(
         nw + ns,
         np.array([s.starting_step for s in states]),
         np.array([s.search_evaluations for s in states], dtype=np.int64),
+        DrawTiming(first_transition, sampling_start, draw_completed) if draw_timing else None,
+        evaluation_counts,
     )
 
 
@@ -944,6 +1020,7 @@ def resume_rmhmc(
     checkpoint_every=25,
     max_transitions=None,
     constrain=True,
+    include_transformed=False,
     cancel_token=None,
 ):
     """Resume a trusted checkpoint, optionally extending its sampling schedule.
@@ -972,5 +1049,6 @@ def resume_rmhmc(
         checkpoint_every=checkpoint_every,
         max_transitions=max_transitions,
         constrain=constrain,
+        include_transformed=include_transformed,
         cancel_token=cancel_token,
     )

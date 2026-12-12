@@ -356,6 +356,11 @@ class StanFit(Result):
         return getattr(self, "_initialization_info", None)
 
     @property
+    def draw_timing(self):
+        """Per-chain posterior completion timestamps, or None unless requested."""
+        return getattr(self, "_draw_timing", None)
+
+    @property
     def sampling_profile(self):
         """Native per-chain timing report, or None unless profiling was enabled."""
         return getattr(self, "_sampling_profile", None)

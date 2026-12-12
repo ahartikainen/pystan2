@@ -87,6 +87,7 @@ nav:
   - Development:
       - Validation: VALIDATION.md
       - Performance benchmarks: benchmarks/paired-windows-2026-12-08.md
+      - PosteriorDB NUTS vs RMHMC: docs/posteriordb-benchmark.md
       - Building documentation: docs/building.md
       - Build information: docs/build-info.md
       - Release and migration: docs/releasing.md

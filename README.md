@@ -67,6 +67,7 @@ print(az.summary(fit.to_arviz()))
 - [Build and publish the documentation from a branch](docs/building.md)
 - [Runnable Jupyter notebooks](docs/notebooks.md)
 - [Release validation and migration](docs/releasing.md)
+- [PosteriorDB: paired NUTS versus SoftAbs RMHMC benchmarks](docs/posteriordb-benchmark.md)
 
 Runnable examples (from the checkout root; compile the models locally):
 

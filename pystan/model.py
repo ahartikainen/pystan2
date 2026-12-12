@@ -582,6 +582,7 @@ class StanModel:
         cancel_token=None,
         refresh=1,
         profile=False,
+        draw_timing=False,
         coords=None,
         dims=None,
     ):
@@ -590,7 +591,8 @@ class StanModel:
         With ``profile=True``, expose per-chain native phase timings and
         overall wall time in ``fit.sampling_profile``. Timings overlap
         (storage is part of service time), and parallel chain times are not
-        additive wall time.
+        additive wall time. ``draw_timing=True`` records native completion
+        timestamps for every retained posterior draw, without Python polling.
         """
         check_cancel(cancel_token)
         started_at = time.perf_counter() if profile else None
@@ -783,7 +785,10 @@ class StanModel:
             progress, ids, warmup + samples, method="fixed_param" if fixed_param else "sample"
         )
         observe = reporter.enabled or on_draws is not None
-        counters = [native.Progress() if observe else None for _ in ids]
+        counters = [native.Progress() if observe or draw_timing else None for _ in ids]
+        if draw_timing:
+            for counter in counters:
+                counter.enable_draw_timing(warmup, saved_warmup, saved_samples)
         settings = {
             **control_options,
             "seed": seed,
@@ -1026,6 +1031,11 @@ class StanModel:
                 model_fingerprint,
                 data_fingerprint,
             )
+        if draw_timing:
+            from ._draw_timing import DrawTiming
+
+            first, sampling, times = zip(*(c.draw_timing() for c in counters), strict=True)
+            fit._draw_timing = DrawTiming(first, sampling, times)
         if profile:
             fit._sampling_profile = {
                 "wall_seconds": time.perf_counter() - started_at,

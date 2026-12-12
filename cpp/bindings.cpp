@@ -127,8 +127,37 @@ struct History {
 struct Progress {
   std::atomic<size_t> started{0}, saved{0};
   History history, trace;
+  // One writer per chain. Allocate before execution and read after joining.
+  size_t warmup_iterations = 0, warmup_rows = 0;
+  double first_iteration = 0.0, sampling_start = 0.0;
+  std::vector<double> draw_completed;
+  static double now() noexcept {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+  void enable_draw_timing(size_t warmup, size_t saved_warmup, size_t samples) {
+    if (!samples || started.load() || saved.load() || !draw_completed.empty() ||
+        saved_warmup > std::numeric_limits<size_t>::max() - samples)
+      throw py::value_error("Invalid draw timing setup");
+    warmup_iterations = warmup;
+    warmup_rows = saved_warmup;
+    draw_completed.resize(samples, -1.0);
+  }
+  py::tuple draw_timing() const {
+    if (draw_completed.empty() || saved.load(std::memory_order_acquire) != warmup_rows + draw_completed.size())
+      throw py::value_error("Draw timing requires a complete native chain");
+    py::array_t<double> times(draw_completed.size());
+    std::copy(draw_completed.begin(), draw_completed.end(), times.mutable_data());
+    return py::make_tuple(first_iteration, sampling_start, times);
+  }
   static void publish(void* p, int kind, size_t value) noexcept {
     auto& self = *static_cast<Progress*>(p);
+    if (!self.draw_completed.empty()) {
+      if (kind == 0 && value == 1) self.first_iteration = now();
+      if (kind == 0 && value > self.warmup_iterations && value - self.warmup_iterations == 1)
+        self.sampling_start = self.warmup_iterations ? now() : self.first_iteration;
+      if (kind == 1 && value > self.warmup_rows && value - self.warmup_rows <= self.draw_completed.size())
+        self.draw_completed[value - self.warmup_rows - 1] = now();
+    }
     (kind == 0 ? self.started : self.saved).store(value, std::memory_order_release);
   }
   py::tuple snapshot() const {
@@ -1197,6 +1226,8 @@ PYBIND11_MODULE(_native, m) {
       .def("grant", &Cancel::grant).def("release_all", &Cancel::release_all)
       .def_property_readonly("interrupted", [](const Cancel& c){ return c.observed.load(); });
   py::class_<Progress>(m, "Progress").def(py::init<>()).def("snapshot", &Progress::snapshot)
+      .def("enable_draw_timing", &Progress::enable_draw_timing)
+      .def("draw_timing", &Progress::draw_timing)
       .def("history_since", &Progress::history_since, py::arg("start"),
            py::arg("limit") = std::numeric_limits<size_t>::max())
       .def("trace_since", &Progress::trace_since, py::arg("start"),

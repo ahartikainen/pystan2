@@ -366,7 +366,9 @@ class BoundModel:
         )
         return float(energy), force_gradient, velocity
 
-    def _softabs_force(self, theta, grad, metric, velocity, *, propto=True, jacobian=True):
+    def _softabs_force(
+        self, theta, grad, metric, velocity, *, propto=True, jacobian=True, counts=None
+    ):
         # Shared with the integrator: repeated momentum iterates at the same
         # position can reuse the Hessian/eigendecomposition.
         # Factor the symmetric spectral contraction weight to reduce D^2
@@ -380,6 +382,8 @@ class BoundModel:
         weights, basis = np.linalg.eigh(weight)
         keep = weights != 0
         directions = (metric.eigenvectors @ basis[:, keep]).T
+        if counts is not None:
+            counts["third_product_requests"] += len(directions)
         _, _, products = self.third_product_batch(
             theta, directions, propto=propto, jacobian=jacobian
         )
@@ -455,10 +459,30 @@ class BoundModel:
     def unconstrain_array(self, params):
         return self._native.unconstrain_array(params)
 
-    def constrain_params(self, theta, *, include_generated=False, seed=None):
+    def constrain_params(
+        self, theta, *, include_generated=False, include_transformed=None, seed=None
+    ):
+        """Constrain coordinates; transformed outputs can be requested without RNG GQ."""
         from .model import _seed
 
-        layout = self._layout if include_generated else self._parameters
-        values = self._native.constrain(theta, _seed(seed), 1, include_generated, include_generated)
+        transformed = (
+            include_generated if include_transformed is None else bool(include_transformed)
+        )
+        if transformed and include_generated:
+            layout = self._layout
+        elif not (transformed or include_generated):
+            layout = self._parameters
+        else:
+            cache = "_layout_transformed" if transformed else "_layout_generated"
+            layout = getattr(self, cache, None)
+            if layout is None:
+                layout, _ = _Layout.from_metadata(
+                    self._native.metadata,
+                    (),
+                    save_transformed=transformed,
+                    save_generated=include_generated,
+                )
+                setattr(self, cache, layout)
+        values = self._native.constrain(theta, _seed(seed), 1, transformed, include_generated)
         raw = np.asarray(values).reshape(1, 1, -1)
         return {name: layout.variable(name, raw)[0, 0] for name in layout.variables}
