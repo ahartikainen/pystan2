@@ -206,3 +206,32 @@
     gap: .7rem;
   }
 }
+
+/* Explicit night palette: lower luminance than the ordinary slate theme. */
+[data-md-color-scheme="slate"][data-md-color-primary="black"] {
+  --md-default-bg-color: #0c111b;
+  --md-default-fg-color: #e4e9f1;
+  --md-default-fg-color--light: #b6c0d0;
+  --md-default-fg-color--lighter: #8793a7;
+  --md-default-fg-color--lightest: #303b4b;
+  --md-primary-fg-color: #101725;
+  --md-code-bg-color: #141d2a;
+  --md-code-fg-color: #dce5f2;
+  --md-typeset-a-color: #80dbc9;
+  --ps-panel: #151e2c;
+  --ps-border: #34445a;
+  --ps-muted: #a7b5ca;
+}
+
+/* Stan-inspired red-and-white palette; not an official Stan website theme. */
+[data-md-color-scheme="default"][data-md-color-primary="red"] {
+  --md-primary-fg-color: #a31d24;
+  --md-primary-fg-color--light: #bb333a;
+  --md-primary-fg-color--dark: #79181e;
+  --md-accent-fg-color: #a31d24;
+  --md-typeset-a-color: #a31d24;
+  --ps-panel: #faf3f2;
+  --ps-border: #e7d5d4;
+  --ps-accent: #a31d24;
+  --ps-muted: #69585a;
+}

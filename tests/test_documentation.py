@@ -26,7 +26,9 @@ def test_documentation_links_and_python_syntax():
         for link in re.findall(r"\]\(([^)]+)\)", text):
             target = link.split("#", 1)[0]
             if target and "://" not in target:
-                assert (path.parent / target).exists(), (path, target)
+                assert (path.parent / target).exists() or (
+                    path.parent / target
+                ).resolve() == ROOT / "docs/api-index.md", (path, target)
         for snippet in re.findall(r"^```python\n(.*?)^```", text, flags=re.M | re.S):
             compile(snippet, str(path), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
 
@@ -250,3 +252,50 @@ def test_stage_actual_example_outputs(monkeypatch, tmp_path):
         assert f"../example-output/{name}/summary.csv" in page
         assert (destination / "example-output" / name / "summary.csv").is_file()
     assert not list(destination.rglob("*.nc"))
+
+
+def test_release_guides_and_themes():
+    from tools.generate_reference import generate
+
+    text = generate(ROOT)
+    import pystan
+
+    for name in pystan.__all__:
+        assert f"`{name}`" in text
+    for name in ("Measurement", "DrawTiming", "sampling_profile", "draw_timing", "__call__"):
+        assert f"`{name}`" in text
+    config = (ROOT / "mkdocs.yml").read_text(encoding="utf-8")
+    for page in (
+        "quickstart",
+        "inputs",
+        "inference",
+        "analysis",
+        "execution",
+        "numerical",
+        "extensions",
+        "external-samplers",
+        "timing",
+        "interoperability",
+        "compatibility-guide",
+        "posteriordb",
+    ):
+        assert f"docs/{page}.md" in config
+    for theme in ("light mode", "dark mode", "night mode", "Stan theme", "system preference"):
+        assert theme in config
+    workflow = (ROOT / ".github/workflows/docs.yml").read_text(encoding="utf-8")
+    assert "inputs.publish" in workflow
+    assert "mkdocs build --strict" in workflow
+
+
+def test_external_sampler_example():
+    from examples.external_sampler import random_walk
+
+    def density(q):
+        return -0.5 * np.dot(q, q)
+
+    samples, accepted = random_walk(density, [0.0], draws=8000, warmup=1000, seed=17)
+    assert samples.shape == (8000, 1)
+    assert accepted.shape == (8000,)
+    np.testing.assert_array_equal(samples[1:][~accepted[1:]], samples[:-1][~accepted[1:]])
+    assert abs(samples.mean()) < 0.15
+    assert 0.8 < samples.std() < 1.2

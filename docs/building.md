@@ -5,7 +5,7 @@ Markdown to a searchable static HTML website using Material for MkDocs; this doe
 install PyStan or require a C++ compiler. The native CI workflow separately runs
 real inference tutorials and uploads their generated plots and tables.
 
-## Publish manually from any branch
+## Build, inspect, then publish manually
 
 In **Settings → Pages**, select **GitHub Actions** as the publishing source.
 No custom secrets or repository variables are needed. GitHub provides the
@@ -15,7 +15,7 @@ Only publish documentation you intend to make accessible through Pages.
 
 Open **Actions → Documentation → Run workflow**, select the source branch
 (for example `update/restucture2`), and optionally enable the executed tutorial
-outputs. The selected commit is checked out for both the examples and HTML
+outputs. Leave `publish` unchecked for the first build. Download the HTML artifact and inspect the site; after CI and documentation checks pass, dispatch again on the same commit with `publish` checked. The selected commit is checked out for both the examples and HTML
 build. A successful deployment replaces the currently published site.
 Ordinary pushes, pull requests and tags do not trigger this workflow.
 A manual run on a tag builds an artifact but does not deploy Pages.
@@ -29,7 +29,9 @@ the default branch or merge the modernization into it.
 The equivalent command, after manual dispatch is enabled, is:
 
 ```sh
-gh workflow run docs.yml --repo ahartikainen/pystan2 --ref update/restucture2
+gh workflow run docs.yml --repo ahartikainen/pystan2 --ref update/restucture2 -f publish=false
+# After inspection and successful tests:
+gh workflow run docs.yml --repo ahartikainen/pystan2 --ref update/restucture2 -f publish=true
 ```
 
 Each build uploads a `documentation-site` HTML artifact. Re-running an older
@@ -75,8 +77,7 @@ separate. Do not edit files under `build/docs-source/`.
 - Edit `docs/assets/brand/pystan-mark.svg` for the site mark and favicon.
 - Edit `mkdocs.yml` for navigation, search and theme settings.
 
-The theme uses system fonts, local assets, and the browser's light/dark preference
-by default. No external font or script service is required. Publishing is manual, using the Actions branch selector.
+The header palette switch cycles through System, Light, Dark, Night and a Stan-inspired red/white theme. The theme uses system fonts, local assets, and the browser's light/dark preference by default. No external font or script service is required. Publishing is manual, using the Actions branch selector.
 
 Material for MkDocs is pinned as a documentation-only dependency. Its upstream
 maintenance is scheduled to end in May 2027; evaluate its successor separately

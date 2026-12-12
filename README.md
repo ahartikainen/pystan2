@@ -56,6 +56,8 @@ print(az.summary(fit.to_arviz()))
 
 ## Documentation
 
+[Start here](docs/quickstart.md) · [Inference](docs/inference.md) · [Results and ArviZ](docs/analysis.md) · [Execution and checkpoints](docs/execution.md) · [Timing](docs/timing.md) · [Interoperability](docs/interoperability.md) · [PosteriorDB](docs/posteriordb.md)
+
 - [User guide and installation](docs/index.md)
 - [Normal mean: sampling, optimization, ADVI, Pathfinder, Laplace, histories and prior simulation](docs/normal.md)
 - [Eight Schools: hierarchical modeling, labeled results and diagnostics](docs/eight-schools.md)
@@ -92,7 +94,7 @@ The examples do not download data or require a hosted inference service.
   old `import pystan` statements to
   `import pystan.compatibility as pystan` to preserve their behavior.
 - Results are method-specific, NumPy-first, and xarray-compatible. MCMC
-  arrays are chain-first; independent approximations use one `draw` axis.
+  arrays are chain-first; independent approximations use one `sample` axis.
 - `to_datatree()` requires xarray but not ArviZ; `to_arviz()` adapts to
   ArviZ 1.x DataTree or ArviZ 0.x InferenceData without changing native draws.
 - Native fit archives preserve numerical output, labels, diagnostics and

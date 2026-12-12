@@ -23,6 +23,7 @@ import numpy as np
 
 from . import _build
 from ._cancel import bind_cancel, check_cancel
+from ._timing import _finish_service, _service_timer
 from ._tuning import METRICS as _METRICS
 from ._tuning import SamplingTuning, metric_array, step_array
 from .fit import (
@@ -1341,6 +1342,7 @@ class StanModel:
         trace_path=None,
         on_trace=None,
     ):
+        timer = _service_timer("single_service")
         if on_trace is not None and (not callable(on_trace) or "trace_limit" not in options):
             raise TypeError("on_trace requires a callable and a supported detailed trace")
         if on_draws is not None and (not callable(on_draws) or algorithm <= 4):
@@ -1363,7 +1365,12 @@ class StanModel:
             8: "pathfinder",
             10: "pathfinder_multi",
         }[algorithm]
+        if timer is not None:
+            timer.operation = service
+            timer.mark("input_and_initialization_seconds")
         library = self._service_library(service)
+        if timer is not None:
+            timer.mark("service_build_and_load_seconds")
         check_cancel(cancel_token)
         metadata = library.describe(encoded, seed)
         check_cancel(cancel_token)
@@ -1441,6 +1448,8 @@ class StanModel:
                     (settings["trace_limit"], len(trace_cols)), trace_path
                 )
                 settings["trace_buffer"] = trace_buffer
+        if timer is not None:
+            timer.mark("describe_and_allocate_seconds")
         reporter = ProgressReporter(progress, [1], None, method=service)
         counter = (
             native.Progress()
@@ -1522,6 +1531,8 @@ class StanModel:
                 )
                 emitted_draws = stop
 
+        if timer is not None:
+            timer.mark("callback_setup_seconds")
         try:
             with bind_cancel(cancel_token, cancel), ThreadPoolExecutor(max_workers=1) as pool:
                 future = pool.submit(
@@ -1559,6 +1570,8 @@ class StanModel:
                         publish_trace()
                         publish_draws()
                     native_result = future.result()
+                    if timer is not None:
+                        timer.mark("execution_and_publication_seconds")
                     messages = native_result[0]
                     history = native_result[2]["history"] if save_history else None
                     if history_buffer is not None:
@@ -1599,6 +1612,9 @@ class StanModel:
                     raise
         finally:
             reporter.close()
+        if timer is not None:
+            timer.mark("finalize_buffers_seconds")
+            _finish_service(timer)
         return (
             output,
             layout,
@@ -2232,6 +2248,7 @@ class StanModel:
 
     def generate_quantities(self, data=None, *, previous_fit, seed=None):
         """Evaluate transformed parameters and generated quantities on existing draws."""
+        timer = _service_timer("generated_quantities")
         if not isinstance(previous_fit, (StanFit, StanOptimization)):
             from ._csv import load_csv
 
@@ -2242,7 +2259,11 @@ class StanModel:
             )
         input_data = _json_mapping(previous_fit.data if data is None else data)
         seed = _seed(seed)
+        if timer is not None:
+            timer.mark("input_seconds")
         bound = self.bind(input_data, seed=seed)
+        if timer is not None:
+            timer.mark("native_context_seconds")
         source = previous_fit.draws() if isinstance(previous_fit, StanFit) else previous_fit._output
         missing = set(bound.constrained_param_names) - previous_fit._layout.lookup.keys()
         if missing:
@@ -2255,7 +2276,11 @@ class StanModel:
         seeds = (
             np.random.default_rng(seed).integers(1, 2**32, size=(chains, rows)).astype(np.uint32)
         )
+        if timer is not None:
+            timer.mark("prepare_points_and_seeds_seconds")
         output = bound._native.generated_batch(points, seeds)
+        if timer is not None:
+            timer.mark("native_batch_seconds")
         fit = StanGeneratedQuantities(
             output,
             bound._layout,
@@ -2268,12 +2293,16 @@ class StanModel:
         )._attach_library(self._library)
         fit._source_method = getattr(previous_fit, "_source_method", previous_fit.method)
         fit._inference_settings = {"thin": previous_fit.metadata["settings"].get("thin", 1)}
-        return self._record_result_provenance(
+        result = self._record_result_provenance(
             fit.set_labels(
                 coords=getattr(previous_fit, "_coords", None),
                 dims=getattr(previous_fit, "_dims", None),
             )
         )
+        if timer is not None:
+            timer.mark("finalize_result_seconds")
+            _finish_service(timer)
+        return result
 
     def __getstate__(self):
         if getattr(self, "_external_names", ()):

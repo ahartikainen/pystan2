@@ -17,6 +17,7 @@ from ._modern_functions import (
 from ._modern_results import load_result
 from ._opencl import OpenCLDevice, opencl_devices
 from ._progress import ProgressEvent
+from ._timing import Measurement, measure
 from .results import (
     FixedParamResult,
     GeneratedQuantitiesResult,
@@ -29,6 +30,8 @@ from .results import (
 )
 
 __all__ = [
+    "measure",
+    "Measurement",
     "compile_model",
     "load_model",
     "CompiledModel",

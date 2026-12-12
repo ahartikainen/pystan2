@@ -337,6 +337,36 @@ def test_native_modern_facade(tmp_path):
             seed=42,
         )
         np.testing.assert_array_equal(fit["mu"], old.variable("mu").T)
+        detailed = posterior.sample(
+            chains=2,
+            parallel_chains=1,
+            warmup=10,
+            draws=6,
+            thin=2,
+            seed=42,
+            timing="detailed",
+        )
+        off = posterior.sample(
+            chains=2,
+            parallel_chains=1,
+            warmup=10,
+            draws=6,
+            thin=2,
+            seed=42,
+            timing="off",
+        )
+        for name in fit:
+            np.testing.assert_array_equal(fit[name], detailed[name])
+            np.testing.assert_array_equal(fit[name], off[name])
+        assert detailed.draw_timing.completed.shape == (2, 6)
+        assert detailed.sampling_profile["wall_seconds"] >= 0
+        assert detailed.timing["wall_seconds"] >= 0
+        assert fit.draw_timing is None and fit.sampling_profile is None
+        assert off.timing is None
+        detailed.save(tmp_path / "timed.zip")
+        timed_reload = pystan.load_result(tmp_path / "timed.zip")
+        assert timed_reload.timing == detailed.timing
+        assert timed_reload.draw_timing is None
         assert fit["empty"].shape == (2, 6, 0)
         with posterior.sample(
             chains=2,

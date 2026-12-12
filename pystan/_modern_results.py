@@ -37,6 +37,11 @@ class InferenceResult(Mapping):
         return self._fit.metadata
 
     @property
+    def timing(self):
+        """Elapsed inference call; None for untimed or older/imported results."""
+        return self.metadata.get("timing")
+
+    @property
     def method(self):
         return self._fit.method
 
@@ -214,6 +219,18 @@ class InferenceResult(Mapping):
 
 class _DrawResult(InferenceResult):
     """Shared draw access for MCMC and approximate inference."""
+
+    @property
+    def sampling_profile(self):
+        """Opt-in per-chain native phase timings (may overlap)."""
+        from copy import deepcopy
+
+        return deepcopy(self._fit.sampling_profile)
+
+    @property
+    def draw_timing(self):
+        """Opt-in native completion times; live results only."""
+        return self._fit.draw_timing
 
     @property
     def _independent(self):

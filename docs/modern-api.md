@@ -411,3 +411,7 @@ retain their explicit compatibility imports and documented semantics; the
 examples on this page demonstrate the modern interface. No native algorithm,
 checkpoint format or archive format is deprecated by the facade. Further
 internal package reorganization is separate from the public API contract.
+
+## Timing
+
+Compilation, binding, ordinary inference and durable runs support `timing="off"`, `"basic"` (default), and `"detailed"`. Inspect `.timing`; use `pystan.measure()` for numerical evaluation, storage and whole-call timing. Detailed ordinary sampling enables native profiling and draw timing unless explicitly disabled. See the [timing guide](timing.md) for exact scopes, limitations and examples.

@@ -10,6 +10,7 @@ from ._modern_data import _kind, named_data, pandas_array
 from ._modern_execution import InferenceRun, checkpoint_run, resume_run, start_service
 from ._modern_functions import LogDensity
 from ._modern_results import InferenceResult, OptimizeResult, _wrap_result
+from ._timing import _attach_timing, _service_scope, _Timer
 from .model import StanModel as _StanModel
 from .model import _int, _json_mapping
 
@@ -129,6 +130,7 @@ class CompiledModel:
         if not isinstance(native_model, _StanModel):
             raise TypeError("Use compile_model() or load_model()")
         self._model = native_model
+        self._timing = None
 
     @property
     def name(self):
@@ -147,46 +149,85 @@ class CompiledModel:
         return deepcopy(self._model.build_info)
 
     @property
+    def timing(self):
+        """Elapsed compile or load call, separate from compiler task timings."""
+        return deepcopy(self._timing)
+
+    @property
     def native_model(self):
         """Explicit access to the compatibility implementation."""
         return self._model
 
-    def bind(self, data=None, *, dims=None, coords=None, seed=None, batch_workers=1, compute=False):
+    def bind(
+        self,
+        data=None,
+        *,
+        dims=None,
+        coords=None,
+        seed=None,
+        batch_workers=1,
+        compute=False,
+        timing="basic",
+    ):
         """Bind a snapshot of data and optional dimension labels to the model."""
+        timer = _Timer("bind", timing)
         values, axes, labels, shapes = _binding_data(data, dims, coords, compute=compute)
+        timer.mark("data_snapshot_seconds")
         native = self._model.bind(values, seed=seed, batch_workers=batch_workers)
+        timer.mark("native_context_seconds")
         try:
             shapes.update({name: var.dims for name, var in native._layout.variables.items()})
             _validate_labels(axes, labels, shapes)
         except BaseException:
             native.close()
             raise
-        return BoundModel(self, native, values, axes, labels)
+        result = BoundModel(self, native, values, axes, labels)
+        timer.mark("labels_and_wrapper_seconds")
+        result._timing = timer.report()
+        return result
 
     def save(self, path):
         """Save a portable frozen-source model bundle."""
         return self._model.save(path)
 
-    def expose_functions(self):
+    def expose_functions(self, *, timing="basic"):
         """Return the model's frozen standalone Stan functions."""
         from ._modern_functions import CompiledFunctions
 
-        return CompiledFunctions(self._model.expose_functions())
+        timer = _Timer("expose_functions", timing)
+        native = self._model.expose_functions()
+        timer.mark("build_and_load_seconds")
+        result = CompiledFunctions(native)
+        timer.mark("wrapper_seconds")
+        result._timing = timer.report()
+        return result
 
     def __repr__(self):
         return f"<CompiledModel {self.name!r}>"
 
 
-def compile_model(code=None, *, file=None, name="anon_model", **build_options):
+def compile_model(code=None, *, file=None, name="anon_model", timing="basic", **build_options):
     """Compile exactly one Stan source string or source file."""
     if (code is None) == (file is None):
         raise TypeError("Specify exactly one of code or file")
-    return CompiledModel(_StanModel(file=file, model_code=code, model_name=name, **build_options))
+    timer = _Timer("compile_model", timing)
+    native = _StanModel(file=file, model_code=code, model_name=name, **build_options)
+    timer.mark("build_and_load_seconds")
+    result = CompiledModel(native)
+    timer.mark("wrapper_seconds")
+    result._timing = timer.report()
+    return result
 
 
-def load_model(path, **build_options):
+def load_model(path, *, timing="basic", **build_options):
     """Load a trusted portable source bundle, using the existing native cache."""
-    return CompiledModel(_StanModel.load(path, **build_options))
+    timer = _Timer("load_model", timing)
+    native = _StanModel.load(path, **build_options)
+    timer.mark("bundle_and_build_seconds")
+    result = CompiledModel(native)
+    timer.mark("wrapper_seconds")
+    result._timing = timer.report()
+    return result
 
 
 class BoundModel:
@@ -203,6 +244,7 @@ class BoundModel:
         self._dims = dims
         self._coords = coords
         self.log_density = LogDensity(native)
+        self._timing = None
 
     @property
     def model(self):
@@ -219,6 +261,11 @@ class BoundModel:
     @property
     def coords(self):
         return deepcopy(self._coords)
+
+    @property
+    def timing(self):
+        """Elapsed data binding, including explicit lazy input materialization."""
+        return deepcopy(self._timing)
 
     @property
     def num_unconstrained_parameters(self):
@@ -247,25 +294,36 @@ class BoundModel:
             theta, include_transformed=transformed, include_generated=generated, seed=seed
         )
 
-    def _infer(self, method, options, *, background=False):
+    def _infer(self, method, options, *, background=False, timing="basic"):
         # Legacy argument spellings are not aliases here. Backend-specific
         # advanced options still pass through unchanged, except for duplicate
         # binding labels or positional data overrides.
         if type(background) is not bool:
             raise TypeError("background must be a bool")
+        timer = _Timer(method.removesuffix("_sample"), timing)
         data, dims, coords = self.data, self.dims, self.coords
+        timer.mark("input_snapshot_seconds")
+        if timing == "detailed" and method == "sample":
+            options.setdefault("profile", True)
+            options.setdefault("draw_timing", True)
 
         def call(opts):
-            return _wrap_result(
-                getattr(self._model.native_model, method)(data, dims=dims, coords=coords, **opts)
-            )
+            timer.mark("dispatch_seconds")
+            with _service_scope(timer):
+                native = getattr(self._model.native_model, method)(
+                    data, dims=dims, coords=coords, **opts
+                )
+            timer.mark("service_seconds")
+            result = _wrap_result(native)
+            timer.mark("result_wrapper_seconds")
+            return _attach_timing(result, timer)
 
         if background:
             # Snapshot mutable inputs (including initial values and controls),
             # but keep callback identities, cancellation tokens and live modes.
             shared = {"progress", "cancel_token", "on_draws", "on_history", "on_trace", "mode"}
             options = {k: v if k in shared else deepcopy(v) for k, v in options.items()}
-            return start_service(method, call, options)
+            return start_service(method, call, options, timing=timing)
         return call(options)
 
     def sample(
@@ -282,6 +340,7 @@ class BoundModel:
         threads=1,
         progress=False,
         background=False,
+        timing="basic",
         save_history=False,
         **options,
     ):
@@ -316,6 +375,7 @@ class BoundModel:
                 **options,
             ),
             background=background,
+            timing=timing,
         )
 
     def optimize(
@@ -329,6 +389,7 @@ class BoundModel:
         threads=1,
         progress=False,
         background=False,
+        timing="basic",
         **options,
     ):
         """Return a point estimate, not a posterior draw."""
@@ -347,6 +408,7 @@ class BoundModel:
                 **options,
             ),
             background=background,
+            timing=timing,
         )
 
     def variational(
@@ -360,6 +422,7 @@ class BoundModel:
         threads=1,
         progress=False,
         background=False,
+        timing="basic",
         **options,
     ):
         """Return independent approximate draws from ADVI."""
@@ -376,6 +439,7 @@ class BoundModel:
                 **options,
             ),
             background=background,
+            timing=timing,
         )
 
     def pathfinder(
@@ -391,6 +455,7 @@ class BoundModel:
         threads=1,
         progress=False,
         background=False,
+        timing="basic",
         **options,
     ):
         """Return Pathfinder draws, with explicit per-path proposal budgets.
@@ -424,6 +489,7 @@ class BoundModel:
                 **options,
             ),
             background=background,
+            timing=timing,
         )
 
     def laplace(
@@ -437,6 +503,7 @@ class BoundModel:
         threads=1,
         progress=False,
         background=False,
+        timing="basic",
         init="random",
         **options,
     ):
@@ -489,9 +556,12 @@ class BoundModel:
                 **options,
             ),
             background=background,
+            timing=timing,
         )
 
-    def generate_quantities(self, result, *, seed=None, background=False, progress=False):
+    def generate_quantities(
+        self, result, *, seed=None, background=False, progress=False, timing="basic"
+    ):
         """Evaluate transformed parameters and generated quantities on existing draws.
 
         Cancellation is cooperative at the boundaries of the native batch,
@@ -507,7 +577,9 @@ class BoundModel:
             )
         if type(background) is not bool:
             raise TypeError("background must be a bool")
+        timer = _Timer("generate_quantities", timing)
         data, dims, coords = self.data, self.dims, self.coords
+        timer.mark("input_snapshot_seconds")
 
         def operation(run):
             reporter = ProgressReporter(progress, (1,), None, method="generate_quantities")
@@ -524,18 +596,27 @@ class BoundModel:
                 publish("running", 0)
                 if run is not None:
                     run._token.check()
-                fit = self._model.native_model.generate_quantities(
-                    data, previous_fit=result.native_fit, seed=seed
-                )
+                timer.mark("dispatch_seconds")
+                with _service_scope(timer):
+                    fit = self._model.native_model.generate_quantities(
+                        data, previous_fit=result.native_fit, seed=seed
+                    )
+                timer.mark("service_seconds")
                 if run is not None:
                     run._token.check()
                 fit.set_labels(dims=dims, coords=coords)
                 publish("done", fit.num_draws_sampling * fit.chains)
-                return _wrap_result(fit)
+                wrapped = _wrap_result(fit)
+                timer.mark("result_wrapper_seconds")
+                return _attach_timing(wrapped, timer)
             finally:
                 reporter.close()
 
-        return InferenceRun("generate_quantities", operation) if background else operation(None)
+        return (
+            InferenceRun("generate_quantities", operation, timing=timing)
+            if background
+            else operation(None)
+        )
 
     def checkpoint_run(
         self,
@@ -546,6 +627,7 @@ class BoundModel:
         seed=None,
         threads=1,
         progress=False,
+        timing="basic",
         **options,
     ):
         """Create a durable run with an explicit native stateful engine.
@@ -562,12 +644,13 @@ class BoundModel:
             seed=seed,
             threads=threads,
             progress=progress,
+            timing=timing,
             options=options,
         )
 
-    def resume(self, directory, *, progress=False):
+    def resume(self, directory, *, progress=False, timing="basic"):
         """Reopen the latest committed state and history of a durable run."""
-        return resume_run(self, directory, progress=progress)
+        return resume_run(self, directory, progress=progress, timing=timing)
 
     def close(self):
         """Release persistent density worker threads (recreated on next use)."""

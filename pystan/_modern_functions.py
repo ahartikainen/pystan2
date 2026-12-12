@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 
 from . import _functions
+from ._timing import _Timer
 from .model import _int
 
 # Public methods select from the same native combined evaluations. Keep wire
@@ -278,6 +279,7 @@ class CompiledFunctions(Mapping):
 
     def __init__(self, native_functions):
         self._collection = native_functions
+        self._timing = None
         self._functions = {
             name: CompiledFunction(native_functions[name]) for name in native_functions
         }
@@ -300,6 +302,11 @@ class CompiledFunctions(Mapping):
     @property
     def unsupported(self):
         return deepcopy(self._collection.unsupported)
+
+    @property
+    def timing(self):
+        """Elapsed compile/load call; build_info contains compiler details."""
+        return deepcopy(self._timing)
 
     @property
     def build_info(self):
@@ -337,22 +344,27 @@ def compile_functions(
     build_profile=None,
     cpu_target=None,
     lto=None,
+    timing="basic",
 ):
     """Compile trusted standalone Stan functions, without changing their native ABI."""
-    return CompiledFunctions(
-        _functions.compile_functions(
-            code,
-            file=file,
-            charset=charset,
-            include_paths=include_paths,
-            stan_home=stan_home,
-            stanc_options=stanc_options,
-            build_jobs=build_jobs,
-            build_profile=build_profile,
-            cpu_target=cpu_target,
-            lto=lto,
-        )
+    timer = _Timer("compile_functions", timing)
+    native = _functions.compile_functions(
+        code,
+        file=file,
+        charset=charset,
+        include_paths=include_paths,
+        stan_home=stan_home,
+        stanc_options=stanc_options,
+        build_jobs=build_jobs,
+        build_profile=build_profile,
+        cpu_target=cpu_target,
+        lto=lto,
     )
+    timer.mark("build_and_load_seconds")
+    result = CompiledFunctions(native)
+    timer.mark("wrapper_seconds")
+    result._timing = timer.report()
+    return result
 
 
 def load_functions(
@@ -363,19 +375,24 @@ def load_functions(
     build_profile=None,
     cpu_target=None,
     lto=None,
+    timing="basic",
     warm=False,
 ):
-    return CompiledFunctions(
-        _functions.load_functions(
-            path,
-            stan_home=stan_home,
-            build_jobs=build_jobs,
-            build_profile=build_profile,
-            cpu_target=cpu_target,
-            lto=lto,
-            warm=warm,
-        )
+    timer = _Timer("load_functions", timing)
+    native = _functions.load_functions(
+        path,
+        stan_home=stan_home,
+        build_jobs=build_jobs,
+        build_profile=build_profile,
+        cpu_target=cpu_target,
+        lto=lto,
+        warm=warm,
     )
+    timer.mark("build_and_load_seconds")
+    result = CompiledFunctions(native)
+    timer.mark("wrapper_seconds")
+    result._timing = timer.report()
+    return result
 
 
 class LogDensity(_NumericalFunction):

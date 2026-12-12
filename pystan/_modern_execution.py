@@ -19,6 +19,7 @@ from ._cancel import CancellationToken, InferenceCancelled
 from ._checkpoint import canonical_json
 from ._modern_results import _wrap_result
 from ._progress import ProgressReporter
+from ._timing import _attach_timing, _Timer
 
 
 @dataclass(frozen=True, eq=False)
@@ -121,13 +122,15 @@ class InferenceRun(_LiveObservations):
     does not cancel the underlying work if the asyncio waiter is cancelled.
     """
 
-    def __init__(self, method, operation, *, token=None):
+    def __init__(self, method, operation, *, token=None, timing="basic"):
         super().__init__()
         self.method = method
         self._token = token if token is not None else CancellationToken()
         if not isinstance(self._token, CancellationToken):
             raise TypeError("cancel_token must be a CancellationToken")
         self._future = Future()
+        self._timer = _Timer(method, timing)
+        self._timing = None
         self._thread = Thread(target=self._work, args=(operation,), name=f"pystan-{method}")
         self._thread.start()
 
@@ -136,9 +139,24 @@ class InferenceRun(_LiveObservations):
             return
         try:
             self._token.check()
-            self._future.set_result(operation(self))
+            result = operation(self)
         except BaseException as exc:
+            self._timing = self._timer.report(
+                status="cancelled" if isinstance(exc, InferenceCancelled) else "failed"
+            )
             self._future.set_exception(exc)
+        else:
+            self._timing = self._timer.report()
+            self._future.set_result(result)
+
+    @property
+    def timing(self):
+        """Elapsed background lifetime, including waiting and progress callbacks."""
+        return (
+            deepcopy(self._timing)
+            if self._timing is not None
+            else self._timer.report(status="running")
+        )
 
     @property
     def status(self):
@@ -202,7 +220,7 @@ class InferenceRun(_LiveObservations):
         self.close()
 
 
-def start_service(method, call, options):
+def start_service(method, call, options, *, timing="basic"):
     """Reuse the existing progress callbacks, cancellation and result wrappers."""
     options = dict(options)
     token = options.pop("cancel_token", None)
@@ -286,7 +304,7 @@ def start_service(method, call, options):
         finally:
             reporter.close()
 
-    return InferenceRun(method.removesuffix("_sample"), operation, token=token)
+    return InferenceRun(method.removesuffix("_sample"), operation, token=token, timing=timing)
 
 
 class ResumableRun(_LiveObservations):
@@ -297,12 +315,18 @@ class ResumableRun(_LiveObservations):
     committed boundary, and result() collects only committed output.
     """
 
-    def __init__(self, journal, posterior, *, progress=False):
+    def __init__(self, journal, posterior, *, progress=False, timing="basic"):
         super().__init__()
         self._journal = journal
         self._posterior = posterior
         self._future = None
         self._job_lock = RLock()
+        self._timing_level = timing
+        self._open_timing = None
+        self._job_timings = deque(maxlen=32)
+        self._job_timer = None
+        self._jobs_timed = 0
+        self._job_seconds = 0.0
         self._progress_callback = progress
         _validate_checkpoint_progress(progress)
         self.method = {
@@ -343,6 +367,12 @@ class ResumableRun(_LiveObservations):
         return self._journal.status
 
     def _on_commit(self, event):
+        if self._timing_level == "detailed":
+            # Publication is outside the native journal lock. The submission
+            # lock ensures the timer is installed even for very short jobs.
+            with self._job_lock:
+                if self._job_timer is not None:
+                    self._job_timer.observe_commit(event)
         for trace in event.traces:
             self._observe_history(trace)
         progress = self._progress_callback
@@ -352,6 +382,45 @@ class ResumableRun(_LiveObservations):
                 progress(task)
             elif progress:
                 ProgressReporter("plain" if progress is True else progress, (), None).update(task)
+
+    @property
+    def timing(self):
+        """Current handle only: open/restore, completed jobs, and active elapsed time.
+
+        Idle time between jobs and times from an earlier process are not included.
+        Job times include journal I/O and callbacks, not just native computation.
+        """
+        if self._timing_level == "off":
+            return None
+        with self._job_lock:
+            if self._future is not None and self._future.done():
+                self._finish_job_timing(self._future, self._job_timer)
+            return {
+                "level": self._timing_level,
+                "open": deepcopy(self._open_timing),
+                "jobs_completed": self._jobs_timed,
+                "job_wall_seconds": self._job_seconds,
+                "recent_jobs": deepcopy(list(self._job_timings)),
+                "active": self._job_timer.report(status="running") if self._job_timer else None,
+            }
+
+    def _finish_job_timing(self, future, timer):
+        with self._job_lock:
+            if timer is None or timer is not self._job_timer:
+                return
+            status = (
+                "cancelled"
+                if future.cancelled()
+                else "failed"
+                if future.exception()
+                else "completed"
+            )
+            report = timer.report(status=status)
+            if report is not None:
+                self._job_timings.append(report)
+                self._job_seconds += report["wall_seconds"]
+                self._jobs_timed += 1
+            self._job_timer = None
 
     def _submit(self, phase, count, *, background, block_size, **options):
         if type(background) is not bool:
@@ -365,9 +434,16 @@ class ResumableRun(_LiveObservations):
                 if not self._future.done():
                     raise RuntimeError("Checkpoint run already has an active job")
                 self._future.result()
+                self._finish_job_timing(self._future, self._job_timer)
+            timer = _Timer(phase, self._timing_level)
             self._future = self._journal.submit(
                 count, phase=phase, block_size=block_size, on_progress=self._on_commit, **options
             )
+            if self._timing_level != "off":
+                self._job_timer = timer
+                self._future.add_done_callback(
+                    lambda future: self._finish_job_timing(future, timer)
+                )
         return self if background else self.wait()
 
     def advance(self, count, *, background=False, block_size=100, **options):
@@ -430,6 +506,7 @@ class ResumableRun(_LiveObservations):
 
     def result(self, timeout=None, **options):
         self.wait(timeout)
+        timer = _Timer("checkpoint_result", self._timing_level)
         if self.method == "pathfinder":
             draws = options.pop("draws", 1000)
             proposals = options.pop("proposals_per_path", None)
@@ -448,11 +525,12 @@ class ResumableRun(_LiveObservations):
                 if not resample or draws is None or proposals not in (None, draws):
                     raise ValueError("Single-path Pathfinder returns its proposal count")
                 options["draws"] = draws
-        return _wrap_result(
+        result = _wrap_result(
             self._journal.result(
                 dims=self._posterior.dims, coords=self._posterior.coords, **options
             )
         )
+        return _attach_timing(result, timer)
 
     def verify(self):
         return self._journal.verify()
@@ -481,8 +559,11 @@ def _validate_checkpoint_progress(progress):
         )
 
 
-def checkpoint_run(posterior, directory, *, method, init, seed, threads, progress, options):
+def checkpoint_run(
+    posterior, directory, *, method, init, seed, threads, progress, options, timing="basic"
+):
     """Translate common modern names into the explicit engine constructor."""
+    timer = _Timer("checkpoint_open", timing)
     _validate_checkpoint_progress(progress)
     legacy = {
         "jacobian",
@@ -528,13 +609,16 @@ def checkpoint_run(posterior, directory, *, method, init, seed, threads, progres
         directory, posterior.data, method=method, **opts
     )
     try:
-        return ResumableRun(journal, posterior, progress=progress)
+        run = ResumableRun(journal, posterior, progress=progress, timing=timing)
+        run._open_timing = timer.report()
+        return run
     except BaseException:
         journal.close()
         raise
 
 
-def resume_run(posterior, directory, *, progress=False):
+def resume_run(posterior, directory, *, progress=False, timing="basic"):
+    timer = _Timer("checkpoint_restore", timing)
     _validate_checkpoint_progress(progress)
     if not Path(directory).is_dir():
         raise ValueError(
@@ -542,7 +626,9 @@ def resume_run(posterior, directory, *, progress=False):
         )
     journal = posterior.model.native_model.resume_run(directory)
     try:
-        return ResumableRun(journal, posterior, progress=progress)
+        run = ResumableRun(journal, posterior, progress=progress, timing=timing)
+        run._open_timing = timer.report()
+        return run
     except BaseException:
         journal.close()
         raise
