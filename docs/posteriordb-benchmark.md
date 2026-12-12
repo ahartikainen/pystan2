@@ -99,12 +99,18 @@ Download the `posteriordb-rmhmc-comparison` artifact for Matplotlib PNGs,
 `summary.csv` and `report.json`. The separate `pdb-*` case artifacts contain
 raw posterior/reference arrays, per-draw times, diagnostics, seed and runner
 metadata. The report retains failures and lists missing jobs and repetitions;
-plots only show successful runs. Do not ignore missingness when interpreting
-aggregate comparisons. For a larger campaign exact per-prefix diagnostic
+plots only show successful runs. The report command exits nonzero for an
+incomplete campaign, while retaining the JSON, CSV and available plots. Do not
+ignore missingness when interpreting aggregate comparisons. For a larger campaign exact per-prefix diagnostic
 computation can itself be expensive; increase `prefix_stride` only if you are
 willing to trade draw-by-draw resolution for faster analysis (final prefix is
 always included). The diagnostic computation is timed separately and does not
 count toward sampling time.
+
+The benchmark uses the NumPy/SciPy array backend of pinned `arviz-stats`
+1.1.0, which provides the same ESS and rank R-hat estimators as its optional
+high-level API without requiring xarray or arviz-base. The preflight tests
+exercise diagnostics with those optional imports unavailable.
 
 To reproduce using a matching local checkout or the original GitHub ZIP:
 

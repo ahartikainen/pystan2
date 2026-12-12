@@ -2,8 +2,11 @@
 
 import io
 import json
+import subprocess
+import sys
 import zipfile
 from hashlib import sha256
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -84,7 +87,9 @@ def test_archive_hashes_and_reference_alignment(tmp_path, monkeypatch):
 
 
 def test_every_prefix_matches_arviz_and_keeps_stuck_missing():
-    az = pytest.importorskip("arviz_stats")
+    pytest.importorskip("arviz_stats")
+    from arviz_stats.base import array_stats as az
+
     x = np.random.default_rng(42).normal(size=(4, 20, 3))
     prefixes, bulk, tail = bench.prefix_diagnostics(x)
     np.testing.assert_array_equal(prefixes, np.arange(1, 21))
@@ -166,3 +171,79 @@ def test_report_rejects_mismatched_pair_initialization(tmp_path):
     )
     with pytest.raises(ValueError, match="Paired seed/initialization mismatch"):
         bench.report(tmp_path, tmp_path / "output")
+
+
+def test_diagnostics_without_optional_xarray_dependencies():
+    pytest.importorskip("arviz_stats")
+    # Model the clean benchmark installation in a fresh interpreter, even
+    # when the developer or general CI environment has ArviZ's extras.
+    script = r"""
+import importlib.abc
+import json
+import sys
+
+class NoOptionalArviZ(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] in {"xarray", "arviz_base", "xarray_einstats"}:
+            raise ModuleNotFoundError(fullname, name=fullname)
+
+sys.meta_path.insert(0, NoOptionalArviZ())
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+from benchmarks import posteriordb_compare as bench
+
+x = np.random.default_rng(42).normal(size=(4, 20, 3))
+prefixes, bulk, tail = bench.prefix_diagnostics(x)
+final = bench.final_diagnostics(x, x, ("a", "b", "c"), bulk[-1], tail[-1])
+assert prefixes.tolist() == list(range(1, 21))
+assert np.isnan(bulk[:3]).all() and np.isnan(tail[:3]).all()
+assert np.isfinite(bulk[3:]).all() and np.isfinite(tail[3:]).all()
+assert all(item["rhat"] is not None for item in final)
+assert not {"xarray", "arviz_base", "xarray_einstats"}.intersection(sys.modules)
+print(json.dumps({"bulk": bulk[3:].tolist(), "tail": tail[3:].tolist(), "final": final}))
+"""
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script, str(root)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    isolated = json.loads(result.stdout)
+    x = np.random.default_rng(42).normal(size=(4, 20, 3))
+    _, bulk, tail = bench.prefix_diagnostics(x)
+    np.testing.assert_array_equal(isolated["bulk"], bulk[3:])
+    np.testing.assert_array_equal(isolated["tail"], tail[3:])
+    assert isolated["final"] == bench.final_diagnostics(x, x, ("a", "b", "c"), bulk[-1], tail[-1])
+
+
+def test_numpy_backend_matches_optional_public_api():
+    az = pytest.importorskip("arviz_stats")
+    if not hasattr(az, "ess") or not hasattr(az, "rhat"):
+        pytest.skip("Optional public xarray diagnostics API is unavailable")
+    x = np.random.default_rng(17).normal(size=(4, 21, 3))
+    _, bulk, tail = bench.prefix_diagnostics(x)
+    for k in (4, 9, 21):
+        np.testing.assert_allclose(
+            bulk[k - 1], az.ess(x[:, :k], method="bulk", chain_axis=0, draw_axis=1)
+        )
+        np.testing.assert_allclose(
+            tail[k - 1],
+            az.ess(x[:, :k], method="tail", prob=(0.05, 0.95), chain_axis=0, draw_axis=1),
+        )
+    final = bench.final_diagnostics(x, x, ("a", "b", "c"), bulk[-1], tail[-1])
+    np.testing.assert_allclose(
+        [v["rhat"] for v in final], az.rhat(x, method="rank", chain_axis=0, draw_axis=1)
+    )
+
+
+def test_incomplete_report_is_written_but_exits_nonzero(tmp_path):
+    input_dir = tmp_path / "artifacts"
+    plan = bench.plan("both", "pilot", 10)
+    bench.json_write(input_dir / "pdb-plan" / "plan.json", plan)
+    output = tmp_path / "comparison"
+    assert bench.main(["report", "--input", str(input_dir), "--output", str(output)]) == 1
+    result = json.loads((output / "report.json").read_text(encoding="utf-8"))
+    assert result["status"] == "incomplete"
+    assert result["missing_jobs"] == plan["include"]
+    assert result["runs"] == []

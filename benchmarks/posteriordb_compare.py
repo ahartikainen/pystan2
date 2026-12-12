@@ -211,9 +211,11 @@ def prefix_diagnostics(draws, stride=1):
     The split estimators discard the central draw of odd-length prefixes.
     Denominators still count every retained draw, including rejections.
     No diagnostics are reported before 4 draws per chain or on constant traces.
+    Use the NumPy/SciPy array backend directly: the top-level ArviZ 1.1 API
+    is only exposed when the optional xarray integration is installed.
     """
-    import arviz_stats as az
     import numpy as np
+    from arviz_stats.base import array_stats
 
     c, n, p = draws.shape
     if c < 2 or n < 4 or p < 1 or stride < 1:
@@ -228,7 +230,7 @@ def prefix_diagnostics(draws, stride=1):
         if not valid.any():
             continue
         v = x[:, :, valid]
-        bulk[row, valid] = az.ess(v, method="bulk", chain_axis=0, draw_axis=1)
+        bulk[row, valid] = array_stats.ess(v, method="bulk", chain_axis=0, draw_axis=1)
         # A constant quantile indicator (e.g. all values tied at the maximum)
         # cannot establish tail exploration even if an ESS implementation
         # returns the nominal sample size for that constant indicator.
@@ -237,7 +239,9 @@ def prefix_diagnostics(draws, stride=1):
         high_count = (v <= hi).sum(axis=(0, 1))
         tail_ok = (low_count > 0) & (low_count < c * k) & (high_count > 0) & (high_count < c * k)
         tail[row, np.flatnonzero(valid)[tail_ok]] = (
-            az.ess(v[:, :, tail_ok], method="tail", prob=(0.05, 0.95), chain_axis=0, draw_axis=1)
+            array_stats.ess(
+                v[:, :, tail_ok], method="tail", prob=(0.05, 0.95), chain_axis=0, draw_axis=1
+            )
             if tail_ok.any()
             else []
         )
@@ -250,8 +254,8 @@ def finite_number(x):
 
 
 def final_diagnostics(draws, reference, names, bulk, tail):
-    import arviz_stats as az
     import numpy as np
+    from arviz_stats.base import array_stats
 
     result = []
     for i, name in enumerate(names):
@@ -260,7 +264,11 @@ def final_diagnostics(draws, reference, names, bulk, tail):
         observed_sd = x.std(ddof=1)
         q = np.quantile(x, [0.05, 0.5, 0.95])
         rq = np.quantile(ref, [0.05, 0.5, 0.95])
-        rhat = az.rhat(x, method="rank", chain_axis=0, draw_axis=1) if np.ptp(x) > 0 else np.nan
+        rhat = (
+            array_stats.rhat(x, method="rank", chain_axis=0, draw_axis=1)
+            if np.ptp(x) > 0
+            else np.nan
+        )
         result.append(
             dict(
                 name=name,
@@ -906,6 +914,13 @@ def report(input_dir, out):
                 for k in jobs
             ):
                 missing_jobs.append(j)
+    complete = (
+        bool(records)
+        and all(r["status"] == "ok" for r in records)
+        and not (expected - seen)
+        and not missing_jobs
+        and all(j["status"] == "ok" for j in jobs)
+    )
     json_write(
         out / "report.json",
         dict(
@@ -914,19 +929,14 @@ def report(input_dir, out):
             summary=summary,
             missing_repetitions=sorted(expected - seen),
             missing_jobs=missing_jobs,
-            status="complete"
-            if records
-            and all(r["status"] == "ok" for r in records)
-            and not (expected - seen)
-            and not missing_jobs
-            and all(j["status"] == "ok" for j in jobs)
-            else "incomplete",
+            status="complete" if complete else "incomplete",
         ),
     )
     print(
         f"{len(records)} runs, {sum(r['status'] == 'ok' for r in records)} successful; {len(expected - seen)} missing repetitions, {len(missing_jobs)} missing jobs",
         flush=True,
     )
+    return complete
 
 
 def main(argv=None):
@@ -968,8 +978,12 @@ def main(argv=None):
     elif args.command == "run":
         if not run_case(args):
             return 1
-    else:
-        report(args.input, args.output)
+    elif not report(args.input, args.output):
+        print(
+            "Incomplete benchmark campaign; see report.json for missing or failed runs",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 
