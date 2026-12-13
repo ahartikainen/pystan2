@@ -22,9 +22,10 @@ from threading import Event, Thread
 
 import numpy as np
 
-from pystan import CheckpointRetention, StanModel, _build
+from pystan import _build
 from pystan._checkpoint import digest, read_checkpoint
 from pystan._sampler_collection import _pack
+from pystan.compatibility import CheckpointRetention, StanModel
 
 from .checkpoints import _draw_digest
 

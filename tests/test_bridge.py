@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from pystan import StanModel
+from pystan.compatibility import StanModel
 
 
 @pytest.fixture(scope="module")
@@ -434,7 +434,7 @@ def test_sampling_profile(fake_model):
 @pytest.mark.bridge
 @pytest.mark.parametrize("metric", ["diag_e", "dense_e", "unit_e"])
 def test_tuning_roundtrip(fake_model, tmp_path, metric):
-    from pystan import SamplingTuning
+    from pystan.compatibility import SamplingTuning
 
     fit = fake_model.sample(chains=2, iter_warmup=4, iter_sampling=3, metric=metric)
     assert fit.tuning.metric == metric
@@ -462,7 +462,7 @@ def test_tuning_roundtrip(fake_model, tmp_path, metric):
 
 @pytest.mark.bridge
 def test_modern_results_and_service_progress(fake_model):
-    from pystan import StanMCMC, StanOptimization, StanVariational
+    from pystan.compatibility import StanMCMC, StanOptimization, StanVariational
 
     events = []
     fit = fake_model.mcmc(chains=1, warmup=0, draws=3, progress=events.append)
@@ -559,7 +559,7 @@ def test_notebook_native_job_and_warm_restart(fake_model):
 def test_widget_warm_restart_button(fake_model):
     import asyncio
 
-    from pystan import NotebookInference
+    from pystan.compatibility import NotebookInference
 
     pytest.importorskip("ipywidgets")
 
@@ -633,8 +633,9 @@ def test_history_batches(fake_model, method, delivery, monkeypatch):
     import threading
     from concurrent.futures import wait
 
-    from pystan import HistoryBatch, _progress
+    from pystan import _progress
     from pystan import model as model_module
+    from pystan.compatibility import HistoryBatch
 
     if delivery != "poll":
         # Force the final drain to receive all published rows at once, regardless
@@ -739,8 +740,8 @@ def test_laplace_diagnostics(fake_model):
 def test_restart_collections(fake_model, method):
     import threading
 
-    from pystan import InferenceRuns
     from pystan._result_io import archive_tree, from_archive_tree
+    from pystan.compatibility import InferenceRuns
 
     caller = threading.get_ident()
     batches, events, initialized = [], [], []
@@ -859,7 +860,7 @@ def test_restart_active_cancellation(callback_failure):
 @pytest.mark.bridge
 @pytest.mark.parametrize("storage", ["netcdf", "zarr2", "zarr3"])
 def test_restart_disk_roundtrip(fake_model, tmp_path, storage):
-    import pystan
+    import pystan.compatibility as pystan
 
     if storage == "netcdf":
         pytest.importorskip("h5netcdf")
@@ -881,7 +882,7 @@ def test_restart_disk_roundtrip(fake_model, tmp_path, storage):
 @pytest.mark.bridge
 @pytest.mark.parametrize("method", ["sample", "optimize", "vi"])
 def test_session_resume(fake_model, method):
-    from pystan import SessionStatus
+    from pystan.compatibility import SessionStatus
 
     kwargs = {
         "sample": dict(chains=1, iter_warmup=2, iter_sampling=5, save_warmup=True),
@@ -932,7 +933,7 @@ def test_session_exit_and_validation(fake_model):
 
 @pytest.mark.bridge
 def test_disk_draws_and_journal(fake_model, tmp_path):
-    from pystan import BatchJournal, read_batches
+    from pystan.compatibility import BatchJournal, read_batches
 
     path = tmp_path / "draws.npy"
     journal = BatchJournal(tmp_path / "batches")
@@ -952,7 +953,8 @@ def test_disk_draws_and_journal(fake_model, tmp_path):
 
 @pytest.mark.bridge
 def test_cancelled_disk_session(fake_model, tmp_path):
-    from pystan import InferenceCancelled, read_batches
+    from pystan import InferenceCancelled
+    from pystan.compatibility import read_batches
 
     path = tmp_path / "draws.npy"
     journal = tmp_path / "journal"
@@ -971,7 +973,7 @@ def test_cancelled_disk_session(fake_model, tmp_path):
 
 @pytest.mark.bridge
 def test_pystan3_bound_api(fake_model, monkeypatch):
-    from pystan import pystan3api as stan
+    from pystan.compatibility import pystan3api as stan
 
     monkeypatch.setattr(stan, "StanModel", lambda **kw: fake_model)
     data = {"x": [1, 2]}
@@ -997,7 +999,7 @@ def test_pystan3_bound_api(fake_model, monkeypatch):
 def test_interface_completion(fake_model, tmp_path):
     import pickle
 
-    from pystan import load_csv, pystan2api, pystan3api
+    from pystan.compatibility import load_csv, pystan2api, pystan3api
 
     fit = fake_model.sampling(
         chains=2, iter=10, warmup=4, seed=4, sample_file=tmp_path / "sampling.csv"
@@ -1096,7 +1098,7 @@ def test_static_hmc_bridge(fake_model, tmp_path, metric, adapt):
     assert "treedepth__" not in fit.column_names
     np.testing.assert_array_equal(fit.method_variables()["int_time__"], 1.5)
     assert fit.tuning.metric == metric
-    from pystan import load_csv
+    from pystan.compatibility import load_csv
 
     restored = load_csv(fit.to_csv(tmp_path / "chains"))
     np.testing.assert_array_equal(restored.draws(inc_warmup=True), fit.draws(inc_warmup=True))
@@ -1111,8 +1113,8 @@ def test_static_hmc_bridge(fake_model, tmp_path, metric, adapt):
 
 @pytest.mark.bridge
 def test_multi_pathfinder_bridge(fake_model, tmp_path):
-    from pystan import load_csv
     from pystan._result_io import archive_tree, from_archive_tree
+    from pystan.compatibility import load_csv
 
     fit = fake_model.pathfinder(
         num_paths=3, num_draws=20, num_multi_draws=12, num_elbo_draws=5, seed=8
@@ -1134,7 +1136,7 @@ def test_multi_pathfinder_bridge(fake_model, tmp_path):
 
 @pytest.mark.bridge
 def test_multichain_session(fake_model):
-    from pystan import SessionStatus
+    from pystan.compatibility import SessionStatus
 
     options = dict(
         chains=3, parallel_chains=3, iter_warmup=2, iter_sampling=8, save_warmup=True, seed=123
@@ -1223,7 +1225,7 @@ def test_recomputed_optimizer_history_gradient(fake_model):
     ],
 )
 def test_disk_history(fake_model, tmp_path, method, kwargs):
-    from pystan import open_history
+    from pystan.compatibility import open_history
 
     path = tmp_path / "history.npy"
     batches = []
@@ -1255,7 +1257,7 @@ def test_disk_history(fake_model, tmp_path, method, kwargs):
 @pytest.mark.bridge
 @pytest.mark.parametrize("method", ["optimize", "vi"])
 def test_cancel_collect_disk_history(fake_model, tmp_path, method):
-    from pystan import open_history, read_partial
+    from pystan.compatibility import open_history, read_partial
 
     path = tmp_path / "history.npy"
     journal = tmp_path / "journal"
@@ -1288,7 +1290,7 @@ def test_cancel_collect_disk_history(fake_model, tmp_path, method):
     ],
 )
 def test_approximation_draw_publication(fake_model, method, kwargs):
-    from pystan import PartialInference
+    from pystan.compatibility import PartialInference
 
     batches = []
     fit = getattr(fake_model, method)(seed=123, on_draws=batches.append, **kwargs)
@@ -1304,7 +1306,8 @@ def test_approximation_draw_publication(fake_model, method, kwargs):
 
 @pytest.mark.bridge
 def test_approximation_cancel_publication(fake_model, tmp_path):
-    from pystan import BatchJournal, CancellationToken, InferenceCancelled, read_partial
+    from pystan import CancellationToken, InferenceCancelled
+    from pystan.compatibility import BatchJournal, read_partial
 
     token = CancellationToken()
     journal = BatchJournal(tmp_path / "journal")
@@ -1325,7 +1328,7 @@ def test_approximation_cancel_publication(fake_model, tmp_path):
 
 @pytest.mark.bridge
 def test_partial_multichain_cancel_collect(fake_model, tmp_path):
-    from pystan import read_partial
+    from pystan.compatibility import read_partial
 
     with fake_model.session(
         chains=2,
@@ -1359,8 +1362,8 @@ def test_partial_multichain_cancel_collect(fake_model, tmp_path):
 def test_restart_disk_history_and_draw_directories(fake_model, tmp_path):
     import threading
 
-    from pystan import FitArchive, PartialInference, open_history
     from pystan._result_io import archive_tree
+    from pystan.compatibility import FitArchive, PartialInference, open_history
 
     caller = threading.get_ident()
     batches = []
@@ -1406,8 +1409,8 @@ def test_restart_disk_history_and_draw_directories(fake_model, tmp_path):
 @pytest.mark.bridge
 @pytest.mark.parametrize("resample", [True, False])
 def test_multipath_history_and_proposals(fake_model, tmp_path, resample):
-    from pystan import BatchJournal, load_csv, open_history, read_partial
     from pystan._result_io import archive_tree, from_archive_tree
+    from pystan.compatibility import BatchJournal, load_csv, open_history, read_partial
 
     history_path = tmp_path / "history.npy"
     draw_path = tmp_path / "draws.npy"
@@ -1456,7 +1459,7 @@ def test_multipath_history_and_proposals(fake_model, tmp_path, resample):
             fit.get_posterior_mean()
         with pytest.raises(ValueError, match="not posterior"):
             fit.to_datatree(log_likelihood=True)
-        from pystan import inference_tree
+        from pystan.compatibility import inference_tree
 
         with pytest.raises(ValueError, match="not posterior"):
             inference_tree(fit)

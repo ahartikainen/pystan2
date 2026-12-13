@@ -3,8 +3,8 @@
 import numpy as np
 import pytest
 
-from pystan import load_checkpoint
 from pystan._checkpoint import write_checkpoint
+from pystan.compatibility import load_checkpoint
 from tests.test_bridge import fake_model  # noqa: F401
 
 
@@ -102,7 +102,7 @@ def test_newton_rejects_ignored_settings(fake_model):  # noqa: F811
 @pytest.mark.bridge
 @pytest.mark.parametrize("algorithm", ["nuts", "hmc"])
 def test_collection_checkpoint_and_disk(fake_model, tmp_path, algorithm):  # noqa: F811
-    from pystan import SamplerCollection
+    from pystan.compatibility import SamplerCollection
 
     kw = dict(
         algorithm=algorithm,
@@ -164,7 +164,8 @@ def test_collection_restore_new_process(fake_model, tmp_path):  # noqa: F811
         expected = group.save(tmp_path / "expected.zip")
     script = """
 import sys
-from pystan import StanModel, _native
+from pystan.compatibility import StanModel
+from pystan import _native
 model = object.__new__(StanModel)
 model.model_code = model.model_name = 'fixture'
 model._library = _native.Library(sys.argv[1])

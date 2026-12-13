@@ -11,8 +11,13 @@ import threading
 import numpy as np
 import pytest
 
-from pystan import CheckpointNotebookInference, CheckpointRetention, EvaluationKind, StanModel
 from pystan._checkpoint import canonical_json, digest, read_checkpoint, write_checkpoint
+from pystan.compatibility import (
+    CheckpointNotebookInference,
+    CheckpointRetention,
+    EvaluationKind,
+    StanModel,
+)
 from tests.test_notebook import widget_stub as widget_stub
 
 pytestmark = [
@@ -239,7 +244,8 @@ def test_advi_mc_journal_cross_process(model, tmp_path):
     # the corresponding commit. Recovery must discard the uncommitted attempt.
     script = """
 import os, sys
-from pystan import StanModel, _checkpoint_run
+from pystan.compatibility import StanModel
+from pystan import _checkpoint_run
 model = StanModel(model_code=sys.argv[1], build_jobs=1, services="variational")
 with model.resume_run(sys.argv[2]) as run:
     assert run.state.evaluation_attempts == 2

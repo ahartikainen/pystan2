@@ -8,8 +8,9 @@ import numpy as np
 import pytest
 from filelock import Timeout
 
-from pystan import CheckpointNotebookInference, _checkpoint_run
+from pystan import _checkpoint_run
 from pystan._checkpoint import read_checkpoint
+from pystan.compatibility import CheckpointNotebookInference
 from tests.test_bridge import fake_model as fake_model
 from tests.test_notebook import widget_stub as widget_stub
 

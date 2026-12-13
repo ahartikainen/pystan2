@@ -5,8 +5,8 @@ import os
 import numpy as np
 import pytest
 
-from pystan import CheckpointRetention
 from pystan._checkpoint import read_checkpoint
+from pystan.compatibility import CheckpointRetention
 from tests import (
     test_advi_mc_substeps,
     test_multipath_substeps,

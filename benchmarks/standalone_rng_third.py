@@ -8,7 +8,8 @@ from pathlib import Path
 
 import numpy as np
 
-from pystan import MATH_VERSION, STAN_VERSION, compile_functions
+from pystan import MATH_VERSION, STAN_VERSION
+from pystan.compatibility import compile_functions
 
 from .standalone import _compare, _paired
 

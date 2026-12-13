@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pytest
 
-from pystan import BuildError, StanFunction, StanFunctions, StanModel, compile_functions
+from pystan import BuildError
 from pystan._functions import (
     _argument,
     _dispatch,
@@ -17,6 +17,7 @@ from pystan._functions import (
     _type,
     _wrappers,
 )
+from pystan.compatibility import StanFunction, StanFunctions, StanModel, compile_functions
 
 SOURCE = """
 functions {

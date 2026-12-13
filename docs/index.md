@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [Compatibility contract](../API_COMPATIBILITY.md) · [Validation record](../VALIDATION.md)
 
-PyStan is a local native interface to Stan. A compiled `StanModel` is reusable
+PyStan is a local native interface to Stan. A `CompiledModel` is reusable
 across datasets and inference methods. Nothing in the normal inference path
 requires an HTTP service. ArviZ is optional, and the core output is NumPy;
 xarray adds labeled, method-specific results and portable fit storage.
@@ -33,7 +33,9 @@ The native library executes trusted model C++ in process, not in a sandbox.
 | `pandas` | DataFrame output |
 | `analysis` | xarray, pandas, h5netcdf |
 | `zarr` | Zarr v2/v3 fit archives using Zarr 3 |
-| `interop` | Current ArviZ and its base library |
+| `arviz` / `interop` | Current ArviZ and its base library |
+| `storage` | NetCDF and Zarr |
+| `all` | Core analysis, storage and interactive dependencies |
 | `legacy-analysis` | ArviZ 0.x, for a separate compatibility environment |
 | `notebook` | Rich/progress/ipywidgets |
 | `docs` | All example requirements: analysis, Zarr, ArviZ, Matplotlib |
@@ -42,6 +44,23 @@ For running the tutorials, `python -m pip install -e ".[docs]"` suffices
 in addition to the prepared native toolchain. The plotting examples work
 headlessly and save figures rather than opening a GUI. Install the optional
 notebook extra when you want the interactive dashboard.
+
+## New public API
+
+```python
+import pystan
+
+model = pystan.compile_model("parameters { real x; } model { x ~ normal(0, 1); }")
+posterior = model.bind()
+fit = posterior.sample(chains=4, warmup=500, draws=1000, seed=42)
+print(fit["x"].shape)  # (4, 1000)
+```
+
+See the [modern API contract](modern-api.md) for all inference methods,
+xarray inputs, result dimensions and storage. The existing tutorials below
+use the pre-redesign API explicitly via `pystan.compatibility`. The modern
+contract also covers background runs, durable checkpoints, streamed numerical
+operations and NumPy-only result bundles.
 
 ## Learn by example
 
@@ -72,13 +91,13 @@ uploads their tables and plots on successful execution.
 
 | Goal | API | Output |
 | --- | --- | --- |
-| Full posterior uncertainty | `sample` / `mcmc` | `StanMCMC` |
-| A single optimized point | `optimize` | `StanOptimization` |
-| Fast variational approximation | `vi` / `variational` | `StanVariational` |
-| Single or multi-path quasi-Newton approximation | `pathfinder` | `StanPathfinder` |
-| Local Gaussian approximation | `laplace_sample` | `StanLaplace` |
-| Forward/prior simulations | `sample(fixed_param=True)` | `StanFixedParam` |
-| Recompute predictions at retained draws | `generate_quantities` | `StanGeneratedQuantities` |
+| Full posterior uncertainty | `posterior.sample()` | `SampleResult` |
+| A single optimized point | `posterior.optimize()` | `OptimizeResult` |
+| Fast variational approximation | `posterior.variational()` | `VariationalResult` |
+| Single or multi-path quasi-Newton approximation | `posterior.pathfinder()` | `PathfinderResult` |
+| Local Gaussian approximation | `posterior.laplace()` | `LaplaceResult` |
+| Forward/prior simulations | `posterior.sample(algorithm="fixed_param")` | `FixedParamResult` |
+| Recompute predictions at retained draws | `posterior.generate_quantities()` | `GeneratedQuantitiesResult` |
 
 The approximations are not MCMC convergence chains. Optimize does not produce
 posterior uncertainty; use Laplace or posterior draws for that. Check the
@@ -94,8 +113,8 @@ of the native inference examples.
 
 ## Release checklist
 
-This branch is experimental. The most useful remaining work before a stable
-release is validation rather than another public API redesign.
+This branch is experimental. The new interface is being developed incrementally.
+Validation of the underlying backend remains a release requirement.
 
 - Review the complete latest Linux/Windows CI logs, including wheel builds,
   native inference and tests skipped due to optional packages. Re-enable macOS

@@ -5,9 +5,9 @@ import os
 import numpy as np
 import pytest
 
-from pystan import (
-    CancellationToken,
-    InferenceCancelled,
+from pystan import CancellationToken, InferenceCancelled
+from pystan._density import BoundModel
+from pystan.compatibility import (
     IntegrationError,
     SoftAbsMetric,
     StanModel,
@@ -15,7 +15,6 @@ from pystan import (
     inference_tree,
     sample_rmhmc,
 )
-from pystan._density import BoundModel
 
 NATIVE = pytest.mark.skipif(
     os.environ.get("PYSTAN_RUN_NATIVE") != "1", reason="Native Stan toolchain not enabled"

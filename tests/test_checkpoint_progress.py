@@ -7,8 +7,9 @@ from threading import get_ident
 import numpy as np
 import pytest
 
-from pystan import CheckpointEvent, CheckpointRetention, CheckpointTrace, _checkpoint_run
+from pystan import _checkpoint_run
 from pystan._checkpoint import canonical_json, digest, read_checkpoint
+from pystan.compatibility import CheckpointEvent, CheckpointRetention, CheckpointTrace
 from tests.test_bridge import fake_model as fake_model
 from tests.test_notebook import widget_stub as widget_stub
 
@@ -237,7 +238,7 @@ def test_legacy_journal_mixed_generations(fake_model, tmp_path):
 
 @pytest.mark.bridge
 def test_dashboard_durable_trace_and_phase(fake_model, widget_stub, tmp_path):
-    from pystan import CheckpointNotebookInference
+    from pystan.compatibility import CheckpointNotebookInference
 
     async def exercise():
         path = tmp_path / "run"

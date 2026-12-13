@@ -6,8 +6,8 @@ import numpy as np
 import pytest
 from test_rmhmc import AnalyticBound
 
-from pystan import StanModel
 from pystan._draw_timing import DrawTiming
+from pystan.compatibility import StanModel
 
 
 def test_timing_prefix_denominators_and_validation():

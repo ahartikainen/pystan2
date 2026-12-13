@@ -6,8 +6,13 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pytest
 
-from pystan import CheckpointNotebookInference, CheckpointRetention, EvaluationKind, EvaluationTrace
 from pystan._checkpoint import read_checkpoint
+from pystan.compatibility import (
+    CheckpointNotebookInference,
+    CheckpointRetention,
+    EvaluationKind,
+    EvaluationTrace,
+)
 from tests.test_bridge import fake_model as fake_model
 from tests.test_notebook import widget_stub as widget_stub
 

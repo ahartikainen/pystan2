@@ -2,6 +2,10 @@ name: Documentation
 on:
   workflow_dispatch:
     inputs:
+      publish:
+        description: Publish the validated site to GitHub Pages
+        type: boolean
+        default: false
       include_example_outputs:
         description: Run native Stan tutorials and include actual outputs in the site
         type: boolean
@@ -69,13 +73,13 @@ jobs:
           path: build/docs-site/
           if-no-files-found: error
       - name: Prepare Pages deployment
-        if: github.event_name == 'workflow_dispatch' && github.ref_type == 'branch'
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch'
         uses: actions/upload-pages-artifact@v4
         with:
           path: build/docs-site/
 
   deploy:
-    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'branch'
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10

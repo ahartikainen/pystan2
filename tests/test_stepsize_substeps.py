@@ -5,7 +5,7 @@ import os
 import numpy as np
 import pytest
 
-from pystan import EvaluationKind
+from pystan.compatibility import EvaluationKind
 from tests.test_nuts_substeps import model as model
 
 pytestmark = [
@@ -110,9 +110,10 @@ def test_stepsize_every_probe(model, tmp_path, algorithm, metric):
 
 @pytest.mark.parametrize("algorithm,chains", [("static", 1), ("nuts", 2)])
 def test_stepsize_journal(model, tmp_path, monkeypatch, algorithm, chains):
-    from pystan import CheckpointRetention, _checkpoint_run
+    from pystan import _checkpoint_run
     from pystan._checkpoint import read_checkpoint
     from pystan._sampler_collection import _pack
+    from pystan.compatibility import CheckpointRetention
 
     options = _options(algorithm, "diag_e")
     if chains > 1:

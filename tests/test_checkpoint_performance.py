@@ -8,8 +8,9 @@ from zipfile import ZipFile
 import numpy as np
 import pytest
 
-from pystan import CheckpointRetention, EvaluationTrace, _checkpoint, _checkpoint_run
+from pystan import _checkpoint, _checkpoint_run
 from pystan._sampler_collection import _TaskPool
+from pystan.compatibility import CheckpointRetention, EvaluationTrace
 from tests.test_bridge import fake_model as fake_model
 
 

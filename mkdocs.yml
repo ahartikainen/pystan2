@@ -33,6 +33,18 @@ theme:
       accent: teal
       toggle:
         icon: material/brightness-4
+        name: Switch to night mode
+    - scheme: slate
+      primary: black
+      accent: teal
+      toggle:
+        icon: material/weather-night
+        name: Switch to Stan theme
+    - scheme: default
+      primary: red
+      accent: red
+      toggle:
+        icon: material/palette
         name: Follow system preference
   features:
     - navigation.tabs
@@ -70,20 +82,36 @@ validation:
 nav:
   - Home: README.md
   - Learn:
-      - Getting started: docs/index.md
-      - Normal mean: docs/normal.md
-      - Eight Schools: docs/eight-schools.md
-      - Linear regression: docs/regression.md
-      - Jupyter notebooks: docs/notebooks.md
-      - Executed tutorial results: docs/example-results.md
-  - Workflows:
-      - Working with results: docs/results.md
-      - Interactive inference: docs/workflows.md
+      - Start here: docs/quickstart.md
+      - Installation: docs/index.md
+      - Compilation and data: docs/inputs.md
+      - Inference methods: docs/inference.md
+      - Results and ArviZ: docs/analysis.md
+      - Tutorials (compatibility API):
+          - Normal mean: docs/normal.md
+          - Eight Schools: docs/eight-schools.md
+          - Linear regression: docs/regression.md
+          - Jupyter notebooks: docs/notebooks.md
+          - Executed tutorial results: docs/example-results.md
+  - Advanced:
+      - Execution and checkpoints: docs/execution.md
+      - Live progress and diagnostics: docs/observability.md
+      - Numerical interfaces: docs/numerical.md
+      - User-defined functions: docs/extensions.md
+      - External samplers: docs/external-samplers.md
+      - Timing and benchmarking: docs/timing.md
+  - Interoperability:
+      - Stan and R exchange: docs/interoperability.md
+      - PyStan 2 and 3 interfaces: docs/compatibility-guide.md
+      - PosteriorDB: docs/posteriordb.md
   - Reference:
-      - Technical reference: docs/reference.md
-      - Standalone function derivatives: docs/function-gradients.md
+      - Modern API contract: docs/modern-api.md
       - Generated Python API: docs/api-index.md
-      - Compatibility: API_COMPATIBILITY.md
+      - Technical reference (compatibility): docs/reference.md
+      - Standalone derivatives (compatibility): docs/function-gradients.md
+      - Advanced native workflows (compatibility): docs/workflows.md
+      - Storage and results (compatibility): docs/results.md
+      - Compatibility contract: API_COMPATIBILITY.md
   - Development:
       - Validation: VALIDATION.md
       - Performance benchmarks: benchmarks/paired-windows-2026-12-08.md

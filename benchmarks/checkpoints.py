@@ -14,8 +14,9 @@ from threading import Event, Thread
 
 import numpy as np
 
-from pystan import CheckpointRetention, StanModel, _build
+from pystan import _build
 from pystan._checkpoint import read_checkpoint
+from pystan.compatibility import CheckpointRetention, StanModel
 
 from .sampling import MODEL
 

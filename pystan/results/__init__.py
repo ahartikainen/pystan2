@@ -1,25 +1,23 @@
-"""Method-specific public result types (legacy imports remain supported)."""
+"""Modern, method-specific inference results."""
 
-from .._restarts import InferenceRuns
-from ..fit import (
-    StanFit,
-    StanFixedParam,
-    StanGeneratedQuantities,
-    StanLaplace,
-    StanMCMC,
-    StanOptimization,
-    StanPathfinder,
-    StanVariational,
+from .._modern_results import (
+    FixedParamResult,
+    GeneratedQuantitiesResult,
+    InferenceResult,
+    LaplaceResult,
+    OptimizeResult,
+    PathfinderResult,
+    SampleResult,
+    VariationalResult,
 )
 
 __all__ = [
-    "InferenceRuns",
-    "StanFit",
-    "StanMCMC",
-    "StanFixedParam",
-    "StanOptimization",
-    "StanVariational",
-    "StanLaplace",
-    "StanPathfinder",
-    "StanGeneratedQuantities",
+    "InferenceResult",
+    "SampleResult",
+    "FixedParamResult",
+    "OptimizeResult",
+    "VariationalResult",
+    "PathfinderResult",
+    "LaplaceResult",
+    "GeneratedQuantitiesResult",
 ]

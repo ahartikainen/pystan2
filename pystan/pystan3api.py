@@ -1,6 +1,6 @@
 """Selected PyStan 3-style interfaces backed by this in-process StanModel.
 
-Use ``from pystan import pystan3api as stan``. This does not install or
+Use ``from pystan.compatibility import pystan3api as stan``. This does not install or
 replace the top-level ``stan`` package, start httpstan, or emulate its HTTP API.
 """
 

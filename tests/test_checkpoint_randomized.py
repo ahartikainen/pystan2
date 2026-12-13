@@ -11,9 +11,9 @@ import struct
 import numpy as np
 import pytest
 
-from pystan import StanModel
 from pystan._checkpoint import read_checkpoint, write_checkpoint
 from pystan._sampler_collection import _pack
+from pystan.compatibility import StanModel
 from tests import test_pathfinder_substeps, test_wolfe_substeps
 from tests.test_advi_mc_substeps import _CODE as ADVI_CODE
 from tests.test_nuts_substeps import _CODE as HMC_CODE
@@ -350,7 +350,7 @@ def _commit_with_fault(run, action, monkeypatch):
 
 @pytest.mark.parametrize("algorithm", ["static", "nuts"])
 def test_randomized_journal_recovery(hmc_model, tmp_path, monkeypatch, algorithm):
-    from pystan import CheckpointRetention
+    from pystan.compatibility import CheckpointRetention
 
     rng = np.random.default_rng(907)
     data = {"bound": 0.8}

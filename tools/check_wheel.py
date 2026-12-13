@@ -13,6 +13,9 @@ import pathlib
 import sys
 import pystan
 from pystan import _native
+from pystan.compatibility import StanModel
+assert not hasattr(pystan, "StanModel")
+assert StanModel is not None
 
 root = pathlib.Path(sys.prefix).resolve()
 assert pathlib.Path(pystan.__file__).resolve().is_relative_to(root)
@@ -24,11 +27,11 @@ assert (pathlib.Path(pystan.__file__).parent / "_cpp" / "stan.mk").is_file()
 assert (pathlib.Path(pystan.__file__).parent / "_function_cpp" / "standalone.hpp").is_file()
 print(pystan.__version__, pystan.__file__)
 if sys.argv[1] == "native":
-    model = pystan.StanModel(model_code="parameters { real mu; } model { mu ~ normal(0, 1); }", build_jobs=2)
-    fit = model.sample(chains=1, iter_warmup=40, iter_sampling=20, seed=18)
-    assert fit.variable("mu").shape == (20, 1)
+    model = pystan.compile_model("parameters { real mu; } model { mu ~ normal(0, 1); }", build_jobs=2)
+    fit = model.bind().sample(chains=1, warmup=40, draws=20, seed=18)
+    assert fit["mu"].shape == (1, 20)
     import numpy as np
-    assert np.isfinite(fit.draws()).all()
+    assert np.isfinite(fit["mu"]).all()
     functions = pystan.compile_functions("functions { real twice(real x) { return 2*x; } }")
     assert functions.twice(3) == 6.0
 """

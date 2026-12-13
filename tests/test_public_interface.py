@@ -4,7 +4,8 @@ import threading
 import numpy as np
 import pytest
 
-from pystan import CancellationToken, diagnostics, misc, pystan3api
+from pystan import CancellationToken
+from pystan.compatibility import diagnostics, misc, pystan3api
 from pystan.fit import NUTS_COLUMNS, StanMCMC, _Layout
 
 
@@ -86,7 +87,7 @@ def test_async_wrappers(monkeypatch):
 
 
 def test_adapter_csv_loading(tmp_path):
-    from pystan import pystan2api
+    from pystan.compatibility import pystan2api
 
     layout = _Layout(["mu"], [()], ["mu"], NUTS_COLUMNS)
     raw = np.asfortranarray(np.zeros((5, 2, len(layout.columns))))

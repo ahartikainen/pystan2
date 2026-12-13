@@ -475,6 +475,25 @@ class BoundModel {
     call([&](char* e, size_t c) { return unconstrain_array_(model_.get(), xp, n, p, num_params, e, c); });
     return out;
   }
+  // Reconstruct unconstrained coordinates from constrained draw rows. This
+  // does not retain the original floating-point sampler state.
+  py::array_t<double> unconstrain_batch(const Vector& x) {
+    auto nc = num_constrained(false, false);
+    if (x.ndim() != 2 || static_cast<size_t>(x.shape(1)) != nc)
+      throw py::value_error("Expected a (draws, constrained parameters) array");
+    const auto rows = x.shape(0), n = static_cast<py::ssize_t>(num_params);
+    py::array_t<double> out(py::array::ShapeContainer{rows, n});
+    const auto* xp = x.data(); auto* dst = out.mutable_data();
+    call([&](char* error, size_t cap) {
+      for (py::ssize_t i = 0; i < rows; ++i) {
+        int code = unconstrain_array_(model_.get(), nc ? xp+i*nc : xp, nc,
+            num_params ? dst+i*num_params : dst, num_params, error, cap);
+        if (code) return code;
+      }
+      return 0;
+    });
+    return out;
+  }
   // Process all constrained draws under one native lock and GIL release.
   // Input is (chain, draw, constrained parameter) in C order; output is
   // (draw, chain, column) in Fortran order, directly usable by StanFit.
@@ -1251,6 +1270,7 @@ PYBIND11_MODULE(_native, m) {
       .def("batch", &BoundModel::batch)
       .def("unconstrain", &BoundModel::unconstrain)
       .def("unconstrain_array", &BoundModel::unconstrain_array)
+      .def("unconstrain_batch", &BoundModel::unconstrain_batch)
       .def("constrain", &BoundModel::constrain)
       .def("generated_batch", &BoundModel::generated_batch);
   py::class_<NativeAlgorithm>(m, "NativeAlgorithm")

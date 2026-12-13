@@ -5,7 +5,8 @@ import builtins
 import numpy as np
 import pytest
 
-from pystan import (
+from pystan._result_io import archive_tree, from_archive_tree
+from pystan.compatibility import (
     SamplingTuning,
     StanFit,
     StanFixedParam,
@@ -17,7 +18,6 @@ from pystan import (
     StanVariational,
     load_fit,
 )
-from pystan._result_io import archive_tree, from_archive_tree
 from pystan.fit import (
     FIXED_COLUMNS,
     LAPLACE_COLUMNS,

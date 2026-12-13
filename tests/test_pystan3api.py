@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
 
-from pystan import StanMCMC
-from pystan import pystan3api as stan
+from pystan.compatibility import StanMCMC
+from pystan.compatibility import pystan3api as stan
 from pystan.fit import NUTS_COLUMNS, _Layout
 
 

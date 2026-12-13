@@ -10,7 +10,8 @@ from pathlib import Path
 
 import numpy as np
 
-from pystan import StanModel, __version__
+from pystan import __version__
+from pystan.compatibility import StanModel
 
 CODE = """parameters { real x; real<lower=0> s; vector[0] empty; }
     model { target += -0.5*square(x) - 0.1*square(square(x)); s ~ exponential(1); }"""

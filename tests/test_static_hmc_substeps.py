@@ -9,8 +9,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from pystan import CheckpointNotebookInference, CheckpointRetention, EvaluationKind, load_checkpoint
 from pystan._checkpoint import canonical_json, digest, read_checkpoint, write_checkpoint
+from pystan.compatibility import (
+    CheckpointNotebookInference,
+    CheckpointRetention,
+    EvaluationKind,
+    load_checkpoint,
+)
 from tests.test_bridge import fake_model as fake_model
 from tests.test_notebook import widget_stub as widget_stub
 
@@ -238,7 +243,8 @@ def test_process_exit_inside_substep_publication(fake_model, tmp_path):
         saved = read_checkpoint(run.checkpoint_path)[1]
     script = """
 import os, sys
-from pystan import StanModel, _native, _checkpoint_run
+from pystan.compatibility import StanModel
+from pystan import _native, _checkpoint_run
 model = object.__new__(StanModel)
 model.model_code = model.model_name = 'fixture'
 model._library = _native.Library(sys.argv[1])
@@ -404,7 +410,8 @@ def test_multichain_partial_process_exit_and_cursor(fake_model, tmp_path):
         assert run.state_at(2)[1].trajectory_ready
     script = """
 import os, sys
-from pystan import StanModel, _native, _checkpoint_run
+from pystan.compatibility import StanModel
+from pystan import _native, _checkpoint_run
 model = object.__new__(StanModel)
 model.model_code = model.model_name = 'fixture'
 model._library = _native.Library(sys.argv[1])

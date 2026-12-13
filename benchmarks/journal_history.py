@@ -11,8 +11,9 @@ from time import perf_counter
 
 import numpy as np
 
-from pystan import CheckpointRetention, StanModel, _build
+from pystan import _build
 from pystan._checkpoint import digest, read_checkpoint
+from pystan.compatibility import CheckpointRetention, StanModel
 
 from .checkpoints import _draw_digest, _storage
 from .memory_stress import MODEL

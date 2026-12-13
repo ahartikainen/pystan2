@@ -317,7 +317,7 @@ def environment():
 
     import psutil
 
-    import pystan
+    import pystan.compatibility as pystan
 
     processor = os.getenv("PROCESSOR_IDENTIFIER") or platform.processor()
     if platform.system() == "Linux" and Path("/proc/cpuinfo").is_file():
@@ -353,7 +353,7 @@ def environment():
 def run_case(args):
     import numpy as np
 
-    import pystan
+    import pystan.compatibility as pystan
 
     if (
         args.repeats < 1

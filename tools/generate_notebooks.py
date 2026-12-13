@@ -15,7 +15,7 @@ def notebook(name, title, explanation, cells):
         ),
         (
             "code",
-            "import numpy as np\nimport pystan\nimport arviz as az\nimport matplotlib.pyplot as plt",
+            "import numpy as np\nimport pystan.compatibility as pystan\nimport arviz as az\nimport matplotlib.pyplot as plt",
         ),
         ("code", f"model_code = {code!r}\nmodel = pystan.StanModel(model_code=model_code)"),
         *cells,

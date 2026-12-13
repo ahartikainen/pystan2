@@ -5,7 +5,7 @@ import builtins
 import numpy as np
 import pytest
 
-import pystan
+import pystan.compatibility as pystan
 from pystan.fit import NUTS_COLUMNS, StanFixedParam, StanMCMC, StanVariational, _Layout
 
 

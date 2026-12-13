@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from pystan import BuildError, compile_functions
+from pystan import BuildError
 from pystan._function_gradient import (
     GradientCompiler,
     _active_arguments,
@@ -14,6 +14,7 @@ from pystan._function_gradient import (
     _hessian_dispatch,
 )
 from pystan._functions import StanFunction, _wrappers
+from pystan.compatibility import compile_functions
 
 CPP = """
 // [[stan::function]]

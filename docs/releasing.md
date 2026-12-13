@@ -61,7 +61,7 @@ The modern interface returns ordered draw/chain arrays. To preserve the core
 historical extraction convention, explicitly import `pystan.pystan2api`:
 
 ```python
-from pystan import pystan2api as legacy
+from pystan.compatibility import pystan2api as legacy
 
 model = legacy.StanModel(model_code="parameters { real mu; } model { mu ~ normal(0, 1); }")
 fit = model.sampling(chains=4, iter=2000, warmup=1000)
@@ -71,7 +71,7 @@ mu = fit.extract()["mu"]
 The PyStan 3-style data-bound adapter is an independent namespace:
 
 ```python
-from pystan import pystan3api as stan
+from pystan.compatibility import pystan3api as stan
 
 model = stan.build("parameters { real mu; } model { mu ~ normal(0, 1); }", random_seed=42)
 fit = model.sample(num_chains=4, num_samples=1000, num_warmup=1000)

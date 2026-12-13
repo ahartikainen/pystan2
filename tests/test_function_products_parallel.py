@@ -8,7 +8,6 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pytest
 
-from pystan import compile_functions
 from pystan._function_gradient import GradientCompiler, _gradient_dispatch, _jvp_dispatch
 from pystan._functions import (
     StanFunction,
@@ -21,6 +20,7 @@ from pystan._functions import (
     _wire_size,
     _wrappers,
 )
+from pystan.compatibility import compile_functions
 
 CPP = """
 // [[stan::function]]

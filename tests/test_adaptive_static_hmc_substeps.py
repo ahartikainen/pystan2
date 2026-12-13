@@ -10,8 +10,8 @@ import threading
 import numpy as np
 import pytest
 
-from pystan import CheckpointNotebookInference, CheckpointRetention, StanModel
 from pystan._checkpoint import canonical_json, digest, read_checkpoint
+from pystan.compatibility import CheckpointNotebookInference, CheckpointRetention, StanModel
 from tests.test_notebook import widget_stub as widget_stub
 
 pytestmark = [
@@ -131,7 +131,8 @@ def test_adaptive_static_journal_recovery(model, tmp_path):
             run.advance(1, leapfrog_block_size=1)
     script = """
 import os, sys
-from pystan import StanModel, _checkpoint_run
+from pystan.compatibility import StanModel
+from pystan import _checkpoint_run
 model = StanModel(model_code=sys.argv[1], build_jobs=1, services="static_hmc")
 with model.resume_run(sys.argv[2]) as run:
     assert run.state.warmup_completed == 9 and run.state.trajectory_in_flight

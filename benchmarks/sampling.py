@@ -9,7 +9,8 @@ from pathlib import Path
 
 import numpy as np
 
-from pystan import StanModel, _build
+from pystan import _build
+from pystan.compatibility import StanModel
 
 MODEL = """
 data { int<lower=2> K; int<lower=1> N; cholesky_factor_cov[K] L; }

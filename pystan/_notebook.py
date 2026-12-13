@@ -200,7 +200,9 @@ def _progress_html(events):
     )
 
 
-def _trace_html(name, tails, missing, *, method="sample"):
+def _trace_html(
+    name, tails, missing, *, method="sample", record_label=None, axis_label=None, task_label=None
+):
     is_history = method in _HISTORY_METHODS
     kind = (
         "optimizer states"
@@ -217,6 +219,9 @@ def _trace_html(name, tails, missing, *, method="sample"):
         if method == "optimize":
             axis = "Evaluation"
     label = "Path" if method == "pathfinder" else "Run" if is_history else "Chain"
+    kind = record_label or kind
+    axis = axis_label or axis
+    label = task_label or label
     if missing:
         return f"<p>Column {escape(name)} is not present in the saved output.</p>"
     finite = [(i, v) for points in tails.values() for i, v in points if np.isfinite(v)]

@@ -8,10 +8,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from pystan import CancellationToken, InferenceCancelled, NotebookInference
+from pystan import CancellationToken, InferenceCancelled
 from pystan._cancel import bind_cancel
 from pystan._notebook import _Job, _normalize, _progress_html, _trace_html
 from pystan._progress import DrawBatch, HistoryBatch, ProgressEvent
+from pystan.compatibility import NotebookInference
 
 
 def test_cancel_token():
@@ -386,7 +387,7 @@ def test_widget_comms_in_real_kernel(widgets):
         setup = (
             "import threading, asyncio\n"
             "from pystan._notebook import _Job\n"
-            "from pystan import NotebookInference, InferenceCancelled\n"
+            "from pystan.compatibility import NotebookInference, InferenceCancelled\n"
             "from pystan._progress import ProgressEvent\n"
             "class Demo:\n"
             "    def optimize(self, data, *, iter, progress, cancel_token):\n"

@@ -10,7 +10,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from pystan import CheckpointRetention, _checkpoint, _checkpoint_run, _draw_segments, _verification
+from pystan import _checkpoint, _checkpoint_run, _draw_segments, _verification
+from pystan.compatibility import CheckpointRetention
 from tests.test_bridge import fake_model as fake_model
 
 pytestmark = pytest.mark.bridge
@@ -146,7 +147,8 @@ def test_consolidation_process_exit(fake_model, tmp_path, boundary):
     code = """
 import os, sys
 from pathlib import Path
-from pystan import StanModel, _native, _draw_segments
+from pystan.compatibility import StanModel
+from pystan import _native, _draw_segments
 model = object.__new__(StanModel)
 model.model_code = model.model_name = 'fixture'
 model._library = _native.Library(sys.argv[1])

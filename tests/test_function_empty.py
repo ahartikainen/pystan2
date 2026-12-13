@@ -5,7 +5,6 @@ import os
 import numpy as np
 import pytest
 
-from pystan import StanModel
 from pystan._function_gradient import GradientCompiler
 from pystan._functions import (
     StanFunction,
@@ -17,6 +16,7 @@ from pystan._functions import (
     _type,
     _wrappers,
 )
+from pystan.compatibility import StanModel
 
 
 @pytest.mark.parametrize(
