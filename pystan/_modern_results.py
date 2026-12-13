@@ -90,6 +90,31 @@ class InferenceResult(Mapping):
     def history_array(self):
         return self._fit.history_array
 
+    @property
+    def trace_array(self):
+        """Native detailed records, or None if not captured."""
+        raw = self._fit.trace_array
+        if raw is None:
+            return None
+        result = np.asarray(raw).view()
+        result.setflags(write=False)
+        return result
+
+    @property
+    def trace_columns(self):
+        """Column names for the captured native inner records."""
+        return self._fit.trace_columns
+
+    @property
+    def trace_seen(self):
+        """Number of eligible records emitted by the native trace sink."""
+        return self._fit.trace_seen
+
+    @property
+    def trace_truncated(self):
+        """Whether the native capture budget omitted records."""
+        return self._fit.trace_truncated
+
     def to_datatree(self, **kwargs):
         """Complete labeled inference groups, independent of ArviZ."""
         return self._fit.to_datatree(**kwargs)

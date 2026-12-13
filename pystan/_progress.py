@@ -2,6 +2,7 @@
 
 import io
 import logging
+import time
 from dataclasses import dataclass, field
 from html import escape
 
@@ -71,6 +72,26 @@ def _metrics_text(metrics):
         f"{key}={value:.4g}" if isinstance(value, float) else f"{key}={value}"
         for key, value in metrics.items()
     )
+
+
+_MODES = {
+    "auto",
+    "tqdm",
+    "console",
+    "notebook",
+    "html",
+    "plain",
+    "logging",
+    "rich",
+    "rich-notebook",
+    "rich-widget",
+}
+
+
+def validate_progress(mode):
+    if mode is not False and mode is not None and mode is not True and not callable(mode):
+        if not isinstance(mode, str) or mode not in _MODES:
+            raise ValueError("Invalid progress mode")
 
 
 class _RichRenderer:
@@ -151,12 +172,26 @@ class _RichRenderer:
     def update(self, event):
         from rich.markup import escape as rich_escape
 
+        if event.chain_id not in self.tasks:
+            self.tasks[event.chain_id] = self.progress.add_task(
+                f"{self.label} {event.chain_id}", total=event.total, count="", metrics=""
+            )
         count = str(event.completed) if event.total is None else f"{event.completed}/{event.total}"
         total = event.total
         if event.phase == "done" and total is None:
             total = max(event.completed, 1)
+        task_id = self.tasks[event.chain_id]
+        # Rich's update(total=None) preserves an old total. Replace a task
+        # when its counter resets or a previously known total becomes unknown.
+        previous = next(t for t in self.progress.tasks if t.id == task_id)
+        if event.completed < previous.completed or (total is None and previous.total is not None):
+            self.progress.remove_task(task_id)
+            task_id = self.progress.add_task(
+                f"{self.label} {event.chain_id}", total=total, count="", metrics=""
+            )
+            self.tasks[event.chain_id] = task_id
         self.progress.update(
-            self.tasks[event.chain_id],
+            task_id,
             completed=event.completed,
             total=total,
             description=rich_escape(f"{self.label} {event.chain_id} {event.phase}"),
@@ -178,32 +213,24 @@ class _RichRenderer:
 class ProgressReporter:
     """Render on the calling thread, never the native inference threads."""
 
-    def __init__(self, mode, ids, total, *, method="sample"):
+    def __init__(self, mode, ids, total, *, method="sample", min_interval=0.0):
+        validate_progress(mode)
         if mode is True:
             mode = "auto"
         self.enabled = mode is not False and mode is not None
         self.callback = mode if callable(mode) else None
         self.bars = {}
+        self.tqdm = None
         self.mode = mode
         self.html = None
         self.rich = None
         self.events = {}
+        self._interval = min_interval
+        self._last_rendered = {}
+        self._pending = {}
         self.label = "Chain" if method in {"sample", "fixed_param"} else "Run"
         if not self.enabled or self.callback:
             return
-        if mode not in {
-            "auto",
-            "tqdm",
-            "console",
-            "notebook",
-            "html",
-            "plain",
-            "logging",
-            "rich",
-            "rich-notebook",
-            "rich-widget",
-        }:
-            raise ValueError("Invalid progress mode")
         if mode in {"rich", "rich-notebook", "rich-widget"}:
             try:
                 self.rich = _RichRenderer(mode, ids, total, self.label)
@@ -228,6 +255,7 @@ class ProgressReporter:
                     raise ImportError("Install pystan[progress] for tqdm") from None
                 self.mode = "plain"
             else:
+                self.tqdm = tqdm
                 try:
                     for position, chain in enumerate(ids):
                         self.bars[chain] = tqdm(
@@ -242,10 +270,37 @@ class ProgressReporter:
             return
         if self.callback:
             self.callback(event)
-        elif self.rich:
+            return
+        if self._interval and self.mode not in {"plain", "logging"}:
+            now = time.monotonic()
+            previous = self._last_rendered.get(event.chain_id)
+            if (
+                previous is not None
+                and event.phase == previous[1]
+                and event.phase != "done"
+                and now - previous[0] < self._interval
+            ):
+                self._pending[event.chain_id] = event
+                return
+            self._pending.pop(event.chain_id, None)
+            self._last_rendered[event.chain_id] = (now, event.phase)
+        self._render(event)
+
+    def _render(self, event):
+        if self.rich:
             self.rich.update(event)
-        elif event.chain_id in self.bars:
+        elif self.tqdm is not None:
+            if event.chain_id not in self.bars:
+                self.bars[event.chain_id] = self.tqdm(
+                    total=event.total,
+                    desc=f"{self.label} {event.chain_id}",
+                    position=len(self.bars),
+                )
             bar = self.bars[event.chain_id]
+            # Durable jobs may restart a phase counter or change a known total.
+            if event.completed < bar.n:
+                bar.reset(total=event.total)
+            bar.total = event.total
             bar.set_description_str(f"{self.label} {event.chain_id} {event.phase}", refresh=False)
             if event.metrics:
                 bar.set_postfix_str(_metrics_text(event.metrics), refresh=False)
@@ -279,9 +334,16 @@ class ProgressReporter:
                 print(text)
 
     def close(self):
-        for bar in self.bars.values():
-            bar.close()
-        self.bars.clear()
-        if self.rich:
-            self.rich.close()
-            self.rich = None
+        # Flush the latest coalesced counters before closing a display.
+        pending, self._pending = self._pending, {}
+        try:
+            for event in pending.values():
+                self._render(event)
+        finally:
+            for bar in self.bars.values():
+                bar.close()
+            self.bars.clear()
+            self.tqdm = None
+            if self.rich:
+                self.rich.close()
+                self.rich = None

@@ -132,7 +132,7 @@ print(az.summary(fit.to_arviz()))
 
 [Data and compilation](docs/inputs.md) · [Numerical interfaces](docs/numerical.md) ·
 [User-defined functions](docs/extensions.md) · [External samplers](docs/external-samplers.md) ·
-[Timing and performance](docs/timing.md) · [CmdStan and R exchange](docs/interoperability.md) ·
+[Live progress and diagnostics](docs/observability.md) · [Timing and performance](docs/timing.md) · [CmdStan and R exchange](docs/interoperability.md) ·
 [PosteriorDB](docs/posteriordb.md) · [PyStan 2 and 3 adapters](docs/compatibility-guide.md) ·
 [Generated API index](docs/api-index.md)
 

@@ -68,3 +68,6 @@ A native trace is bounded recorded evaluation events; it may omit events after t
 ## Partial results without exact continuation
 
 The compatibility `InferenceSession`, `BatchJournal`, `read_partial`, `read_batches`, `open_history`, notebook helpers and independent restarts expose existing streamed outputs. They are useful for postmortem analysis, not a way to turn an arbitrary service into a native state checkpoint. Use the [original interactive workflows](workflows.md) for journal verification, retention, recovery, notebook examples, histories, stateful substeps and tuning transfer. See [compatibility guide](compatibility-guide.md) for imports.
+
+See [live progress and diagnostics](observability.md) for telemetry levels, the
+notebook dashboard, partial draw snapshots and native event export.

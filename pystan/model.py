@@ -2066,6 +2066,15 @@ class StanModel:
                 if "cancel_token" in options:
                     raise ValueError("Specify the parent cancel_token only")
                 options["cancel_token"] = cancel_token
+            if "progress" not in options and progress:
+                if callable(progress):
+                    from dataclasses import replace
+
+                    options["progress"] = lambda event: progress(
+                        replace(event, phase=f"mode:{event.phase}", method="laplace_mode")
+                    )
+                else:
+                    options["progress"] = progress
             mode = self.optimize(data, seed=seed, jacobian=jacobian, **options)
         if isinstance(mode, StanOptimization):
             fingerprint = mode.metadata.get("model_fingerprint")
@@ -2246,7 +2255,9 @@ class StanModel:
         fit._inference_settings["threads"] = _int(threads, "threads", 1)
         return self._record_result_provenance(fit.set_labels(coords=coords, dims=dims))
 
-    def generate_quantities(self, data=None, *, previous_fit, seed=None):
+    def generate_quantities(
+        self, data=None, *, previous_fit, seed=None, chunk_rows=None, on_chunk=None
+    ):
         """Evaluate transformed parameters and generated quantities on existing draws."""
         timer = _service_timer("generated_quantities")
         if not isinstance(previous_fit, (StanFit, StanOptimization)):
@@ -2278,7 +2289,30 @@ class StanModel:
         )
         if timer is not None:
             timer.mark("prepare_points_and_seeds_seconds")
-        output = bound._native.generated_batch(points, seeds)
+        if on_chunk is not None and not callable(on_chunk):
+            raise TypeError("on_chunk must be callable")
+        if chunk_rows is None:
+            output = bound._native.generated_batch(points, seeds)
+            if on_chunk is not None:
+                on_chunk(rows * chains, rows * chains)
+        else:
+            step = _int(chunk_rows, "chunk_rows", 1)
+            if on_chunk is not None:
+                on_chunk(0, rows * chains)
+            output = None
+            for start in range(0, rows, step):
+                stop = min(rows, start + step)
+                block = bound._native.generated_batch(
+                    np.ascontiguousarray(points[:, start:stop]),
+                    np.ascontiguousarray(seeds[:, start:stop]),
+                )
+                if output is None:
+                    output = np.empty((rows, chains, block.shape[2]), dtype=np.float64, order="F")
+                output[start:stop] = block
+                if on_chunk is not None:
+                    on_chunk(stop * chains, rows * chains)
+            if output is None:
+                output = bound._native.generated_batch(points, seeds)
         if timer is not None:
             timer.mark("native_batch_seconds")
         fit = StanGeneratedQuantities(

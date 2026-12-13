@@ -95,6 +95,7 @@ nav:
           - Executed tutorial results: docs/example-results.md
   - Advanced:
       - Execution and checkpoints: docs/execution.md
+      - Live progress and diagnostics: docs/observability.md
       - Numerical interfaces: docs/numerical.md
       - User-defined functions: docs/extensions.md
       - External samplers: docs/external-samplers.md

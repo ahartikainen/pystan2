@@ -19,6 +19,7 @@ from ._cancel import CancellationToken, InferenceCancelled
 from ._checkpoint import canonical_json
 from ._modern_results import _wrap_result
 from ._progress import ProgressReporter
+from ._telemetry import _config, _TelemetryBuffer
 from ._timing import _attach_timing, _Timer
 
 
@@ -81,8 +82,10 @@ def _history_batch(batch):
 
 
 class _LiveObservations:
-    def __init__(self):
+    def __init__(self, telemetry="basic"):
         self._lock = RLock()
+        self._telemetry_config = _config(telemetry)
+        self._telemetry = _TelemetryBuffer(self._telemetry_config)
         self._progress = {}
         # Bounded live history, not a second complete copy of inference output.
         self._history = deque(maxlen=32)
@@ -95,19 +98,49 @@ class _LiveObservations:
 
     @property
     def history(self):
-        """Recent immutable history batches (at most 32); full history is in results/journal."""
+        """Recent immutable history batches (at most 32); detailed runs share the telemetry budget."""
         with self._lock:
+            if self._telemetry_config.level != "basic":
+                return tuple(
+                    batch for category, batch in self._telemetry.records if category == "history"
+                )[-32:]
             return tuple(self._history)
+
+    @property
+    def telemetry(self):
+        """Bounded recent observations; not a complete inference result."""
+        with self._lock:
+            return self._telemetry.snapshot(self.progress)
+
+    @property
+    def partial_draws(self):
+        """Recent published draw batches, including their original row offsets."""
+        return self.telemetry.draws
+
+    def dashboard(self, *, columns=None, refresh=0.25, max_points=250):
+        """Display an optional notebook dashboard on the caller's asyncio loop."""
+        from ._live_dashboard import LiveDashboard
+
+        return LiveDashboard(self, columns=columns, refresh=refresh, max_points=max_points).show()
+
+    def _observe_batch(self, category, batch):
+        with self._lock:
+            self._telemetry.add(category, batch)
 
     def _observe(self, event):
         with self._lock:
             self._progress[event.run_id] = deepcopy(event)
+            self._telemetry.observe(event)
 
     def _observe_history(self, batch):
         # Backend supplies detached read-only rows. Keep only the recent tail,
         # bounded by both number of batches and bytes (one row may be larger).
         with self._lock:
-            self._history.append(_history_batch(batch))
+            batch = _history_batch(batch)
+            if self._telemetry_config.level != "basic":
+                self._telemetry.add("history", batch)
+                return
+            self._history.append(batch)
             while (
                 len(self._history) > 1 and sum(b.values.nbytes for b in self._history) > 8 * 1024**2
             ):
@@ -122,8 +155,8 @@ class InferenceRun(_LiveObservations):
     does not cancel the underlying work if the asyncio waiter is cancelled.
     """
 
-    def __init__(self, method, operation, *, token=None, timing="basic"):
-        super().__init__()
+    def __init__(self, method, operation, *, token=None, timing="basic", telemetry="basic"):
+        super().__init__(telemetry)
         self.method = method
         self._token = token if token is not None else CancellationToken()
         if not isinstance(self._token, CancellationToken):
@@ -220,18 +253,38 @@ class InferenceRun(_LiveObservations):
         self.close()
 
 
-def start_service(method, call, options, *, timing="basic"):
+def start_service(method, call, options, *, timing="basic", telemetry="basic"):
     """Reuse the existing progress callbacks, cancellation and result wrappers."""
+    config = _config(telemetry)
+    detailed = config.level != "basic"
     options = dict(options)
+    if config.level == "trace" and method not in {"optimize", "variational", "pathfinder"}:
+        raise ValueError(
+            "Native trace telemetry is available for optimize, variational and pathfinder; use a checkpoint run for sampling traces"
+        )
+    if config.level == "trace" and method == "optimize":
+        options.setdefault("max_evaluations", config.native_trace_limit)
+    if config.level == "trace" and method == "variational":
+        options.setdefault(
+            "state_stride",
+            max(1, (options["iter"] + config.native_trace_limit - 1) // config.native_trace_limit),
+        )
     token = options.pop("cancel_token", None)
     progress = options.pop("progress", False)
     history = options.get("on_history")
     draw_callback = options.get("on_draws")
-    sampling_history = method == "sample" and options.pop("_live_sample_history", False)
+    trace_callback = options.get("on_trace")
+    sampling_history = method == "sample" and (
+        options.pop("_live_sample_history", False) or detailed
+    )
+    # Avoid leaking a facade-only option on non-sampling services.
+    options.pop("_live_sample_history", None)
+    capture_draws = detailed and method in {"sample", "variational", "pathfinder", "laplace_sample"}
     # No extra full history capture by default: native optimize/Laplace only
     # record it if requested; ADVI/Pathfinder retain their existing defaults.
     capture_history = method in {"optimize", "variational", "pathfinder", "laplace_sample"} and (
-        options.get("save_history", method == "variational")
+        (detailed and method != "laplace_sample")
+        or options.get("save_history", method == "variational")
         or history is not None
         or options.get("history_path") is not None
     )
@@ -245,7 +298,7 @@ def start_service(method, call, options, *, timing="basic"):
 
             ids = _chain_ids(opts["chains"], opts.get("chain_ids"))
             total = opts["iter_warmup"] + opts["iter_sampling"]
-        reporter = ProgressReporter(progress, ids, total, method=method)
+        reporter = ProgressReporter(progress, ids, total, method=method, min_interval=0.25)
 
         def observe(event):
             run._observe(event)
@@ -256,7 +309,18 @@ def start_service(method, call, options, *, timing="basic"):
             if history is not None:
                 history(batch)
 
+        def observe_trace(batch):
+            run._observe_batch("traces", _history_batch(batch))
+            if trace_callback is not None:
+                trace_callback(batch)
+
         def observe_draws(batch):
+            if capture_draws:
+                run._observe_batch("draws", batch)
+            if not sampling_history:
+                if draw_callback is not None:
+                    draw_callback(batch)
+                return
             # Native sampling publishes its diagnostics before parameter columns.
             from .fit import FIXED_COLUMNS, NUTS_COLUMNS, STATIC_COLUMNS
 
@@ -295,8 +359,11 @@ def start_service(method, call, options, *, timing="basic"):
                 draw_callback(batch)
 
         opts["progress"] = observe
-        if sampling_history:
+        if sampling_history or capture_draws:
             opts["on_draws"] = observe_draws
+        if config.level == "trace" or trace_callback is not None:
+            if method in {"optimize", "variational", "pathfinder"}:
+                opts["on_trace"] = observe_trace
         if capture_history:
             opts["on_history"] = observe_history
         try:
@@ -304,7 +371,9 @@ def start_service(method, call, options, *, timing="basic"):
         finally:
             reporter.close()
 
-    return InferenceRun(method.removesuffix("_sample"), operation, token=token, timing=timing)
+    return InferenceRun(
+        method.removesuffix("_sample"), operation, token=token, timing=timing, telemetry=config
+    )
 
 
 class ResumableRun(_LiveObservations):
@@ -315,8 +384,8 @@ class ResumableRun(_LiveObservations):
     committed boundary, and result() collects only committed output.
     """
 
-    def __init__(self, journal, posterior, *, progress=False, timing="basic"):
-        super().__init__()
+    def __init__(self, journal, posterior, *, progress=False, timing="basic", telemetry="basic"):
+        super().__init__(telemetry)
         self._journal = journal
         self._posterior = posterior
         self._future = None
@@ -328,6 +397,7 @@ class ResumableRun(_LiveObservations):
         self._jobs_timed = 0
         self._job_seconds = 0.0
         self._progress_callback = progress
+        self._reporter = None
         _validate_checkpoint_progress(progress)
         self.method = {
             "sampler": "sample",
@@ -375,13 +445,13 @@ class ResumableRun(_LiveObservations):
                     self._job_timer.observe_commit(event)
         for trace in event.traces:
             self._observe_history(trace)
-        progress = self._progress_callback
+        if self._telemetry_config.level != "basic":
+            for trace in event.evaluations:
+                self._observe_batch("evaluations", trace)
         for task in event.tasks:
             self._observe(task)
-            if callable(progress):
-                progress(task)
-            elif progress:
-                ProgressReporter("plain" if progress is True else progress, (), None).update(task)
+            if self._reporter is not None:
+                self._reporter.update(task)
 
     @property
     def timing(self):
@@ -403,6 +473,49 @@ class ResumableRun(_LiveObservations):
                 "recent_jobs": deepcopy(list(self._job_timings)),
                 "active": self._job_timer.report(status="running") if self._job_timer else None,
             }
+
+    def _close_job_reporter(self, future):
+        with self._job_lock:
+            if future is self._future:
+                self._close_reporter()
+
+    def _close_reporter(self):
+        if self._reporter is not None:
+            self._reporter.close()
+            self._reporter = None
+
+    def iter_draws(self, *, phase="posterior"):
+        """Stream complete committed sampling blocks, without waiting for the job.
+
+        Offsets are relative to the selected phase; no uncommitted trajectory
+        positions or full in-memory fit is manufactured. Each block contains
+        one DrawBatch per chain. Only sampler journals have draw blocks.
+        """
+        from ._progress import DrawBatch
+
+        if phase not in {"posterior", "warmup"}:
+            raise ValueError("phase must be posterior or warmup")
+        records = self._journal._sampling_records()
+        offset = 0
+        shared_cache = {}
+        warmup = (
+            sum(r["rows"] for r in records if r["phase"] == "warmup") if phase == "warmup" else 0
+        )
+        for record in records:
+            if record["phase"] != phase:
+                continue
+            manifest, raw = self._journal._read_draw_fit(record, shared_cache=shared_cache)
+            columns = (*manifest["layout"]["diagnostics"], *manifest["layout"]["flat"])
+            count = record["rows"]
+            for i, chain in enumerate(manifest["chain_ids"]):
+                values = raw[:, i, :].copy()
+                values.setflags(write=False)
+                yield DrawBatch(chain, offset, offset + count, warmup, columns, values, "sample")
+            offset += count
+
+    def posterior_tail(self, column, max_points=250):
+        """Read recent committed posterior rows directly from the journal."""
+        return self._journal.posterior_tail(column, max_points)
 
     def _finish_job_timing(self, future, timer):
         with self._job_lock:
@@ -435,10 +548,25 @@ class ResumableRun(_LiveObservations):
                     raise RuntimeError("Checkpoint run already has an active job")
                 self._future.result()
                 self._finish_job_timing(self._future, self._job_timer)
+            self._close_reporter()
+            if self._telemetry_config.level == "trace" and not options.get("trace_steps", False):
+                options.setdefault("native_trace_limit", self._telemetry_config.native_trace_limit)
             timer = _Timer(phase, self._timing_level)
-            self._future = self._journal.submit(
-                count, phase=phase, block_size=block_size, on_progress=self._on_commit, **options
+            self._reporter = ProgressReporter(
+                self._progress_callback, (), None, method=self.method, min_interval=0.25
             )
+            try:
+                self._future = self._journal.submit(
+                    count,
+                    phase=phase,
+                    block_size=block_size,
+                    on_progress=self._on_commit,
+                    **options,
+                )
+            except BaseException:
+                self._close_reporter()
+                raise
+            self._future.add_done_callback(self._close_job_reporter)
             if self._timing_level != "off":
                 self._job_timer = timer
                 self._future.add_done_callback(
@@ -544,6 +672,8 @@ class ResumableRun(_LiveObservations):
         if current_thread() is self._journal._thread:
             raise RuntimeError("Cannot close a checkpoint run from its own callback")
         self._journal.close()
+        with self._job_lock:
+            self._close_reporter()
 
     def __enter__(self):
         return self
@@ -553,18 +683,28 @@ class ResumableRun(_LiveObservations):
 
 
 def _validate_checkpoint_progress(progress):
-    if progress not in (False, None, True, "plain", "logging") and not callable(progress):
-        raise ValueError(
-            "Checkpoint progress must be False, True, 'plain', 'logging' or a callback"
-        )
+    from ._progress import validate_progress
+
+    validate_progress(progress)
 
 
 def checkpoint_run(
-    posterior, directory, *, method, init, seed, threads, progress, options, timing="basic"
+    posterior,
+    directory,
+    *,
+    method,
+    init,
+    seed,
+    threads,
+    progress,
+    options,
+    timing="basic",
+    telemetry="basic",
 ):
     """Translate common modern names into the explicit engine constructor."""
     timer = _Timer("checkpoint_open", timing)
     _validate_checkpoint_progress(progress)
+    config = _config(telemetry)
     legacy = {
         "jacobian",
         "initials",
@@ -609,7 +749,7 @@ def checkpoint_run(
         directory, posterior.data, method=method, **opts
     )
     try:
-        run = ResumableRun(journal, posterior, progress=progress, timing=timing)
+        run = ResumableRun(journal, posterior, progress=progress, timing=timing, telemetry=config)
         run._open_timing = timer.report()
         return run
     except BaseException:
@@ -617,16 +757,17 @@ def checkpoint_run(
         raise
 
 
-def resume_run(posterior, directory, *, progress=False, timing="basic"):
+def resume_run(posterior, directory, *, progress=False, timing="basic", telemetry="basic"):
     timer = _Timer("checkpoint_restore", timing)
     _validate_checkpoint_progress(progress)
+    config = _config(telemetry)
     if not Path(directory).is_dir():
         raise ValueError(
             "Resume requires a checkpoint journal directory, not a result or state ZIP"
         )
     journal = posterior.model.native_model.resume_run(directory)
     try:
-        run = ResumableRun(journal, posterior, progress=progress, timing=timing)
+        run = ResumableRun(journal, posterior, progress=progress, timing=timing, telemetry=config)
         run._open_timing = timer.report()
         return run
     except BaseException:

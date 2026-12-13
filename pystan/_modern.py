@@ -10,6 +10,7 @@ from ._modern_data import _kind, named_data, pandas_array
 from ._modern_execution import InferenceRun, checkpoint_run, resume_run, start_service
 from ._modern_functions import LogDensity
 from ._modern_results import InferenceResult, OptimizeResult, _wrap_result
+from ._telemetry import _config
 from ._timing import _attach_timing, _service_scope, _Timer
 from .model import StanModel as _StanModel
 from .model import _int, _json_mapping
@@ -294,12 +295,17 @@ class BoundModel:
             theta, include_transformed=transformed, include_generated=generated, seed=seed
         )
 
-    def _infer(self, method, options, *, background=False, timing="basic"):
+    def _infer(self, method, options, *, background=False, timing="basic", telemetry="basic"):
         # Legacy argument spellings are not aliases here. Backend-specific
         # advanced options still pass through unchanged, except for duplicate
         # binding labels or positional data overrides.
         if type(background) is not bool:
             raise TypeError("background must be a bool")
+        config = _config(telemetry)
+        if config.level != "basic" and not background:
+            raise ValueError(
+                "Detailed live telemetry requires background=True; use progress for synchronous runs"
+            )
         timer = _Timer(method.removesuffix("_sample"), timing)
         data, dims, coords = self.data, self.dims, self.coords
         timer.mark("input_snapshot_seconds")
@@ -323,7 +329,7 @@ class BoundModel:
             # but keep callback identities, cancellation tokens and live modes.
             shared = {"progress", "cancel_token", "on_draws", "on_history", "on_trace", "mode"}
             options = {k: v if k in shared else deepcopy(v) for k, v in options.items()}
-            return start_service(method, call, options, timing=timing)
+            return start_service(method, call, options, timing=timing, telemetry=config)
         return call(options)
 
     def sample(
@@ -341,6 +347,7 @@ class BoundModel:
         progress=False,
         background=False,
         timing="basic",
+        telemetry="basic",
         save_history=False,
         **options,
     ):
@@ -376,6 +383,7 @@ class BoundModel:
             ),
             background=background,
             timing=timing,
+            telemetry=telemetry,
         )
 
     def optimize(
@@ -390,6 +398,7 @@ class BoundModel:
         progress=False,
         background=False,
         timing="basic",
+        telemetry="basic",
         **options,
     ):
         """Return a point estimate, not a posterior draw."""
@@ -409,6 +418,7 @@ class BoundModel:
             ),
             background=background,
             timing=timing,
+            telemetry=telemetry,
         )
 
     def variational(
@@ -423,6 +433,7 @@ class BoundModel:
         progress=False,
         background=False,
         timing="basic",
+        telemetry="basic",
         **options,
     ):
         """Return independent approximate draws from ADVI."""
@@ -440,6 +451,7 @@ class BoundModel:
             ),
             background=background,
             timing=timing,
+            telemetry=telemetry,
         )
 
     def pathfinder(
@@ -456,6 +468,7 @@ class BoundModel:
         progress=False,
         background=False,
         timing="basic",
+        telemetry="basic",
         **options,
     ):
         """Return Pathfinder draws, with explicit per-path proposal budgets.
@@ -490,6 +503,7 @@ class BoundModel:
             ),
             background=background,
             timing=timing,
+            telemetry=telemetry,
         )
 
     def laplace(
@@ -504,6 +518,7 @@ class BoundModel:
         progress=False,
         background=False,
         timing="basic",
+        telemetry="basic",
         init="random",
         **options,
     ):
@@ -557,15 +572,23 @@ class BoundModel:
             ),
             background=background,
             timing=timing,
+            telemetry=telemetry,
         )
 
     def generate_quantities(
-        self, result, *, seed=None, background=False, progress=False, timing="basic"
+        self,
+        result,
+        *,
+        seed=None,
+        background=False,
+        progress=False,
+        timing="basic",
+        chunk_rows=None,
     ):
         """Evaluate transformed parameters and generated quantities on existing draws.
 
-        Cancellation is cooperative at the boundaries of the native batch,
-        which does not currently have a per-row interrupt callback.
+        Optional chunk_rows enables progress and cooperative cancellation
+        between draw blocks, using the original chain/row seed mapping.
         """
         from ._progress import ProgressEvent, ProgressReporter
 
@@ -577,6 +600,8 @@ class BoundModel:
             )
         if type(background) is not bool:
             raise TypeError("background must be a bool")
+        if chunk_rows is not None:
+            chunk_rows = _int(chunk_rows, "chunk_rows", 1)
         timer = _Timer("generate_quantities", timing)
         data, dims, coords = self.data, self.dims, self.coords
         timer.mark("input_snapshot_seconds")
@@ -585,9 +610,9 @@ class BoundModel:
             reporter = ProgressReporter(progress, (1,), None, method="generate_quantities")
             try:
 
-                def publish(phase, completed):
+                def publish(phase, completed, total=None):
                     event = ProgressEvent(
-                        1, phase, completed, None, completed, method="generate_quantities"
+                        1, phase, completed, total, completed, method="generate_quantities"
                     )
                     if run is not None:
                         run._observe(event)
@@ -598,14 +623,24 @@ class BoundModel:
                     run._token.check()
                 timer.mark("dispatch_seconds")
                 with _service_scope(timer):
+                    extra = {}
+                    if chunk_rows is not None:
+
+                        def chunk_progress(completed, total):
+                            if run is not None:
+                                run._token.check()
+                            publish("running", completed, total)
+
+                        extra = {"chunk_rows": chunk_rows, "on_chunk": chunk_progress}
                     fit = self._model.native_model.generate_quantities(
-                        data, previous_fit=result.native_fit, seed=seed
+                        data, previous_fit=result.native_fit, seed=seed, **extra
                     )
                 timer.mark("service_seconds")
                 if run is not None:
                     run._token.check()
                 fit.set_labels(dims=dims, coords=coords)
-                publish("done", fit.num_draws_sampling * fit.chains)
+                total = fit.num_draws_sampling * fit.chains
+                publish("done", total, total)
                 wrapped = _wrap_result(fit)
                 timer.mark("result_wrapper_seconds")
                 return _attach_timing(wrapped, timer)
@@ -628,6 +663,7 @@ class BoundModel:
         threads=1,
         progress=False,
         timing="basic",
+        telemetry="basic",
         **options,
     ):
         """Create a durable run with an explicit native stateful engine.
@@ -645,12 +681,13 @@ class BoundModel:
             threads=threads,
             progress=progress,
             timing=timing,
+            telemetry=telemetry,
             options=options,
         )
 
-    def resume(self, directory, *, progress=False, timing="basic"):
+    def resume(self, directory, *, progress=False, timing="basic", telemetry="basic"):
         """Reopen the latest committed state and history of a durable run."""
-        return resume_run(self, directory, progress=progress, timing=timing)
+        return resume_run(self, directory, progress=progress, timing=timing, telemetry=telemetry)
 
     def close(self):
         """Release persistent density worker threads (recreated on next use)."""

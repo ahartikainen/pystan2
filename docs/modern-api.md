@@ -415,3 +415,9 @@ internal package reorganization is separate from the public API contract.
 ## Timing
 
 Compilation, binding, ordinary inference and durable runs support `timing="off"`, `"basic"` (default), and `"detailed"`. Inspect `.timing`; use `pystan.measure()` for numerical evaluation, storage and whole-call timing. Detailed ordinary sampling enables native profiling and draw timing unless explicitly disabled. See the [timing guide](timing.md) for exact scopes, limitations and examples.
+
+## Live observability
+
+See [live progress and diagnostics](observability.md) for `TelemetryConfig`,
+`run.telemetry`, `run.dashboard()`, committed draw streaming and the distinction
+between observed progress rates and native timing.

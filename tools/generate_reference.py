@@ -23,6 +23,8 @@ MODULES = {
         "load_result",
     ),
     "pystan._modern_execution": ("InferenceRun", "ResumableRun", "RunHistoryBatch"),
+    "pystan._telemetry": ("TelemetryConfig", "TelemetrySnapshot"),
+    "pystan._live_dashboard": ("LiveDashboard",),
     "pystan._timing": ("Measurement", "measure"),
     "pystan._draw_timing": ("DrawTiming",),
     "pystan._progress": ("ProgressEvent", "HistoryBatch", "DrawBatch"),

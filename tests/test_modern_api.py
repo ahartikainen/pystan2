@@ -377,10 +377,19 @@ def test_native_modern_facade(tmp_path):
             seed=42,
             background=True,
             save_history=True,
+            telemetry="detailed",
         ) as run:
             async_fit = run.result(60)
             assert run.history and run.status == "completed"
-            np.testing.assert_array_equal(async_fit["mu"], fit["mu"])
+            assert run.partial_draws
+            for name in fit:
+                np.testing.assert_array_equal(async_fit[name], fit[name])
+        expected_gq = posterior.generate_quantities(fit, seed=31)
+        with posterior.generate_quantities(fit, seed=31, chunk_rows=2, background=True) as run:
+            chunked_gq = run.result(60)
+            for name in expected_gq:
+                np.testing.assert_array_equal(chunked_gq[name], expected_gq[name])
+            assert run.progress[-1].completed == 12
         np.testing.assert_array_equal(fit.to_unconstrained()[..., 0], fit["mu"])
         np.testing.assert_array_equal(fit.to_unconstrained(labeled=True).draw, fit.to_xarray().draw)
         fit.save(tmp_path / "fit.zip")
@@ -442,11 +451,12 @@ def test_native_modern_facade(tmp_path):
         with posterior.resume(tmp_path / "split") as run:
             run.warmup()
             run.advance(3)
-        with posterior.resume(tmp_path / "split") as run:
+        with posterior.resume(tmp_path / "split", telemetry="trace") as run:
             run.advance(5, background=True, block_size=2)
             resumed = run.result(timeout=60)
             assert run.verify() >= 2
             assert tuple(run.iter_history())
+            assert run.telemetry.evaluations
         np.testing.assert_array_equal(
             resumed.native_fit.draws(inc_warmup=True), whole.native_fit.draws(inc_warmup=True)
         )
